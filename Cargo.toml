@@ -1,6 +1,6 @@
 [package]
 name = "codamend"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 description = "盘点、收编并修复本机开发工具链（Node.js / Python / Java / Go）"

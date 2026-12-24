@@ -86,15 +86,11 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
         path_dirs: path_dirs.clone(),
         only: None,
     };
-    let scan = scan::run(ctx, &options);
-    // 结果只是缓存，写不进去也不影响诊断。
-    if how.full && how.roots.is_empty() {
-        let _ = scan::save(ctx, &scan);
-    }
+    let mut scan = scan::run(ctx, &options);
 
     let mut lister = Lister::default();
     let tables: Vec<Table> = probes.ok.iter().map(|p| lister.table(&p.path)).collect();
-    let hits = probes
+    let hits: Vec<BTreeMap<Runtime, Hit>> = probes
         .ok
         .iter()
         .zip(&tables)
@@ -102,6 +98,18 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
             Runtime::ALL.into_iter().filter_map(|rt| Some((rt, resolve_hit(p, t, rt, &scan.installs)?))).collect()
         })
         .collect();
+
+    // 经由别家垫片正在运行的那份，用户天天在用，和放进 PATH 的一样可信。
+    let doubted = |exe: &PathBuf| scan.installs.iter().any(|i| i.exe == *exe && i.health == Health::Unverified);
+    let mut behind: Vec<PathBuf> = hits.iter().flat_map(BTreeMap::values).filter_map(|h| h.exe.clone()).collect();
+    behind.retain(doubted);
+    for sure in behind.iter().flat_map(|exe| scan::identify_path(ctx, exe)) {
+        scan.installs.iter_mut().filter(|i| i.exe == sure.exe).for_each(|i| *i = sure.clone());
+    }
+    // 结果只是缓存，写不进去也不影响诊断。
+    if how.full && how.roots.is_empty() {
+        let _ = scan::save(ctx, &scan);
+    }
 
     let mut errors: Vec<String> = probes.ok.iter().flat_map(|p| p.errors.iter().cloned()).collect();
     errors.sort();
@@ -160,7 +168,9 @@ fn resolve_hit(probe: &Probe, table: &Table, rt: Runtime, installs: &[Install]) 
     let venv = path.parent().and_then(Path::parent).filter(|r| r.join("pyvenv.cfg").is_file()).map(Path::to_owned);
     let real = fs::canonicalize(&path).ok()?;
     if let Some(i) = installs.iter().find(|i| i.exe == real) {
-        return Some(Hit { path, exe: Some(real), version: Some(i.version.clone()), venv });
+        // 坏掉的那份运行不了，不能把静态识别出的版本当成正在用的。
+        let version = (!matches!(i.health, Health::Broken { .. })).then(|| i.version.clone());
+        return Some(Hit { path, exe: Some(real), version, venv });
     }
     let (version, exe) = ask(rt, &path, probe).unwrap_or((None, None));
     Some(Hit { path, exe, version, venv })
@@ -694,13 +704,32 @@ fn shadowed_packages() -> Vec<String> {
         .collect()
 }
 
+/// 坏掉的安装怎么处置。只有没有主人、又独占一个目录的，才能让用户删目录：
+/// 系统自带的 Node 坏了时，它的“目录”是 `/usr`。
+fn disposal(i: &Install) -> Fix {
+    if let Some(command) = &i.owner.remove {
+        return Fix::Command(command.clone());
+    }
+    let (id, name) = (i.runtime.id(), &i.owner.name);
+    Fix::Advice(match i.owner.kind {
+        OwnerKind::System => {
+            format!("它是系统软件包，用包管理器重装或升级，不要自己删文件。也可以另装一份：codamend install {id}")
+        }
+        OwnerKind::Manager => format!("它来自 {name}，用原来的方式重装或卸载"),
+        OwnerKind::Bundled => "它是某个应用自带的，重装那个应用".into(),
+        OwnerKind::Other => format!("它属于{name}，请对方处理"),
+        _ if i.exclusive() => "确认无用后删除该目录".into(),
+        _ => "确认无用后只删这一个文件，所在的目录里还有别的东西".into(),
+    })
+}
+
 fn installs(ctx: &Ctx, facts: &Facts, r: &mut Report) {
     for i in &facts.scan.installs {
         if let Health::Broken { reason } = &i.health {
-            let fix = i.owner.remove.clone().map_or_else(|| Fix::Advice("确认无用后删除该目录".into()), Fix::Command);
             let version = if i.version.nums == [0] { String::new() } else { format!(" {}", i.version) };
-            let title = format!("{}{version} 装坏了：{}", i.runtime.label(), ctx.show(&i.root));
-            r.add("INSTALL_BROKEN", Level::Warning, title, vec![reason.clone()], fix);
+            let place = if i.exclusive() { &i.root } else { &i.exe };
+            let title = format!("{}{version} 装坏了：{}", i.runtime.label(), ctx.show(place));
+            r.add("INSTALL_BROKEN", Level::Warning, title, vec![reason.clone()], disposal(i));
         }
     }
     let main = facts.hits[0].get(&Runtime::Python).and_then(|h| h.exe.as_ref());
@@ -716,5 +745,45 @@ fn installs(ctx: &Ctx, facts: &Facts, r: &mut Report) {
         };
         let title = format!("正在用的 Python {} 不完整", i.version);
         r.add("PYTHON_INCOMPLETE", Level::Info, title, vec![missing.join("；")], fix);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Owner;
+
+    #[test]
+    fn never_tells_users_to_delete_a_shared_directory() {
+        let dir = sys::temp_dir("disposal");
+        fs::create_dir_all(dir.join("include/node")).unwrap();
+        let advice = |kind: OwnerKind, root: &Path| {
+            let install = Install {
+                runtime: Runtime::Node,
+                version: Version { nums: vec![0], pre: None },
+                exe: root.join("bin/node"),
+                root: root.to_owned(),
+                arch: None,
+                flavor: None,
+                owner: Owner { kind, name: "某工具".into(), remove: None },
+                health: Health::Broken { reason: String::new() },
+                size: None,
+                mtime: 0,
+            };
+            match disposal(&install) {
+                Fix::Advice(text) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(advice(OwnerKind::Standalone, &dir).contains("删除该目录"));
+        for root in ["/usr", "/usr/local", "/opt"] {
+            for kind in [OwnerKind::System, OwnerKind::Standalone, OwnerKind::Temp, OwnerKind::Project] {
+                assert!(!advice(kind, Path::new(root)).contains("该目录"), "{root}");
+            }
+        }
+        for kind in [OwnerKind::System, OwnerKind::Manager, OwnerKind::Bundled, OwnerKind::Other] {
+            assert!(!advice(kind, &dir).contains("该目录"), "别人的东西不由用户自己删");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

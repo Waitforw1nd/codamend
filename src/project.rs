@@ -22,6 +22,7 @@ pub const FILES: &[&str] = &[
     ".java-version",
     ".go-version",
     ".tool-versions",
+    ".prototools",
     ".sdkmanrc",
     "mise.toml",
     ".mise.toml",
@@ -86,7 +87,7 @@ fn in_dir(rt: Runtime, dir: &Path) -> Option<Pin> {
     {
         return pin(req, raw, file);
     }
-    tool_versions(rt, dir).or_else(|| mise(rt, dir)).or_else(|| match rt {
+    tool_versions(rt, dir).or_else(|| mise(rt, dir)).or_else(|| proto(rt, dir)).or_else(|| match rt {
         Runtime::Node => package_json(dir),
         Runtime::Python => pyproject(dir),
         Runtime::Java => maven(dir).or_else(|| gradle(dir)),
@@ -142,6 +143,13 @@ fn mise(rt: Runtime, dir: &Path) -> Option<Pin> {
         other => other.as_str()?,
     };
     pin(Req::parse(rt, raw)?, raw, file)
+}
+
+fn proto(rt: Runtime, dir: &Path) -> Option<Pin> {
+    let (file, text) = read(dir, ".prototools")?;
+    let doc: toml::Table = text.parse().ok()?;
+    let raw = doc.get(rt.id())?.as_str()?;
+    pin(Req::parse(rt, raw).or_else(|| Req::parse_npm(rt, raw))?, raw, file)
 }
 
 fn package_json(dir: &Path) -> Option<Pin> {
@@ -253,6 +261,14 @@ mod tests {
         );
         case(Node, ".tool-versions", "python 3.12.1\nnodejs 20.11.0 # x\n", "20.11.0", "18.0.0");
         case(Node, "mise.toml", "[tools]\nnode = \"22\"\n", "22.4.0", "20.0.0");
+        case(
+            Node,
+            ".prototools",
+            "node = \"~20\"\npython = \"3.12\"\n[settings]\nauto-install = true\n",
+            "20.4.0",
+            "22.0.0",
+        );
+        case(Python, ".prototools", "node = \"~20\"\npython = \"3.12\"\n", "3.12.2", "3.13.0");
         case(Python, ".python-version", "3.12\n", "3.12.9", "3.13.0");
         case(Python, "pyproject.toml", "[project]\nrequires-python = \">=3.11\"\n", "3.13.1", "3.10.2");
         case(Python, "pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.10\"\n", "3.12.0", "3.9.0");

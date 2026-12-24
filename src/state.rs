@@ -70,6 +70,8 @@ pub struct State {
     pub installs: Vec<Install>,
     /// 各运行时的默认安装，以可执行文件路径标识。
     pub defaults: BTreeMap<Runtime, PathBuf>,
+    /// 接管前 `python` 与 `python3` 就不是同一个版本（老系统的 `python` 是 Python 2）。
+    pub split_python: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +165,7 @@ impl Ctx {
                 None => self.state.installs.push(new),
             }
         }
-        let State { installs, defaults } = &mut self.state;
+        let State { installs, defaults, .. } = &mut self.state;
         installs.sort_by(|a, b| a.runtime.cmp(&b.runtime).then_with(|| b.version.cmp(&a.version)));
         for (rt, exe) in defaults.iter_mut().filter(|(_, exe)| !exe.exists()) {
             let line = installs.iter().find(|i| i.exe == *exe).map(|i| i.version.line(*rt));

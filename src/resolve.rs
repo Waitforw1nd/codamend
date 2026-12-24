@@ -84,11 +84,12 @@ pub fn best<'a>(ctx: &'a Ctx, rt: Runtime, req: &Req) -> Option<&'a Install> {
 }
 
 /// 默认版本已经满足要求就沿用它，避免同一台机器上无谓地分散到多个版本；否则取最高的。
+/// `lts/*` 例外：它的意思是最新的 LTS，默认版本是早已过期的 LTS 时不能算数。
 ///
 /// 用户亲手写的版本号要用 `strict`：点名 20.11.0，就不能给 20.19.1。
 pub fn pick<'a>(ctx: &'a Ctx, rt: Runtime, req: &Req, strict: bool) -> Option<&'a Install> {
     let fits = |i: &&Install| i.eligible() && i.exe.exists() && req.matches(rt, &i.version, strict);
-    ctx.default_of(rt).filter(fits).or_else(|| {
+    ctx.default_of(rt).filter(|i| *req != Req::Lts(None) && fits(i)).or_else(|| {
         let jdk = |i: &Install| !i.flavor.as_deref().is_some_and(|f| f.contains("JRE"));
         ctx.installs_of(rt).filter(fits).max_by(|a, b| jdk(a).cmp(&jdk(b)).then_with(|| a.version.cmp(&b.version)))
     })

@@ -208,15 +208,16 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<Captured> {
         let start = Instant::now();
         let mut child = cmd.spawn().ok()?;
         let status = loop {
+            let late = start.elapsed() > timeout;
             match child.try_wait().ok()? {
                 Some(status) => break status,
-                None if start.elapsed() > timeout => {
+                None if late && start.elapsed() > timeout.mul_f64(crowding()) => {
                     // SAFETY: 子进程是自己会话的首进程，负号表示整个进程组。
                     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                     let _ = child.wait();
                     return None;
                 }
-                None => std::thread::sleep(Duration::from_millis(2)),
+                None => std::thread::sleep(Duration::from_millis(if late { 100 } else { 2 })),
             }
         };
         let elapsed = start.elapsed();
@@ -225,6 +226,15 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<Captured> {
     })();
     let _ = fs::remove_dir_all(dir);
     result
+}
+
+/// 每个 CPU 上排着几个任务，1 到 10。
+///
+/// 机器很忙时，正常的命令也会慢上好几倍。时限不跟着放宽，就会把它误判成运行不了。
+fn crowding() -> f64 {
+    let load = fs::read_to_string("/proc/loadavg").ok().and_then(|t| t.split(' ').next()?.parse().ok());
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    (load.unwrap_or(0.0) / cpus as f64).clamp(1.0, 10.0)
 }
 
 /// 当前用户的登录 shell。
@@ -355,6 +365,13 @@ pub fn is_musl() -> bool {
             .unwrap_or(false)
     };
     has("/lib", "ld-musl-") && !has("/lib64", "ld-linux") && !has("/lib", "ld-linux")
+}
+
+/// glibc 的版本，如 (2, 17)。musl 系统没有。
+pub fn glibc() -> Option<(u64, u64)> {
+    let out = capture(Command::new("getconf").arg("GNU_LIBC_VERSION"), Duration::from_secs(5))?;
+    let (major, minor) = out.stdout.trim().strip_prefix("glibc ")?.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// 读 ELF 头判断架构；不是 ELF 说明只是脚本垫片，不算真正的运行时。

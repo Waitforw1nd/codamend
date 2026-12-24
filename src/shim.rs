@@ -136,7 +136,7 @@ fn launch(cmd: &str) -> Result<u8> {
         Ok(ctx) => ctx,
         Err(e) => {
             // 登记表或配置坏了不能连累用户的命令，退回 PATH 里原来的那个。
-            let Some(next) = next_in_path(cmd) else { return Err(e) };
+            let Some(next) = next_in_path(cmd, |_| false) else { return Err(e) };
             eprintln!("codamend: {e:#}\n  这次改用 {}", next.display());
             return Err(sys::replace_process(Command::new(&next).args(&args)))
                 .with_context(|| format!("无法启动 {}", next.display()));
@@ -187,12 +187,12 @@ fn remind(ctx: &Ctx, route: &Route, child: &mut Command) {
     child.env(TOLD, &pin.file);
 }
 
-/// PATH 里排在垫片之后的同名命令。
-fn next_in_path(cmd: &str) -> Option<PathBuf> {
+/// PATH 里排在垫片之后的同名命令；`ours` 排除我们自己的目录。
+fn next_in_path(cmd: &str, ours: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let me = sys::file_id(&std::env::current_exe().ok()?);
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(cmd))
-        .find(|p| p.is_absolute() && sys::is_executable(p) && sys::file_id(p) != me)
+        .find(|p| p.is_absolute() && !ours(p) && sys::is_executable(p) && sys::file_id(p) != me)
 }
 
 fn adds_commands(cmd: &str, args: &[OsString]) -> bool {
@@ -254,12 +254,37 @@ pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<
             })?
         }
     };
+    // 老系统的 `python` 是 Python 2，没有明确要求换版本时照旧用它。
+    let apart = ctx.state.split_python && matches!(cmd, "python" | "pip") && matches!(why, Why::Default | Why::Highest);
+    // Debian 的 nodejs 不带 npm：先找同一个大版本里带它的，再看用户原来有没有别的来源。
+    // pip 不能这样找：它必须与 python3 成对，否则装好的包 python3 看不到。
+    let line = |i: &Install| i.version.line(i.runtime);
+    let install = if offers(&install, cmd) || !matches!(role, Role::Tool(_)) {
+        install
+    } else {
+        let twins = ctx.installs_of(install.runtime).filter(|i| offers(i, cmd) && line(i) == line(&install));
+        twins.max_by(|a, b| a.version.cmp(&b.version)).cloned().unwrap_or(install)
+    };
+    if (apart || !offers(&install, cmd))
+        && let Some(program) = next_in_path(cmd, |p| ctx.layout.owns(p))
+    {
+        return direct(program, why);
+    }
+    if !offers(&install, cmd) {
+        let rt = install.runtime;
+        let has: Vec<String> =
+            ctx.installs_of(rt).filter(|i| offers(i, cmd)).map(|i| format!("{}@{}", rt.id(), i.version)).collect();
+        let how = match has.first() {
+            Some(other) => format!("换成带它的版本：codamend use {other}"),
+            None => format!("装一份完整的：codamend install {}", rt.id()),
+        };
+        anyhow::bail!("{} {} 不带 {cmd}。{how}", rt.label(), install.version);
+    }
     let (program, lead) = match role {
         Role::Python(_) => (install.exe.clone(), Vec::new()),
         Role::Pip(_) => (install.exe.clone(), vec!["-m".into(), "pip".into()]),
         Role::Tool(_) | Role::Extra => {
             let tool = install.tool(cmd);
-            anyhow::ensure!(tool.exists(), "{} {} 不带 {cmd}", install.runtime.label(), install.version);
             match table::env_command(&tool) {
                 // 直接用选定的 node 去跑，不再绕回垫片重新解析。
                 Some(words) if words[0] == "node" && install.runtime == Runtime::Node => {
@@ -288,6 +313,20 @@ fn listed(dir: &Path) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir))
 }
 
+/// 靠环境变量在当前终端切换版本的管理器：(运行时, 切换变量, 根目录变量, 默认根目录, 版本目录, 切换命令)。
+///
+/// 它们的垫片排在我们后面，不认这些变量的话，切换就不起作用了。
+const SWITCHES: &[(Runtime, &str, &str, &str, &str, &str)] = &[
+    (Runtime::Node, "NODENV_VERSION", "NODENV_ROOT", ".nodenv", "versions", "nodenv shell"),
+    (Runtime::Node, "ASDF_NODEJS_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/nodejs", "asdf shell"),
+    (Runtime::Python, "PYENV_VERSION", "PYENV_ROOT", ".pyenv", "versions", "pyenv shell"),
+    (Runtime::Python, "ASDF_PYTHON_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/python", "asdf shell"),
+    (Runtime::Java, "JENV_VERSION", "JENV_ROOT", ".jenv", "versions", "jenv shell"),
+    (Runtime::Java, "ASDF_JAVA_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/java", "asdf shell"),
+    (Runtime::Go, "GOENV_VERSION", "GOENV_ROOT", ".goenv", "versions", "goenv shell"),
+    (Runtime::Go, "ASDF_GOLANG_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/golang", "asdf shell"),
+];
+
 /// 当前终端里已经明确切换过的版本。
 ///
 /// nvm、conda、SDKMAN 切换版本时在 PATH 里原位替换自己的目录，结果仍排在垫片后面。
@@ -305,6 +344,17 @@ fn session(ctx: &Ctx, rt: Option<Runtime>, cmd: &str, cwd: &Path) -> Option<(Pat
     }
     // 启动脚本末尾记下的初始状态；没有它就说明这个会话没有经过 env.sh，无从比较。
     let start = std::env::var_os("_CODAMEND_NVM_BIN").map(PathBuf::from);
+    for (_, switch, root, default, versions, how) in SWITCHES.iter().filter(|s| Some(s.0) == rt) {
+        // pyenv 可以同时写几个版本，用冒号隔开，排在最前的说了算。
+        let Some(name) = std::env::var(switch).ok().and_then(|v| Some(v.split(':').next()?.trim().to_owned())) else {
+            continue;
+        };
+        if !name.is_empty() {
+            let dir = var(root).unwrap_or_else(|| ctx.home.join(default)).join(versions).join(name);
+            // asdf 把整个 Go 放在下一层的 go 目录里。
+            dirs.extend([(dir.join("bin"), *how), (dir.join("go/bin"), *how)]);
+        }
+    }
     match rt {
         Some(Runtime::Node) => {
             if let (Some(now), Some(start)) = (var("NVM_BIN"), &start)
@@ -322,10 +372,6 @@ fn session(ctx: &Ctx, rt: Option<Runtime>, cmd: &str, cwd: &Path) -> Option<(Pat
         }
         Some(Runtime::Python) => {
             let versions = var("PYENV_ROOT").unwrap_or_else(|| ctx.home.join(".pyenv")).join("versions");
-            if let Some(name) = std::env::var("PYENV_VERSION").ok().and_then(|v| Some(v.split(':').next()?.to_owned()))
-            {
-                dirs.push((versions.join(name).join("bin"), "pyenv shell"));
-            }
             if let Some(dir) = named_env(&versions, cwd) {
                 dirs.push((dir, "pyenv 虚拟环境"));
             }
@@ -416,20 +462,18 @@ pub fn provider<'a>(ctx: &'a Ctx, cmd: &str, cwd: &Path) -> Option<&'a Install> 
 pub fn front(ctx: &Ctx) -> BTreeMap<String, Runtime> {
     let mut out = BTreeMap::new();
     let mut put = |name: &str, rt| out.insert(name.to_owned(), rt);
+    // 默认版本不带的命令也要有：Debian 的 nodejs 没有 npm，而项目用的那个版本可能有。
     for (rt, tools) in [(Runtime::Node, NODE_TOOLS), (Runtime::Java, JAVA_TOOLS), (Runtime::Go, GO_TOOLS)] {
-        if let Some(i) = ctx.default_of(rt) {
-            tools.iter().filter(|t| sys::is_executable(&i.tool(t))).for_each(|t| {
-                put(t, rt);
-            });
-        }
+        let default = ctx.default_of(rt).is_some();
+        tools.iter().filter(|t| default && ctx.installs_of(rt).any(|i| offers(i, t))).for_each(|t| {
+            put(t, rt);
+        });
     }
-    if let Some(i) = ctx.default_of(Runtime::Python) {
-        put("python", Runtime::Python);
-        put("python3", Runtime::Python);
-        // 默认的 Python 没有 pip 时不接管，否则会弄丢用户原来能用的那个。
-        if !i.lacks("no-pip") {
-            put("pip", Runtime::Python);
-            put("pip3", Runtime::Python);
+    if ctx.default_of(Runtime::Python).is_some() {
+        for cmd in ["python", "python3", "pip", "pip3"] {
+            if ctx.installs_of(Runtime::Python).any(|i| offers(i, cmd)) {
+                put(cmd, Runtime::Python);
+            }
         }
         for other in ctx.installs_of(Runtime::Python).filter(|i| i.eligible()) {
             let minor = other.version.line_text(Runtime::Python);
@@ -440,6 +484,16 @@ pub fn front(ctx: &Ctx) -> BTreeMap<String, Runtime> {
         }
     }
     out
+}
+
+/// 这份安装带不带某条命令。
+pub fn offers(i: &Install, cmd: &str) -> bool {
+    i.eligible()
+        && match role(cmd) {
+            Role::Python(_) => true,
+            Role::Pip(_) => !i.lacks("no-pip"),
+            Role::Tool(_) | Role::Extra => sys::is_executable(&i.tool(cmd)),
+        }
 }
 
 fn extras(ctx: &Ctx) -> impl Iterator<Item = String> {
@@ -512,14 +566,19 @@ fn java_home(ctx: &Ctx) -> Result<()> {
     };
     let mut top = list(&jdk.root)?;
     top.remove("bin");
-    let (tools, others): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        list(jdk.bin())?.into_iter().partition(|(name, _)| JAVA_TOOLS.contains(&name.as_str()));
+    let others: BTreeMap<_, _> =
+        list(jdk.bin())?.into_iter().filter(|(name, _)| !JAVA_TOOLS.contains(&name.as_str())).collect();
+    let mut tools = front(ctx);
+    tools.retain(|_, rt| *rt == Runtime::Java);
     let bin = home.join("bin");
     fs::create_dir_all(&bin)?;
-    for (dir, keep) in [(&home, vec![&top]), (&bin, vec![&tools, &others])] {
+    let kept = |dir: &Path, name: &str| match dir == bin {
+        true => tools.contains_key(name) || others.contains_key(name),
+        false => top.contains_key(name) || name == "bin",
+    };
+    for dir in [&home, &bin] {
         for entry in fs::read_dir(dir)?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path() != bin && !keep.iter().any(|k| k.contains_key(&name)) {
+            if !kept(dir, &entry.file_name().to_string_lossy()) {
                 fs::remove_file(entry.path())?;
             }
         }
@@ -589,6 +648,11 @@ if [ -x "$_cm_root/current/java/bin/java" ]; then
   JAVA_HOME="$_cm_root/current/java"
   export JAVA_HOME
 fi
+# goenv 发现 PATH 里先有别的 go，就会在每个终端里告警；这是它自己给出的解法。
+if [ -d "${{GOENV_ROOT:-${{HOME:-}}/.goenv}}" ]; then
+  GOENV_PATH_ORDER="${{GOENV_PATH_ORDER:-front}}"
+  export GOENV_PATH_ORDER
+fi
 # 记下终端刚打开时 nvm 选的版本，之后不同就说明用过 nvm use。脚本里的 shell 沿用外层的记录。
 case "$-:${{_CODAMEND_NVM_BIN+set}}" in
   *i*:* | *:) _CODAMEND_NVM_BIN="${{NVM_BIN:-}}"; export _CODAMEND_NVM_BIN ;;
@@ -614,6 +678,11 @@ end
 set -gx PATH $venv "$cm/shims" $rest "$cm/extras"
 if test -x "$cm/current/java/bin/java"
     set -gx JAVA_HOME "$cm/current/java"
+end
+set -l goenv "$GOENV_ROOT"
+test -n "$goenv"; or set goenv "$HOME/.goenv"
+if test -d "$goenv"; and not set -q GOENV_PATH_ORDER
+    set -gx GOENV_PATH_ORDER front
 end
 set -gx _CODAMEND_NVM_BIN "$NVM_BIN"
 "#

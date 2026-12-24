@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
-    doctor::{self, Facts, Gather},
+    doctor::{self, Facts, Gather, Hit},
     journal::{Journal, Outcome, Record, Status, Step},
     model::{Health, Install, Runtime},
     probe::{Scene, ShellKind},
@@ -22,7 +22,8 @@ use crate::{
     rc::{self, Issue},
     scan, shim,
     state::Ctx,
-    sys, table,
+    sys,
+    table::{self, Table},
     venv::Venv,
     version::{Req, Version},
 };
@@ -57,6 +58,8 @@ pub struct Plan {
     pub unknown: Vec<Install>,
     /// 首次接管后，会按自己的声明换用非默认版本的项目：(声明文件, 将用的安装)。
     pub follows: Vec<(PathBuf, Install)>,
+    /// 与 `python3` 不是同一个版本的 `python`：(路径, 版本)。没有项目声明时照旧用它。
+    pub python: Option<(PathBuf, Version)>,
 }
 
 impl Plan {
@@ -140,7 +143,23 @@ pub fn plan(ctx: &Ctx, facts: &Facts, opts: &Options) -> Result<Plan> {
         });
     }
     let follows = if facts.attached { Vec::new() } else { follows(facts, &adopt, &defaults) };
-    Ok(Plan { adopt, defaults, edits, venvs, links, unknown, follows })
+    let python = split_python(ctx, facts, &defaults);
+    Ok(Plan { adopt, defaults, edits, venvs, links, unknown, follows, python })
+}
+
+/// 老系统的 `python` 是 Python 2，很多脚本靠它运行，不能跟着 `python3` 一起换掉。
+fn split_python(ctx: &Ctx, facts: &Facts, defaults: &[Chosen]) -> Option<(PathBuf, Version)> {
+    let foreign = |t: &Table| t.get("python").filter(|p| !ctx.layout.owns(p)).cloned();
+    let (probe, table, path) =
+        facts.probes.ok.iter().zip(&facts.tables).find_map(|(p, t)| Some((p, t, foreign(t)?)))?;
+    let version = |p: &Path| scan::version_of(Runtime::Python, p, Some(&probe.env));
+    let python = version(&path)?;
+    // 与同一个入口里的 python3 比：用户另外指定默认版本时，原本一致的两条命令要一起换。
+    let peer = match table.get("python3") {
+        Some(p) => version(p),
+        None => defaults.iter().find(|d| d.runtime == Runtime::Python).map(|d| d.install.version.clone()),
+    };
+    (peer.is_some_and(|v| v != python)).then_some((path, python))
 }
 
 /// 版本跟着项目走也是行为变化，要在方案里提前说明，不能等用户自己发现。
@@ -163,7 +182,7 @@ fn choose_default(ctx: &Ctx, facts: &Facts, rt: Runtime, opts: &Options) -> Resu
     let usable: Vec<&Install> = facts.scan.installs.iter().filter(|i| i.runtime == rt && i.eligible()).collect();
     let newest = |list: &[&Install]| list.iter().max_by(|a, b| a.version.cmp(&b.version)).map(|i| (*i).clone());
     if let Some((_, req)) = opts.defaults.iter().find(|(r, _)| *r == rt) {
-        let fit: Vec<_> = usable.iter().filter(|i| req.matches(rt, &i.version, false)).copied().collect();
+        let fit: Vec<_> = usable.iter().filter(|i| req.matches(rt, &i.version, true)).copied().collect();
         let install = newest(&fit).ok_or_else(|| anyhow!("本机没有符合要求的 {}", rt.label()))?;
         return Ok(Some((install, "由你指定")));
     }
@@ -179,7 +198,12 @@ fn choose_default(ctx: &Ctx, facts: &Facts, rt: Runtime, opts: &Options) -> Resu
     if let Some(found) = settings(ctx, facts, rt, &usable) {
         return Ok(Some(found));
     }
-    if let Some(line) = hits.iter().find_map(|h| h.version.as_ref()).map(|v| v.line(rt)) {
+    // 正在用的那份坏了时，它自己没有版本，看盘点时识别出的。
+    let seen = |h: &&Hit| {
+        let found = || facts.scan.installs.iter().find(|i| Some(&i.exe) == h.exe.as_ref());
+        h.version.as_ref().or_else(|| found().map(|i| &i.version)).map(|v| v.line(rt))
+    };
+    if let Some(line) = hits.iter().find_map(seen) {
         let same: Vec<_> = usable.iter().filter(|i| i.version.line(rt) == line).copied().collect();
         if let Some(i) = newest(&same) {
             return Ok(Some((i, "与你现在用的同属一个大版本")));
@@ -261,6 +285,10 @@ pub fn apply(ctx: &mut Ctx, facts: &Facts, plan: Plan) -> Result<Done> {
 /// 先在自己的目录里把一切备好并试跑，这一步不影响现有环境。
 fn prepare(ctx: &mut Ctx, facts: &Facts, plan: &Plan) -> Result<()> {
     ctx.adopt(plan.adopt.iter().cloned());
+    // 再次救援时 `python` 已经是垫片，看不出原来的样子，沿用上次的结论。
+    if !facts.tables.iter().filter_map(|t| t.get("python")).all(|p| ctx.layout.owns(p)) {
+        ctx.state.split_python = plan.python.is_some();
+    }
     ctx.state.defaults = plan.defaults.iter().map(|d| (d.runtime, d.install.exe.clone())).collect();
     ctx.save()?;
     shim::refresh(ctx)?;
@@ -323,7 +351,8 @@ fn shown(version: Option<Version>) -> String {
 }
 
 /// 旧管理器自己的命令，停用后消失是预期之内的。
-const MANAGER_COMMANDS: &[&str] = &["nvm", "fnm", "pyenv", "volta", "volta-shim", "volta-migrate", "asdf", "mise"];
+const MANAGER_COMMANDS: &[&str] =
+    &["nvm", "fnm", "nodenv", "pyenv", "jenv", "goenv", "volta", "volta-shim", "volta-migrate", "asdf", "mise"];
 
 /// 重新启动每个入口的 shell，与救援前逐条比对。成功时返回新增的可用命令和核对过的条数。
 fn verify(ctx: &Ctx, before: &Facts, after: &Facts) -> Result<(Vec<String>, usize), Vec<String>> {
@@ -367,8 +396,12 @@ fn verify(ctx: &Ctx, before: &Facts, after: &Facts) -> Result<(Vec<String>, usiz
         for (cmd, rt) in front.iter().filter(|(_, rt)| !broken && !(activated && **rt == Runtime::Python)) {
             match new_table.get(cmd) {
                 Some(p) if p.starts_with(ctx.layout.shims()) => {
-                    if cmd == rt.command() {
-                        let want = ctx.default_of(*rt).map(|i| i.version.clone());
+                    if cmd == rt.command() || cmd == "python" {
+                        let was = old_table.get(cmd).filter(|_| cmd == "python" && ctx.state.split_python);
+                        let want = match was {
+                            Some(p) => scan::version_of(*rt, p, Some(&old.env)),
+                            None => ctx.default_of(*rt).map(|i| i.version.clone()),
+                        };
                         let got = scan::version_of(*rt, p, Some(&new.env));
                         if got != want {
                             wrong.push(format!("{label}：{cmd} 应为 {}，实际 {}", shown(want), shown(got)));
@@ -379,7 +412,9 @@ fn verify(ctx: &Ctx, before: &Facts, after: &Facts) -> Result<(Vec<String>, usiz
                 None => wrong.push(format!("{label}：找不到 {cmd}")),
             }
         }
-        gained.extend(d.gained);
+        // 默认版本不带、只在某些项目里才用得上的命令，不算新增。
+        let usable = |c: &String| front.get(c).is_none_or(|rt| ctx.default_of(*rt).is_some_and(|i| shim::offers(i, c)));
+        gained.extend(d.gained.into_iter().filter(usable));
         checked = checked.max(d.same);
     }
     if wrong.is_empty() { Ok((gained.into_iter().collect(), checked)) } else { Err(wrong) }

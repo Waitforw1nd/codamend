@@ -85,6 +85,8 @@ const SKIP_HOME: &[&str] = &[
     ".local/share/pnpm/store",
     ".cache/pip",
 ];
+/// jenv 不安装 JDK，这里都是指向各个 JDK 的链接。
+const JENV: &str = ".jenv/versions";
 /// 快速模式的起点：(相对用户目录的路径, 深度)。
 const KNOWN_HOME: &[(&str, u16)] = &[
     (".nvm/versions/node", 2),
@@ -93,6 +95,9 @@ const KNOWN_HOME: &[(&str, u16)] = &[
     (".fnm/node-versions", 3),
     (".volta/tools/image/node", 2),
     (".local/share/pnpm/nodejs", 2),
+    (".nodenv/versions", 2),
+    ("n/n/versions/node", 2),
+    (".proto/tools", 4),
     (".asdf/installs", 4),
     (".local/share/mise/installs", 4),
     (".pyenv/versions", 2),
@@ -100,6 +105,7 @@ const KNOWN_HOME: &[(&str, u16)] = &[
     (".local/share/pipx", 3),
     (".sdkman/candidates/java", 2),
     (".jabba/jdk", 2),
+    (JENV, 0),
     (".jdks", 2),
     (".gradle/jdks", 3),
     ("miniconda3", 3),
@@ -110,13 +116,21 @@ const KNOWN_HOME: &[(&str, u16)] = &[
     (".goenv/versions", 2),
     ("go/pkg/mod/golang.org", 2),
 ];
-const KNOWN_SYSTEM: &[(&str, u16)] =
-    &[("/usr/bin", 0), ("/usr/lib/jvm", 3), ("/usr/local", 4), ("/opt", 4), ("/home/linuxbrew/.linuxbrew/Cellar", 3)];
+const KNOWN_SYSTEM: &[(&str, u16)] = &[
+    ("/usr/bin", 0),
+    ("/usr/lib/jvm", 3),
+    ("/usr/local", 4),
+    ("/usr/local/n/versions/node", 2),
+    ("/opt", 4),
+    ("/home/linuxbrew/.linuxbrew/Cellar", 3),
+];
 
 /// 文件名对应哪个运行时；`python3-config`、`node-gyp` 之类的旁支不算。
 ///
-/// Fedora 的 `/usr/bin/node` 指向 `node-22`，openSUSE 指向 `node22`，Debian 旧版指向 `nodejs`。
+/// Fedora 的 `/usr/bin/node` 指向 `node-22`，openSUSE 指向 `node22`，Debian 旧版指向 `nodejs`，
+/// RHEL 8 的 `python3` 指向 `platform-python3.6`。
 fn runtime_of(name: &str) -> Option<Runtime> {
+    let name = name.strip_prefix("platform-").filter(|n| n.starts_with("python")).unwrap_or(name);
     let version = |rest: &str| rest.chars().all(|c| c.is_ascii_digit() || c == '.');
     let node = |name: &str| name.strip_prefix("nodejs").or_else(|| name.strip_prefix("node")).map(str::to_owned);
     match name {
@@ -190,7 +204,13 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
         venvs.extend(last.venvs.into_iter().filter(|v| v.is_dir()));
         projects.extend(last.projects.into_iter().filter(|p| p.is_dir()));
     }
-    let mut installs = identify_all(ctx, candidates, &opts.path_dirs);
+    // 用户亲手登记到 jenv 里的 JDK，和放进 PATH 的一样可信。
+    let listed = fs::read_dir(ctx.home.join(JENV)).into_iter().flatten().flatten().map(|e| e.path().join("bin"));
+    let trusted: Vec<PathBuf> = opts.path_dirs.iter().cloned().chain(listed).collect();
+    if opts.only.is_none_or(|rt| rt == Runtime::Java) {
+        candidates.extend(trusted[opts.path_dirs.len()..].iter().map(|bin| bin.join("java")));
+    }
+    let mut installs = identify_all(ctx, candidates, &trusted);
     if opts.sizes {
         for i in installs.iter_mut().filter(|i| i.exclusive()) {
             i.size = Some(walk::size(&i.root));
@@ -358,6 +378,7 @@ fn static_version(rt: Runtime, root: &Path, exe: &Path) -> Option<Version> {
         Runtime::Go => Version::parse(rt, read("VERSION")?.lines().next()?),
         Runtime::Python => {
             let name = exe.file_name()?.to_str()?;
+            let name = name.strip_prefix("platform-").unwrap_or(name);
             let minor = name.strip_prefix("python").filter(|s| s.contains('.'));
             let header = minor.and_then(|m| {
                 let text = read(&format!("include/python{m}/patchlevel.h"))?;
@@ -511,12 +532,20 @@ mod tests {
 
     #[test]
     fn only_real_runtime_names_count() {
-        for good in
-            ["node", "nodejs", "node-22", "node22", "java", "go", "python", "python3", "python3.12", "python2.7"]
+        for good in ["node", "nodejs", "node-22", "node22", "java", "go", "python3", "python2.7", "platform-python3.6"]
         {
             assert!(runtime_of(good).is_some(), "{good}");
         }
-        for bad in ["node-gyp", "node-22-x", "python3-config", "python3.12-config", "javac", "gofmt", "python3.13t"] {
+        for bad in [
+            "node-gyp",
+            "node-22-x",
+            "python3-config",
+            "python3.12-config",
+            "javac",
+            "gofmt",
+            "python3.13t",
+            "platform-node",
+        ] {
             assert!(runtime_of(bad).is_none(), "{bad}");
         }
     }

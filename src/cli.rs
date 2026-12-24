@@ -398,8 +398,12 @@ fn doctor_cmd(ctx: &Ctx, json: bool) -> Result<ExitCode> {
         print_json(&serde_json::json!({ "attached": facts.attached, "scenes": scenes, "findings": findings }))?;
         return Ok(code);
     }
-    say!("同一条命令在不同入口下的版本");
-    matrix(&facts);
+    if facts.hits.iter().all(BTreeMap::is_empty) {
+        say!("各个入口都没有 node、python3、java、go。需要哪个就装哪个，例如：codamend install node");
+    } else {
+        say!("同一条命令在不同入口下的版本");
+        matrix(&facts);
+    }
     findings.iter().for_each(show_finding);
     say!();
     if findings.is_empty() {
@@ -460,6 +464,9 @@ fn show_plan(ctx: &Ctx, plan: &Plan, applying: bool) {
         .defaults
         .iter()
         .map(|d| vec![d.runtime.command().into(), label(&d.install), ctx.show(&d.install.root), dim(d.why)])
+        .chain(plan.python.iter().map(|(path, version)| {
+            vec!["python".into(), version.to_string(), ctx.show(path), dim("与 python3 不同，保持不动")]
+        }))
         .collect();
     table(4, &rows);
     if !plan.edits.is_empty() {

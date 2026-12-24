@@ -1,13 +1,15 @@
 //! 从官方源（或镜像）下载运行时，校验后放进统一目录。
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{IsTerminal, Read, Write},
     path::Path,
+    process::Command,
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -19,6 +21,8 @@ use crate::{
     version::{Req, Version},
 };
 
+/// Java 的版本信息与校验和始终来自这里，镜像只负责提供文件。
+const ADOPTIUM: &str = "https://api.adoptium.net";
 /// (运行时, 官方源, 国内镜像)
 const SOURCES: [(Runtime, &str, &str); 4] = [
     (Runtime::Node, "https://nodejs.org/dist", "https://npmmirror.com/mirrors/node"),
@@ -27,13 +31,15 @@ const SOURCES: [(Runtime, &str, &str); 4] = [
         "https://github.com/astral-sh/python-build-standalone/releases/download",
         "https://registry.npmmirror.com/-/binary/python-build-standalone",
     ),
-    (Runtime::Java, "https://api.adoptium.net", "https://mirrors.tuna.tsinghua.edu.cn/Adoptium"),
+    (Runtime::Java, ADOPTIUM, "https://mirrors.tuna.tsinghua.edu.cn/Adoptium"),
     (Runtime::Go, "https://go.dev/dl", "https://golang.google.cn/dl"),
 ];
 
-/// musl 系统用的 Node，(源, 国内镜像)。官方目录从 22 的后期版本才开始带 musl 版，
-/// 更早的都在 Node 项目自己的 unofficial-builds 里，目录结构与官方一致。
-const NODE_MUSL: (&str, &str) = (
+/// 官方目录里没有的 Node，(源, 国内镜像)。这是 Node 项目自己的 unofficial-builds，目录结构与官方一致。
+///
+/// 用在两种系统上：musl（官方从 22 的后期版本才开始提供），以及 glibc 低于 2.28 的老系统
+/// （CentOS 7、Amazon Linux 2、Ubuntu 18.04），官方的 18 及以后在上面启动不了。
+const NODE_EXTRA: (&str, &str) = (
     "https://unofficial-builds.nodejs.org/download/release",
     "https://registry.npmmirror.com/-/binary/node-unofficial-builds",
 );
@@ -47,6 +53,9 @@ struct Package {
     url: String,
     sha256: String,
 }
+
+/// 停止维护的 Python 只在旧发布里有，这是最后一次带着它们的发布，从新到旧：3.10、3.9、3.8。
+const PYTHON_RETIRED: &[&str] = &["20261009", "20251031", "20241002"];
 
 struct Target {
     musl: bool,
@@ -77,8 +86,13 @@ fn agent() -> ureq::Agent {
 }
 
 fn text(url: &str) -> Result<String> {
-    let hint = "连不上时可以换国内镜像：codamend mirror cn";
-    let mut res = agent().get(url).call().with_context(|| format!("无法访问 {url}\n  {hint}"))?;
+    let hint = if url.starts_with(ADOPTIUM) {
+        "Java 的版本和校验信息只有这一个来源，换镜像也没用，请稍后再试。\n  \
+         急用时先用系统的包管理器装 JDK，codamend 会自动认出来"
+    } else {
+        "连不上时可以换国内镜像：codamend mirror cn"
+    };
+    let mut res = agent().get(url).call().map_err(|e| anyhow!("无法访问 {url}（{e}）\n  {hint}"))?;
     res.body_mut().with_config().limit(64 << 20).read_to_string().with_context(|| format!("读取 {url} 失败"))
 }
 
@@ -101,30 +115,42 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
     let official = SOURCES.iter().find(|(r, ..)| *r == rt).map_or("", |(_, url, _)| url);
     let base = mirror.unwrap_or(official);
     let fits = |v: &Version| v.pre.is_none() && req.matches(rt, v, strict);
-    let none = || format!("没有符合要求的 {} 版本", rt.label());
+    let none = || format!("没有符合要求、又能在本机运行的 {} 版本", rt.label());
     match rt {
         Runtime::Node => {
-            let plat = format!("linux-{}{}", target.pick("x64", "arm64"), if target.musl { "-musl" } else { "" });
-            let base = match mirror {
-                None if target.musl => NODE_MUSL.0,
-                Some(m) if target.musl && china_mirrors().any(|(r, cn)| r == rt && cn == m) => NODE_MUSL.1,
-                _ => base,
+            let arch = target.pick("x64", "arm64");
+            let extra = match mirror {
+                None => NODE_EXTRA.0,
+                Some(m) if china_mirrors().any(|(r, cn)| r == rt && cn == m) => NODE_EXTRA.1,
+                Some(m) => m,
             };
-            let index = json(&format!("{base}/index.json"))?;
-            let version = index
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|e| e["files"].as_array().is_some_and(|f| f.iter().any(|x| x == plat.as_str())))
-                // LTS 以在线索引为准，不受内置代号表是否过时影响。
-                .filter(|e| *req != Req::Lts(None) || e["lts"].is_string())
-                .filter_map(|e| Version::parse(rt, e["version"].as_str()?))
-                .filter(|v| v.pre.is_none() && (*req == Req::Lts(None) || fits(v)))
-                .max()
-                .with_context(none)?;
-            let file = format!("node-v{version}-{plat}.tar.gz");
-            let sums = text(&format!("{base}/v{version}/SHASUMS256.txt"))?;
-            Ok(Package { url: format!("{base}/v{version}/{file}"), sha256: checksum(&sums, &file)?, version })
+            // (源, 平台名, 只要 17 及以前)。老系统上那些官方版照常能用。
+            let places = if target.musl {
+                vec![(extra, format!("linux-{arch}-musl"), false)]
+            } else if sys::glibc().is_some_and(|v| v < (2, 28)) {
+                vec![(extra, format!("linux-{arch}-glibc-217"), false), (base, format!("linux-{arch}"), true)]
+            } else {
+                vec![(base, format!("linux-{arch}"), false)]
+            };
+            for (base, plat, early) in places {
+                let index = json(&format!("{base}/index.json"))?;
+                let version = index
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["files"].as_array().is_some_and(|f| f.iter().any(|x| x == plat.as_str())))
+                    // LTS 以在线索引为准，不受内置代号表是否过时影响。
+                    .filter(|e| *req != Req::Lts(None) || e["lts"].is_string())
+                    .filter_map(|e| Version::parse(rt, e["version"].as_str()?))
+                    .filter(|v| v.pre.is_none() && (*req == Req::Lts(None) || fits(v)) && (!early || v.major() < 18))
+                    .max();
+                let Some(version) = version else { continue };
+                let file = format!("node-v{version}-{plat}.tar.gz");
+                let sums = text(&format!("{base}/v{version}/SHASUMS256.txt"))?;
+                let sha256 = checksum(&sums, &file)?;
+                return Ok(Package { url: format!("{base}/v{version}/{file}"), sha256, version });
+            }
+            bail!(none())
         }
         Runtime::Python => {
             let tag = if mirror.is_some() {
@@ -135,32 +161,38 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 const LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
                 json(LATEST)?["tag"].as_str().unwrap_or_default().to_owned()
             };
-            let sums = text(&format!("{base}/{tag}/SHA256SUMS"))?;
             let libc = if target.musl { "musl" } else { "gnu" };
-            let tail = format!(
-                "+{tag}-{}-unknown-linux-{libc}-install_only_stripped.tar.gz",
-                target.pick("x86_64", "aarch64")
-            );
-            let all: Vec<(Version, &str)> = sums
-                .lines()
-                .filter_map(|l| {
+            let mut have = BTreeSet::new();
+            // 2024 年的 musl 版不能加载动态库，建不了虚拟环境，也用不了带 C 扩展的包，不如不装。
+            let retired = PYTHON_RETIRED.iter().copied().filter(|t| !target.musl || !t.starts_with("2024"));
+            for tag in [tag.as_str()].into_iter().chain(retired) {
+                let sums = match text(&format!("{base}/{tag}/SHA256SUMS")) {
+                    Ok(sums) => sums,
+                    // 自建的镜像不一定有旧发布。
+                    Err(_) if PYTHON_RETIRED.contains(&tag) => continue,
+                    Err(e) => return Err(e),
+                };
+                let tail = format!(
+                    "+{tag}-{}-unknown-linux-{libc}-install_only_stripped.tar.gz",
+                    target.pick("x86_64", "aarch64")
+                );
+                let all = sums.lines().filter_map(|l| {
                     let file = l.split_whitespace().last()?;
                     let v = file.strip_prefix("cpython-")?.strip_suffix(&tail)?;
                     Some((Version::parse(rt, v)?, file))
-                })
-                .collect();
-            let hit = all.iter().filter(|(v, _)| fits(v)).max_by(|a, b| a.0.cmp(&b.0));
-            let (version, file) = hit.with_context(|| {
-                let have: Vec<String> = all.iter().map(|(v, _)| v.to_string()).collect();
-                format!("{}，目前可下载：{}", none(), have.join("、"))
-            })?;
-            let url = format!("{base}/{tag}/{}", file.replace('+', "%2B"));
-            Ok(Package { version: version.clone(), url, sha256: checksum(&sums, file)? })
+                });
+                let all: BTreeMap<Version, &str> = all.collect();
+                if let Some((version, file)) = all.iter().rfind(|(v, _)| fits(v)) {
+                    let url = format!("{base}/{tag}/{}", file.replace('+', "%2B"));
+                    return Ok(Package { version: version.clone(), url, sha256: checksum(&sums, file)? });
+                }
+                have.extend(all.into_keys().filter(|v| v.pre.is_none()));
+            }
+            let have: Vec<String> = have.iter().rev().map(Version::to_string).collect();
+            bail!("{}，可以下载的有：{}", none(), have.join("、"))
         }
         Runtime::Java => {
-            // 版本信息与校验和始终来自 Adoptium 官方接口，镜像只负责提供文件。
-            const API: &str = "https://api.adoptium.net/v3";
-            let info = json(&format!("{API}/info/available_releases"))?;
+            let info = json(&format!("{ADOPTIUM}/v3/info/available_releases"))?;
             let majors = |key: &str| -> Vec<u64> {
                 let mut list: Vec<u64> = info[key].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 list.sort_by(|a, b| b.cmp(a));
@@ -180,7 +212,7 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 .with_context(none)?;
             let (os, arch) = (if target.musl { "alpine-linux" } else { "linux" }, target.pick("x64", "aarch64"));
             let query = format!("architecture={arch}&image_type=jdk&os={os}&vendor=eclipse");
-            let found = json(&format!("{API}/assets/latest/{major}/hotspot?{query}"))?;
+            let found = json(&format!("{ADOPTIUM}/v3/assets/latest/{major}/hotspot?{query}"))?;
             let asset = &found[0];
             let package = &asset["binary"]["package"];
             let field = |v: &Value| v.as_str().map(str::to_owned).with_context(none);
@@ -189,15 +221,22 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 !matches!(req, Req::Exact(_) | Req::Prefix(_)) || fits(&version),
                 "Java {major} 只提供最新的 {version}。不限补丁版本时写 java@{major}"
             );
-            let url = match mirror {
-                Some(m) => format!("{m}/{major}/jdk/{arch}/{os}/{}", field(&package["name"])?),
-                None => field(&package["link"])?,
-            };
+            let (name, official) = (field(&package["name"])?, field(&package["link"])?);
+            // 下载地址和校验和出自同一个接口，它被人动了手脚的话两者会一起变，所以还要认准官方的发布页。
+            anyhow::ensure!(
+                official.starts_with("https://github.com/adoptium/"),
+                "Adoptium 接口给出的地址不是它自己的发布页，没有下载：{official}"
+            );
+            // 国内镜像只有 LTS，其余的仍从官方下载。
+            let copy = mirror.map(|m| format!("{m}/{major}/jdk/{arch}/{os}/{name}"));
+            let url = copy.filter(|url| agent().head(url).call().is_ok()).unwrap_or(official);
             Ok(Package { version, url, sha256: field(&package["checksum"])? })
         }
         Runtime::Go => {
             let index = json(&format!("{base}/?mode=json&include=all"))?;
             let arch = target.pick("amd64", "arm64");
+            // 更早的官方版要靠 glibc 启动。
+            let runs = |v: &Version| !target.musl || v.nums >= vec![1, 21];
             let (version, file) = index
                 .as_array()
                 .into_iter()
@@ -208,10 +247,12 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                     let list = e["files"].as_array()?;
                     let file =
                         list.iter().find(|f| f["os"] == "linux" && f["arch"] == arch && f["kind"] == "archive")?;
-                    fits(&v).then_some((v, file))
+                    (fits(&v) && runs(&v)).then_some((v, file))
                 })
                 .max_by(|a, b| a.0.cmp(&b.0))
-                .with_context(none)?;
+                .with_context(|| {
+                    format!("{}{}", none(), if target.musl { "。这个系统用的是 musl，要 Go 1.21 及以后" } else { "" })
+                })?;
             let field = |k: &str| file[k].as_str().map(str::to_owned).with_context(none);
             Ok(Package { version, url: format!("{base}/{}", field("filename")?), sha256: field("sha256")? })
         }
@@ -262,9 +303,38 @@ fn obtain(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Install> {
     }
     let found = scan::identify_path(ctx, &dest).into_iter().find(|i| i.runtime == rt && i.health.usable());
     found.with_context(|| {
+        let why = complaint(&dest.join("bin").join(rt.command()));
         let _ = fs::remove_dir_all(&dest);
-        format!("{} {} 下载后无法在本机运行，已清除", rt.label(), package.version)
+        format!("{} {} 在本机启动不了，已清除下载的文件{why}", rt.label(), package.version)
     })
+}
+
+/// 启动不了的原因。最常见的是精简系统缺库：Node 25 起要 libatomic，musl 版要 libstdc++。
+fn complaint(exe: &Path) -> String {
+    let out = sys::capture(Command::new(exe).arg("--version"), Duration::from_secs(10));
+    let Some(error) = out.and_then(|o| Some(o.stderr.lines().next()?.trim().to_owned())) else { return String::new() };
+    let lib = error.split([' ', ':']).find_map(|w| w.split_once(".so."));
+    let Some((name, major)) = lib.filter(|(name, _)| ["libatomic", "libstdc++"].contains(name)) else {
+        return format!("\n  {error}");
+    };
+    // Debian 和 openSUSE 的包名带着库的版本号，Arch 把这些库放在同一个包里。
+    let numbered = format!("{name}{major}");
+    let ways = [
+        ("apt-get", "install", numbered.as_str()),
+        ("zypper", "install", numbered.as_str()),
+        ("dnf", "install", name),
+        ("yum", "install", name),
+        ("apk", "add", name),
+        ("xbps-install", "", name),
+        ("pacman", "-S", "gcc-libs"),
+    ];
+    let exists = |tool: &str| ["/usr/bin", "/sbin"].iter().any(|d| Path::new(d).join(tool).exists());
+    let how = ways.iter().find(|(tool, ..)| exists(tool)).map_or(String::new(), |(tool, verb, pkg)| {
+        let sudo = if sys::euid() == 0 { "" } else { "sudo " };
+        let verb = if verb.is_empty() { String::new() } else { format!("{verb} ") };
+        format!("\n  先装上它，再重新运行刚才的命令：{sudo}{tool} {verb}{pkg}")
+    });
+    format!("\n  缺少系统库 {name}.so.{major}{how}")
 }
 
 fn fetch(rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
