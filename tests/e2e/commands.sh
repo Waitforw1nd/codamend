@@ -1,0 +1,62 @@
+#!/bin/bash
+# 日常命令：安装、切换、查询、清理、AI 代理规则。
+. "$(dirname "$0")/lib.sh"
+$CM rescue --apply >/tmp/apply 2>&1 || { cat /tmp/apply; exit 1; }
+
+section 安装与切换
+agent 'cd ~/work/missing && codamend install' > /tmp/out; same "按项目声明补齐" 0 $?
+same "补齐后项目可用" v16 "$(agent 'cd ~/work/missing && node -v' | cut -d. -f1)"
+agent 'codamend install go@1.23 java@11' > /tmp/out || cat "$ERR"
+has "安装 Java 11" 'version "11' "$(agent 'CODAMEND_JAVA=11 java -version 2>&1')"
+has "安装 Go 1.23" go1.23 "$(agent 'CODAMEND_GO=1.23 go version')"
+agent 'codamend use node@20' > /tmp/out; has "切换默认版本" '22.24.0 → 20.20.2' "$(cat /tmp/out)"
+same "切换后新终端生效" v20.20.2 "$(login 'node -v')"
+agent 'codamend use java@17' >/dev/null; same "没有登记的版本不能切换" 1 $?
+agent 'codamend use java@11' >/dev/null
+has "JAVA_HOME 跟着切换" 'version "11' "$(agent '"$JAVA_HOME/bin/java" -version 2>&1')"
+same "JAVA_HOME 的内容也换了" 11 "$(agent '. "$JAVA_HOME/release"; echo "${JAVA_VERSION%%.*}"')"
+agent 'cd ~/work/legacy && codamend use node@20 --project' >/dev/null; same "写入 .nvmrc" 20 "$(cat ~/work/legacy/.nvmrc)"
+agent 'codamend uninstall node@20' >/dev/null; has "不替别的工具卸载" 'nvm uninstall 20.20.2' "$(cat "$ERR")"
+agent 'codamend uninstall java@11' >/dev/null; has "不卸载正在用的默认版本" '先切换' "$(cat "$ERR")"
+agent 'codamend use java@21 && codamend uninstall java@11' >/dev/null; same "切走之后可以卸载" 0 $?
+has "本机已有的不重复下载" 本机已有 "$(agent 'codamend install node@18 python@3.12')"
+agent 'codamend exec --with node@20.11.0 -- node -v'; same "点名的版本没有就报错，不用相近的顶替" 1 $?
+agent 'CODAMEND_NODE=20.11.0 node -v'; has "环境变量点名也一样，并给出安装命令" 'codamend install node@20.11.0' "$(cat "$ERR")"
+agent 'codamend install node@20.11.0' >/dev/null || cat "$ERR"
+same "点名的版本一字不差" v20.11.0 "$(agent 'codamend exec --with node@20.11.0 -- node -v')"
+agent 'codamend uninstall node@20.11.0' >/dev/null; same "自己下载的可以卸载" 0 $?
+agent 'codamend use python' >/dev/null; same "不写版本时切到最高的完整版本" 0 $?
+
+section 查询
+has "which 说明原因" '.python-version 要求 3.12' "$(agent 'cd ~/work/data && codamend which python3')"
+has "which 认得手动切换" 'nvm use' "$(login 'nvm use 18 >/dev/null; codamend which node')"
+has "状态显示当前目录的版本" 'pom.xml 要求 17' "$(agent 'cd ~/work/spring && codamend')"
+has "ls --json 可解析" '"node"' "$(agent 'codamend ls --json | python3 -c "import json,sys;print(json.dumps([i[\"runtime\"] for i in json.load(sys.stdin)]))"')"
+has "exec 指定版本" v18 "$(agent 'codamend exec --with node@18 -- node -v')"
+cp $CM ~/mytool; has "程序文件改了名仍是管理工具" '"attached"' "$(agent '~/mytool doctor --json')"
+has "exec 对子进程同样有效" v18 "$(agent 'codamend exec --with node@18 -- npm exec -c "node -v"')"
+
+section 旧工具后来装的版本
+login 'nvm install 21 >/dev/null 2>&1'; echo 21 > ~/work/missing/.nvmrc
+same "nvm 新装的版本自动认得" v21 "$(agent 'cd ~/work/missing && node -v' | cut -d. -f1)"
+login 'nvm uninstall 21 >/dev/null 2>&1'; same "卸载后退回默认版本" v20.20.2 "$(agent 'cd ~/work/missing && node -v')"
+
+section 清理
+agent 'codamend clean' > /tmp/clean
+has "认出项目里的重复副本" 'work/shop/.tools/node' "$(cat /tmp/clean)"
+agent 'codamend clean ~/work/shop/.tools/node' > /tmp/merged; same "合并副本" 0 $?
+same "原路径照常可用" v18 "$(~/work/shop/.tools/node/bin/node -v | cut -d. -f1)"
+agent 'codamend undo' >/dev/null; same "合并可以撤销" directory "$(stat -c %F ~/work/shop/.tools/node)"
+agent 'codamend clean --all' >/dev/null; agent 'codamend clean --purge' > /tmp/purge
+has "彻底删除前要确认" '--yes' "$(cat /tmp/purge)"
+agent 'codamend clean --purge --yes' >/dev/null; same "释放后隔离区为空" "" "$(ls ~/.codamend/quarantine)"
+same "释放后原路径仍可用" v18 "$(~/work/shop/.tools/node/bin/node -v | cut -d. -f1)"
+agent 'codamend undo --all' >/dev/null; same "释放后再撤销，不会弄断留下的链接" v18 "$(~/work/shop/.tools/node/bin/node -v | cut -d. -f1)"
+$CM rescue --apply >/dev/null 2>&1
+
+section AI 代理规则
+mkdir -p ~/.claude && echo '# 我的规则' > ~/.claude/CLAUDE.md
+agent 'codamend agents --write ~/.claude/CLAUDE.md && codamend agents --write ~/.claude/CLAUDE.md' >/dev/null
+same "重复写入只有一份" 1 "$(grep -c 'codamend:start' ~/.claude/CLAUDE.md)"
+has "保留原有内容" '# 我的规则' "$(cat ~/.claude/CLAUDE.md)"
+finish

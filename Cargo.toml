@@ -1,0 +1,29 @@
+[package]
+name = "codamend"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "盘点、收编并修复本机开发工具链（Node.js / Python / Java / Go）"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+toml = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
