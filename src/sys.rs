@@ -2,22 +2,31 @@
 
 use std::{
     collections::HashSet,
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString, OsStr, OsString},
     fs, io,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-        io::AsRawFd,
+        io::{AsRawFd, FromRawFd, OwnedFd},
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    process::{Command, ExitStatus, Stdio},
+    ptr::null_mut,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 /// 新登录会话的默认 PATH；`/etc/environment` 没写时用它。
 pub const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// 当前进程的环境变量；设成空的等于没设。
+pub fn env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
 
 /// Rust 默认忽略 SIGPIPE，`codamend scan | head` 会因此报错退出，恢复成系统默认行为。
 pub fn restore_sigpipe() {
@@ -59,9 +68,182 @@ pub fn mtime(path: &Path) -> Option<i64> {
     fs::metadata(path).ok().map(|m| m.mtime())
 }
 
+#[cfg(test)]
+pub fn set_mtime(path: &Path, secs: u64) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+}
+
 /// 用目标程序替换当前进程；只有失败时才会返回。
 pub fn replace_process(cmd: &mut Command) -> io::Error {
     cmd.exec()
+}
+
+/// 启动本进程的程序和它的参数。
+pub fn parent() -> Option<(PathBuf, Vec<String>)> {
+    let dir = PathBuf::from(format!("/proc/{}", std::os::unix::process::parent_id()));
+    let args = fs::read(dir.join("cmdline")).ok()?;
+    let args = args.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    Some((fs::read_link(dir.join("exe")).ok()?, args))
+}
+
+/// 立刻结束启动本进程的程序，不给它收尾的机会。
+pub fn kill_parent() {
+    // SAFETY: 只发一个信号。
+    unsafe { libc::kill(libc::getppid(), libc::SIGKILL) };
+}
+
+struct Process {
+    id: u32,
+    name: String,
+    /// 启动它的进程。从外面直接放进容器里的没有，和第一个进程一样是 0。
+    parent: u32,
+}
+
+/// 从自己开始逐级向上的进程。
+fn lineage() -> impl Iterator<Item = Process> {
+    let mut next = std::process::id();
+    std::iter::from_fn(move || {
+        let id = next;
+        let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        // 程序名写在括号里，本身可能带空格和括号。
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+        let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
+        next = parent;
+        Some(Process { id, name: name.to_owned(), parent })
+    })
+}
+
+/// 这个环境变量现在的值，是不是在终端里敲命令改出来的。脚本里改的不算。
+///
+/// 往上找到启动时还不是这个值的那一层，就是它改的。只看它是怎么启动的，不读脚本的内容：
+/// 脚本可能正从管道里一段一段地来，替它读掉，剩下的步骤就没了。
+pub fn typed(name: &str) -> bool {
+    let now = std::env::var_os(name);
+    let get = |env: &[u8]| {
+        let mut vars = env.split(|b| *b == 0);
+        vars.find_map(|kv| Some(OsString::from_vec(kv.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?.to_vec())))
+    };
+    let mut found: Option<(u32, Vec<u8>)> = None;
+    for Process { id, .. } in lineage().skip(1) {
+        let Ok(env) = fs::read(format!("/proc/{id}/environ")) else { break };
+        match &mut found {
+            None if get(&env) == now => {}
+            None => found = Some((id, env)),
+            // 管道和括号里的，是那个 shell 分出来的一份，启动时的环境一模一样。
+            Some((last, same)) if *same == env => *last = id,
+            Some(_) => break,
+        }
+    }
+    found.is_some_and(|(id, _)| at_prompt(id))
+}
+
+/// 是不是终端里等人敲命令的 shell，而不是在运行脚本。
+fn at_prompt(id: u32) -> bool {
+    // 按设备号认：4 是控制台和串口，5 是 /dev/tty 和 /dev/console，136 到 143 是终端窗口和 SSH。
+    let input = fs::metadata(format!("/proc/{id}/fd/0"));
+    if !input.is_ok_and(|m| matches!(libc::major(m.rdev()), 4 | 5 | 136..=143)) {
+        return false;
+    }
+    let args = fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
+    let args = String::from_utf8_lossy(&args);
+    let mut args = args.split_terminator('\0');
+    let shell = args.next().and_then(|arg| arg.trim_start_matches('-').rsplit('/').next()).unwrap_or_default();
+    while let Some(arg) = args.next() {
+        match arg {
+            // 编辑器里的终端会这样带上自己的启动脚本。
+            "-o" | "+o" | "-O" | "+O" | "-C" | "--rcfile" | "--init-file" | "--init-command" => drop(args.next()),
+            _ if arg.starts_with("--") || arg.starts_with('+') => {}
+            _ if arg.starts_with('-') && !arg.contains('c') => {}
+            _ => return false,
+        }
+    }
+    ["sh", "bash", "dash", "zsh", "ksh", "ash", "fish"].contains(&shell)
+}
+
+pub fn in_wsl() -> bool {
+    env("WSL_DISTRO_NAME").is_some()
+}
+
+/// 容器和 WSL 里，PATH 等变量由外面给出，不写在任何启动脚本里。返回会话最初得到的环境，普通机器上没有。
+///
+/// 往上找，最后一个读得到环境的进程就是会话的入口：`docker exec` 启动的程序、WSL 的登录 shell。
+/// `/proc` 里存的是进程启动那一刻的环境，没有被启动脚本改过。
+///
+/// 有两种例外。`docker exec … bash -lc 'codamend rescue'`：bash 读完启动脚本，就换成了我们；tmux 的后台进程：
+/// 它是从终端里启动的。这时改看容器的第一个进程，它的环境同样来自镜像；没有权限看，第二个返回值就是真。
+pub fn given_env() -> Option<(Vec<u8>, bool)> {
+    let mut found = None;
+    let mut entered = false;
+    for Process { id, name, parent } in lineage() {
+        // 经由 SSH 进来的会话不继承容器的环境。
+        if name.starts_with("sshd") || name == "dropbear" {
+            return None;
+        }
+        let init = ["systemd", "init", "SessionLeader"].contains(&name.as_str()) || name.starts_with("Relay(");
+        let env = fs::read(format!("/proc/{id}/environ")).ok().filter(|env| !env.is_empty() && !init);
+        let Some(env) = env else { break };
+        found = Some((id, env));
+        entered = parent == 0 && id != 1;
+    }
+    let marks = ["/.dockerenv", "/run/.containerenv"].iter().any(|f| Path::new(f).exists());
+    let outside = entered || marks || in_wsl() || env("KUBERNETES_SERVICE_HOST").is_some();
+    let (id, given) = found.filter(|_| outside)?;
+    // 只有 shell 会设 SHLVL。distrobox 例外：它把宿主机的环境整个带进来，里面本来就有，另外会设 CONTAINER_ID。
+    let has = |env: &[u8], name: &[u8]| env.split(|b| *b == 0).any(|kv| kv.starts_with(name));
+    let touched = |env: &[u8]| has(env, b"SHLVL=") && !has(env, b"CONTAINER_ID=");
+    // 容器里的一切都来自第一个进程，不管它自己是怎么来的，除非它就是我们。
+    if !touched(&given) || (id == 1 && std::process::id() != 1) {
+        return Some((given, false));
+    }
+    // 与宿主机共用进程编号时，1 号不是这个容器里的。
+    let space = |id: &str| fs::read_link(format!("/proc/{id}/ns/mnt")).ok();
+    let inside = id != 1 && !in_wsl() && space("1").is_some_and(|first| Some(first) == space("self"));
+    let first = inside.then(|| fs::read("/proc/1/environ").ok()).flatten().filter(|env| !env.is_empty());
+    let given = first.unwrap_or(given);
+    let touched = touched(&given);
+    Some((given, touched))
+}
+
+/// Ctrl-C、`kill`、关闭终端。
+const STOP: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOPPED.store(true, Ordering::Relaxed);
+}
+
+/// 存续期间，要求退出的信号只记一笔：改到一半的东西要先退回去。
+pub struct Hold([libc::sighandler_t; 3]);
+
+pub fn hold() -> Hold {
+    Hold(STOP.map(|signal| {
+        // SAFETY: 处理函数只写一个原子变量。
+        unsafe {
+            let old = libc::signal(signal, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            // nohup 让它忽略的，照旧忽略。
+            if old == libc::SIG_IGN {
+                libc::signal(signal, old);
+            }
+            old
+        }
+    }))
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // SAFETY: 换回原来的处置。
+        STOP.iter().zip(self.0).for_each(|(signal, old)| unsafe { _ = libc::signal(*signal, old) });
+        // 事情已经做完才收到的，不影响接下来的汇报。
+        if !self.0.contains(&(stop as extern "C" fn(libc::c_int) as libc::sighandler_t)) {
+            STOPPED.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `hold` 期间有没有收到过要求退出的信号。
+pub fn stopped() -> bool {
+    STOPPED.load(Ordering::Relaxed)
 }
 
 /// 前台运行并等待，返回退出码。Ctrl-C 只交给子进程处理，自己不能先退出。
@@ -82,8 +264,20 @@ pub fn file_id(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
+/// 能不能往这个目录里写。
+pub fn can_write(dir: &Path) -> bool {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap_or_default();
+    // SAFETY: 传入的是以 NUL 结尾的字符串。
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
 pub fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// 与主人不同组的账户也能运行它，是目录的话能进得去。
+pub fn open_to_all(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o001 != 0)
 }
 
 pub fn make_executable(path: &Path) -> io::Result<()> {
@@ -124,6 +318,19 @@ fn sibling(path: &Path, tag: &str) -> PathBuf {
     path.with_file_name(format!(".{name}.codamend-{tag}-{}", std::process::id()))
 }
 
+/// 清掉 `path` 旁边的半成品：写到一半、搬到一半被强制结束时会留下。
+pub fn tidy(path: &Path) {
+    for path in [path, &real_path(path)] {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { continue };
+        let mark = format!(".{}.codamend-", name.to_string_lossy());
+        let half = |e: &fs::DirEntry| e.file_name().to_string_lossy().starts_with(&mark);
+        for e in fs::read_dir(dir).into_iter().flatten().flatten().filter(half) {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let _ = if is_dir { fs::remove_dir_all(e.path()) } else { fs::remove_file(e.path()) };
+        }
+    }
+}
+
 /// 原子写入：保留原有权限与属主；目标是符号链接时写到它指向的文件，不破坏 dotfiles 仓库。
 pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -152,7 +359,18 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
         e.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy | io::ErrorKind::ReadOnlyFilesystem
     );
-    if blocked && old.is_some() { fs::write(&real, text) } else { Err(e) }
+    if !blocked || old.is_none() {
+        return Err(e);
+    }
+    // 尽快落盘：在那之前断电，留下的可能是空文件。记录里有原文，`Step::revert` 认得出半截的。
+    let file = fs::OpenOptions::new().write(true).truncate(true).open(&real)?;
+    io::Write::write_all(&mut &file, text.as_bytes())?;
+    file.sync_all()
+}
+
+/// 让目录里刚改过的名字落盘，断电后也还在。有的文件系统不支持，只是少一层保险。
+pub fn sync_dir(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
 }
 
 /// 占住一块磁盘空间。不支持预分配的文件系统上，只是少一层保险。
@@ -166,18 +384,52 @@ pub fn reserve(path: &Path, bytes: u64) -> io::Result<()> {
     if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) { Ok(()) } else { Err(e) }
 }
 
+/// 能放临时文件的地方。
+///
+/// 磁盘写满正是用户会来运行 doctor 和 clean 的时候：`/tmp` 写不进去就换到内存盘，
+/// 否则每个程序都“运行失败”，好好的环境会被说成全坏了。
+pub fn scratch() -> Option<&'static Path> {
+    static BASE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let writable = |dir: &PathBuf| {
+        let probe = dir.join(format!(".codamend-{}", std::process::id()));
+        // 要真的写点内容：磁盘满了照样能建空文件。
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe);
+        let wrote = file.and_then(|file| io::Write::write_all(&mut &file, &[0; 64 << 10]));
+        let _ = fs::remove_file(&probe);
+        wrote.is_ok()
+    };
+    let places = || [std::env::temp_dir(), "/dev/shm".into(), format!("/run/user/{}", euid()).into()];
+    BASE.get_or_init(|| places().into_iter().find(writable)).as_deref()
+}
+
 /// 新建一个只有自己能读的临时目录：里面会放环境变量，可能含有令牌。
 ///
 /// 目录已存在就换个名字，绝不复用，防止别人抢先建好同名目录。
 pub fn temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU32 = AtomicU32::new(0);
+    let base = scratch().map_or_else(std::env::temp_dir, Path::to_owned);
     loop {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("codamend-{tag}-{}-{n}", std::process::id()));
+        let dir = base.join(format!("codamend-{tag}-{}-{n}", std::process::id()));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            // 磁盘满等其他错误留给随后的写入去报告。
+            // 其他错误留给随后的写入去报告。
             _ => return dir,
+        }
+    }
+}
+
+/// 清掉以前被强制结束时留下的临时目录，里面有环境变量的副本。
+pub fn sweep() {
+    let Some(base) = scratch() else { return };
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        // 别的容器可能共用这个目录，那里的进程在这边看不到，所以只清旧的。
+        let old = |m: fs::Metadata| m.modified().ok()?.elapsed().ok().map(|age| age > Duration::from_secs(3600));
+        let ours = |m: &fs::Metadata| m.is_dir() && m.uid() == euid();
+        if entry.file_name().as_bytes().starts_with(b"codamend-")
+            && entry.metadata().ok().filter(ours).and_then(old) == Some(true)
+        {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -189,52 +441,97 @@ pub struct Captured {
     pub elapsed: Duration,
 }
 
-/// 在独立会话里运行命令并收集输出，超时连同它的子进程一起结束。
+/// 试跑一个程序最多等多久。机械硬盘上的冷启动、虚拟机里都可能要好几秒，宁可多等，不能把好的说成坏的。
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// 在独立会话里运行命令并收集输出，没能跑完时返回给用户看的原因。
+pub fn capture(cmd: &mut Command) -> Result<Captured, String> {
+    capture_within(cmd, PATIENCE)
+}
+
+/// 指定时限的 `capture`，超时连同它的子进程一起结束。机器忙时会自动放宽。
 ///
-/// 必须脱离当前终端：交互式 shell 会抢占前台进程组，否则我们自己会被挂起。
 /// 输出落到文件而不是管道：启动脚本可能留下后台进程占着管道不放。
-pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<Captured> {
+pub fn capture_within(cmd: &mut Command, timeout: Duration) -> Result<Captured, String> {
+    let failed = |e: io::Error| format!("无法启动：{e}");
     let dir = temp_dir("run");
     let result = (|| {
         let (out, err) = (dir.join("out"), dir.join("err"));
-        cmd.stdin(Stdio::null()).stdout(fs::File::create(&out).ok()?).stderr(fs::File::create(&err).ok()?);
-        // SAFETY: 闭包只调用异步信号安全的 setsid。
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            })
-        };
-        let start = Instant::now();
-        let mut child = cmd.spawn().ok()?;
-        let status = loop {
-            let late = start.elapsed() > timeout;
-            match child.try_wait().ok()? {
-                Some(status) => break status,
-                None if late && start.elapsed() > timeout.mul_f64(crowding()) => {
-                    // SAFETY: 子进程是自己会话的首进程，负号表示整个进程组。
-                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                    let _ = child.wait();
-                    return None;
-                }
-                None => std::thread::sleep(Duration::from_millis(if late { 100 } else { 2 })),
-            }
-        };
-        let elapsed = start.elapsed();
+        cmd.stdin(Stdio::null());
+        cmd.stdout(fs::File::create(&out).map_err(failed)?).stderr(fs::File::create(&err).map_err(failed)?);
+        let (status, elapsed) = run_apart(cmd, timeout)?;
         let read = |p| fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        Some(Captured { ok: status.success(), stdout: read(&out), stderr: read(&err), elapsed })
+        Ok(Captured { ok: status.success(), stdout: read(&out), stderr: read(&err), elapsed })
     })();
     let _ = fs::remove_dir_all(dir);
     result
 }
 
-/// 每个 CPU 上排着几个任务，1 到 10。
+/// 输出接到一个伪终端上运行，`[ -t 1 ]` 因此成立；输入取自文件。屏幕上的内容不要。
+pub fn run_on_screen(cmd: &mut Command, input: &Path) -> Result<(), String> {
+    let failed = |e: io::Error| format!("无法启动：{e}");
+    let (mut screen, mut line) = (-1, -1);
+    // SAFETY: 两个整数由 openpty 写入，其余参数可以为空。
+    if unsafe { libc::openpty(&mut screen, &mut line, null_mut(), null_mut(), null_mut()) } != 0 {
+        return Err(failed(io::Error::last_os_error()));
+    }
+    // SAFETY: 刚打开的描述符，除此之外没有别的所有者。
+    let (screen, line) = unsafe { (fs::File::from_raw_fd(screen), OwnedFd::from_raw_fd(line)) };
+    cmd.stdin(fs::File::open(input).map_err(failed)?);
+    cmd.stdout(line.try_clone().map_err(failed)?).stderr(line);
+    // 没人读的话，写满缓冲区之后它就卡住了。那一头全部关闭时读会报错，线程随之结束。
+    std::thread::spawn(move || io::copy(&mut &screen, &mut io::sink()));
+    run_apart(cmd, PATIENCE).map(|_| ())
+}
+
+/// 在独立会话里跑完一条命令。
+///
+/// 必须脱离当前终端：交互式 shell 会抢占前台进程组，否则我们自己会被挂起。
+fn run_apart(cmd: &mut Command, timeout: Duration) -> Result<(ExitStatus, Duration), String> {
+    let failed = |e: io::Error| format!("无法启动：{e}");
+    // SAFETY: 闭包只做系统调用，都是异步信号安全的。
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            // 脱离终端之后收不到 Ctrl-C。我们被打断时让它一起结束，不留在后台空转。
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+            Ok(())
+        })
+    };
+    let start = Instant::now();
+    let mut child = cmd.spawn().map_err(failed)?;
+    loop {
+        let late = start.elapsed() > timeout;
+        match child.try_wait().map_err(failed)? {
+            Some(status) => return Ok((status, start.elapsed())),
+            None if stopped() || late && start.elapsed() > timeout.mul_f64(crowding()) => {
+                // SAFETY: 子进程是自己会话的首进程，负号表示整个进程组。
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                return Err(format!("等了 {} 秒没有响应", start.elapsed().as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(if late { 100 } else { 2 })),
+        }
+    }
+}
+
+/// 每个 CPU 上排着几个任务，1 到 5。
 ///
 /// 机器很忙时，正常的命令也会慢上好几倍。时限不跟着放宽，就会把它误判成运行不了。
 fn crowding() -> f64 {
     let load = fs::read_to_string("/proc/loadavg").ok().and_then(|t| t.split(' ').next()?.parse().ok());
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    (load.unwrap_or(0.0) / cpus as f64).clamp(1.0, 10.0)
+    (load.unwrap_or(0.0) / cpus as f64).clamp(1.0, 5.0)
+}
+
+/// 需要管理员权限的命令前缀。root 用户的容器里往往没有 sudo。
+pub fn sudo() -> &'static str {
+    if euid() == 0 { "" } else { "sudo " }
+}
+
+/// 写进 shell 命令里的路径。
+pub fn quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// 当前用户的登录 shell。
@@ -243,10 +540,21 @@ pub fn login_shell() -> PathBuf {
     from_env.or_else(|| account().map(|(_, shell)| shell).filter(|p| p.is_file())).unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// 会话一开始所在的目录。
+pub fn start_dir(env: &std::collections::BTreeMap<String, String>) -> &Path {
+    env.get("HOME").map(Path::new).filter(|p| p.is_dir()).unwrap_or(Path::new("/"))
+}
+
 /// 家目录。系统服务里通常没有 HOME 变量，这时查账户库，垫片在那里也要能用。
 pub fn home_dir() -> Option<PathBuf> {
     let from_env = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
     from_env.or_else(|| account().map(|(home, _)| home).filter(|p| p.is_absolute()))
+}
+
+/// 解开路径里的符号链接；还不存在的部分原样保留。
+pub fn real_path(path: &Path) -> PathBuf {
+    let base = path.ancestors().find_map(|dir| Some((fs::canonicalize(dir).ok()?, path.strip_prefix(dir).ok()?)));
+    base.map_or_else(|| path.to_owned(), |(real, rest)| real.components().chain(rest.components()).collect())
 }
 
 /// 路径属于本机哪个其他用户；`home_only` 时只看是否位于他的家目录里。
@@ -276,54 +584,63 @@ fn account() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// 不属于本机磁盘的挂载点：虚拟文件系统、网络盘、容器层、WSL 里的 Windows 盘。
-pub fn foreign_mounts() -> HashSet<PathBuf> {
-    const SKIP: &[&str] = &[
-        "proc",
-        "sysfs",
-        "devtmpfs",
-        "devpts",
-        "securityfs",
-        "pstore",
-        "bpf",
-        "tracefs",
-        "debugfs",
-        "configfs",
-        "fusectl",
-        "mqueue",
-        "hugetlbfs",
-        "binfmt_misc",
-        "autofs",
-        "nsfs",
-        "rpc_pipefs",
-        "efivarfs",
-        "ramfs",
-        "squashfs",
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "9p",
-        "drvfs",
-        "virtiofs",
-        "ceph",
-        "glusterfs",
-        "overlay",
-    ];
+/// 放着用户文件、但不在本机磁盘上的：网络盘、虚拟机共享目录、WSL 里的 Windows 盘。
+const REMOTE: &[&str] =
+    &["nfs", "nfs4", "cifs", "smb3", "9p", "drvfs", "virtiofs", "ceph", "glusterfs", "fuse.sshfs", "fuse.rclone"];
+/// 虚拟文件系统和容器层，里面没有用户的文件。
+const VIRTUAL: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "securityfs",
+    "pstore",
+    "bpf",
+    "tracefs",
+    "debugfs",
+    "configfs",
+    "fusectl",
+    "mqueue",
+    "hugetlbfs",
+    "binfmt_misc",
+    "autofs",
+    "nsfs",
+    "rpc_pipefs",
+    "efivarfs",
+    "ramfs",
+    "squashfs",
+    "overlay",
+];
+
+/// 全部挂载点：(目录, 文件系统类型)。
+fn mounts() -> Vec<(PathBuf, String)> {
     let text = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    text.lines()
-        .filter_map(|line| {
-            let mut f = line.split(' ').skip(1);
-            let (dir, kind) = (f.next()?, f.next()?);
-            let foreign = SKIP.contains(&kind) || kind.starts_with("cgroup") || kind.starts_with("fuse.");
-            // 容器里根目录本身就是 overlay。
-            (foreign && dir != "/").then(|| PathBuf::from(unescape_mount(dir)))
-        })
-        .collect()
+    let parse = |line: &str| {
+        let mut f = line.split(' ').skip(1);
+        Some((PathBuf::from(unescape_mount(f.next()?)), f.next()?.to_owned()))
+    };
+    text.lines().filter_map(parse).collect()
+}
+
+/// 不属于本机磁盘的挂载点，全盘扫描时跳过。
+pub fn foreign_mounts() -> HashSet<PathBuf> {
+    let foreign = |kind: &str| {
+        REMOTE.contains(&kind) || VIRTUAL.contains(&kind) || kind.starts_with("cgroup") || kind.starts_with("fuse.")
+    };
+    // 容器里根目录本身就是 overlay。
+    mounts().into_iter().filter(|(dir, kind)| foreign(kind) && dir != Path::new("/")).map(|(dir, _)| dir).collect()
+}
+
+/// 扫描没有覆盖到、但可能放着用户项目的挂载点。
+pub fn remote_mounts() -> Vec<PathBuf> {
+    // WSL 自己也用 9p 挂了几个系统目录。
+    let inner = |dir: &Path| ["/usr", "/run", "/mnt/wslg", "/init"].iter().any(|p| dir.starts_with(p));
+    let remote = mounts().into_iter().filter(|(dir, kind)| REMOTE.contains(&kind.as_str()) && !inner(dir));
+    remote.map(|(dir, _)| dir).collect()
 }
 
 /// `/proc/mounts` 用八进制转义空格等字符。
-fn unescape_mount(s: &str) -> std::ffi::OsString {
+fn unescape_mount(s: &str) -> OsString {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -332,7 +649,7 @@ fn unescape_mount(s: &str) -> std::ffi::OsString {
         out.push(code.unwrap_or(b[i]));
         i += if code.is_some() { 4 } else { 1 };
     }
-    std::ffi::OsString::from_vec(out)
+    OsString::from_vec(out)
 }
 
 /// 本地时间，形如 `20261224-163012`，用作记录编号。
@@ -340,7 +657,7 @@ pub fn stamp() -> String {
     let mut buf = [0u8; 32];
     // SAFETY: 缓冲区足够容纳固定长度的格式，tm 由 localtime_r 完整写入。
     unsafe {
-        let now = libc::time(std::ptr::null_mut());
+        let now = libc::time(null_mut());
         let mut tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
         let fmt = CString::new("%Y%m%d-%H%M%S").unwrap_or_default();
@@ -350,11 +667,32 @@ pub fn stamp() -> String {
 }
 
 /// 独占锁，防止两个 codamend 同时改环境。返回的文件关闭即释放。
+///
+/// 别人占着时等一会儿：并行编译会同时启动许多垫片，其中一个在更新登记时，其余的等它做完就好。
 pub fn lock(path: &Path) -> io::Result<Option<fs::File>> {
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    let start = Instant::now();
+    while !grab(&file) {
+        // 占着它的正是启动我们的那个 codamend 时，等下去就成了互相等。
+        let holder: Option<u32> = fs::read_to_string(path).ok().and_then(|pid| pid.trim().parse().ok());
+        if start.elapsed() > PATIENCE / 2 || holder.is_some_and(|holder| lineage().any(|p| p.id == holder)) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 只是给等待的人看的，写不进去也不要紧。
+    let _ = file.set_len(0).and_then(|()| io::Write::write_all(&mut &file, std::process::id().to_string().as_bytes()));
+    Ok(Some(file))
+}
+
+fn grab(file: &fs::File) -> bool {
     // SAFETY: 描述符在 file 存活期间有效。
-    let got = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    Ok(got.then_some(file))
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// 同 `lock`，但别人占着时不等。
+pub fn lock_now(path: &Path) -> Option<fs::File> {
+    fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok().filter(grab)
 }
 
 /// 只装了 musl、没有 glibc 加载器的系统（Alpine 等）需要另一套二进制。
@@ -369,7 +707,7 @@ pub fn is_musl() -> bool {
 
 /// glibc 的版本，如 (2, 17)。musl 系统没有。
 pub fn glibc() -> Option<(u64, u64)> {
-    let out = capture(Command::new("getconf").arg("GNU_LIBC_VERSION"), Duration::from_secs(5))?;
+    let out = capture(Command::new("getconf").arg("GNU_LIBC_VERSION")).ok()?;
     let (major, minor) = out.stdout.trim().strip_prefix("glibc ")?.split_once('.')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
@@ -435,10 +773,42 @@ mod tests {
     #[test]
     fn capture_times_out_and_kills_children() {
         let start = Instant::now();
-        assert!(capture(Command::new("sh").args(["-c", "sleep 30 & sleep 30"]), Duration::from_millis(150)).is_none());
+        let slow = capture_within(Command::new("sh").args(["-c", "sleep 30 & sleep 30"]), Duration::from_millis(150));
+        assert!(slow.is_err_and(|why| why.contains("没有响应")));
+        assert!(capture(&mut Command::new("/nonexistent")).is_err_and(|why| why.contains("无法启动")));
         assert!(start.elapsed() < Duration::from_secs(5));
-        let out = capture(Command::new("sh").args(["-c", "echo a; echo b >&2"]), Duration::from_secs(5)).unwrap();
+        let out = capture(Command::new("sh").args(["-c", "echo a; echo b >&2"])).unwrap();
         assert_eq!((out.ok, out.stdout.as_str(), out.stderr.as_str()), (true, "a\n", "b\n"));
+    }
+
+    #[test]
+    fn output_can_look_like_a_terminal() {
+        let dir = temp_dir("screen");
+        let (input, seen) = (dir.join("in"), dir.join("seen"));
+        fs::write(&input, "[ -t 1 ] && [ ! -t 0 ] && printf '%100000s' x && echo ok > \"$SEEN\"\n").unwrap();
+        run_on_screen(Command::new("sh").env("SEEN", &seen), &input).unwrap();
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "ok\n", "输出很多也不能卡住");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn locks_wait_for_others_but_never_for_an_ancestor() {
+        let dir = temp_dir("lock");
+        let path = dir.join("lock");
+        let held = lock(&path).unwrap().unwrap();
+        let start = Instant::now();
+        assert!(lock(&path).unwrap().is_none(), "占着它的就是自己");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // 换成一个与我们无关的进程占着：等它放手。
+        fs::write(&path, "0").unwrap();
+        let waiting = std::thread::scope(|scope| {
+            let job = scope.spawn(|| lock(&path).unwrap().is_some());
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+            job.join().unwrap()
+        });
+        assert!(waiting);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

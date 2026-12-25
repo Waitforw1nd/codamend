@@ -1,0 +1,323 @@
+//! 还有谁写死了某份安装的路径。
+//!
+//! PATH、项目声明和虚拟环境之外，别处的链接、脚本首行、定时任务、系统服务、编辑器和 AI 代理的配置里
+//! 也会直接写着路径。建议卸载之前都要看一遍：它们坏了，用户往往过很久才发现。
+
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
+
+use crate::{model::Install, owner, probe::ShellKind, rc, state::Ctx, sys, walk};
+
+/// 家目录里要看的目录和往下看几层：shell 和编辑器的配置、自启动、用户服务、AI 代理、JetBrains 登记的 SDK。
+const HOME: &[(&str, u16)] = &[
+    ("", 0),
+    (".config", 3),
+    (".bashrc.d", 1),
+    (".profile.d", 1),
+    (".zshrc.d", 1),
+    (".zsh", 1),
+    (".oh-my-zsh/custom", 2),
+    (".vim", 2),
+    (".emacs.d", 1),
+    (".doom.d", 1),
+    (".ipython", 2),
+    (".jupyter", 1),
+    (".local/share/jupyter/kernels", 2),
+    (".local/share/applications", 1),
+    (".local/share/systemd/user", 1),
+    (".claude", 0),
+    (".claude/hooks", 1),
+    (".codex", 0),
+    (".gemini", 0),
+    (".cursor", 0),
+    (".codeium/windsurf", 0),
+    (".vscode-server/data/Machine", 0),
+    (".cursor-server/data/Machine", 0),
+    (".m2", 0),
+    (".gradle", 0),
+    (".gradle/init.d", 1),
+    (".pm2", 0),
+    (".cargo", 0),
+];
+const SYSTEM: &[(&str, u16)] = &[
+    ("/etc/crontab", 0),
+    ("/var/spool/cron", 2),
+    ("/etc/cron.d", 1),
+    ("/etc/cron.hourly", 1),
+    ("/etc/cron.daily", 1),
+    ("/etc/cron.weekly", 1),
+    ("/etc/cron.monthly", 1),
+    ("/etc/systemd/system", 2),
+    ("/etc/systemd/user", 2),
+    ("/usr/local/lib/systemd/system", 1),
+    ("/usr/lib/systemd/system", 1),
+    ("/etc/init.d", 1),
+    ("/etc/rc.local", 0),
+    ("/etc/environment", 0),
+    ("/etc/profile.d", 1),
+    ("/etc/supervisor/conf.d", 1),
+    ("/etc/supervisord.d", 1),
+];
+const IN_PROJECT: &[(&str, u16)] = &[
+    ("", 0),
+    ("scripts", 1),
+    ("bin", 1),
+    (".vscode", 0),
+    (".cursor", 0),
+    (".claude", 0),
+    (".idea", 1),
+    (".husky", 1),
+    (".devcontainer", 0),
+];
+/// 浏览器、聊天软件的数据，缓存，和装进来的插件。里面没有用户自己写的配置，却有成千上万个文件。
+const SKIP_DIRS: &[&str] = &[
+    "google-chrome",
+    "google-chrome-beta",
+    "chromium",
+    "BraveSoftware",
+    "microsoft-edge",
+    "vivaldi",
+    "opera",
+    "Slack",
+    "discord",
+    "Signal",
+    "logs",
+    "History",
+    "workspaceStorage",
+    "globalStorage",
+    "blob_storage",
+    "IndexedDB",
+    "Local Storage",
+    "Session Storage",
+    "Service Worker",
+    "Crashpad",
+    "node_modules",
+    ".git",
+    "elpa",
+    "straight",
+    "plugged",
+    "bundle",
+    "undo",
+    "swap",
+    "backup",
+];
+/// 家目录在各种文件里的写法：shell、VS Code 和 Cursor、JetBrains、systemd。
+const HOME_NAMES: &[&str] = &["${HOME}", "$HOME", "${env:HOME}", "${userHome}", "$USER_HOME$", "%h"];
+/// 更大的多半是数据。配置文件都不大，`~/.claude.json` 这类边用边长的可能有几兆。
+const LIMIT: u64 = 16 << 20;
+const PROJECT_LIMIT: u64 = 256 << 10;
+
+/// (写着它的文件或链接, 指向的真实位置)
+pub struct Refs(Vec<(PathBuf, PathBuf)>);
+
+impl Refs {
+    /// `links` 是全盘扫描时见到的、指向某份安装的链接；`bins` 是用户自己放命令的目录。
+    pub fn gather(ctx: &Ctx, links: &[PathBuf], projects: &[PathBuf], bins: &[PathBuf]) -> Self {
+        let mut found: Vec<(PathBuf, PathBuf)> =
+            links.iter().filter_map(|l| Some((l.clone(), fs::canonicalize(l).ok()?))).collect();
+        let mut look = |who: &Path, text: &str| {
+            found.extend(paths(text, &ctx.home).into_iter().map(|real| (who.to_owned(), real)));
+        };
+        let home = files_in(HOME.iter().map(|(d, depth)| (ctx.home.join(d), *depth)));
+        // 家目录下只看点文件，其余的是用户的文档和数据。
+        let hidden = |f: &PathBuf| f.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+        let mut files: Vec<PathBuf> = home.into_iter().filter(|f| f.parent() != Some(&ctx.home) || hidden(f)).collect();
+        let vars = [("HOME".to_owned(), ctx.home.display().to_string())].into();
+        // 很多人把配置拆到别的文件里，再由启动脚本加载。
+        for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+            for rc in rc::paths(shell, &ctx.home, &vars) {
+                files.extend(rc::sourced(&read(&rc, LIMIT, false), &vars));
+            }
+        }
+        files.push(ctx.home.join(".ssh/config"));
+        files.extend(files_in(SYSTEM.iter().map(|(d, depth)| (d.into(), *depth))));
+        // 同一个服务在 /etc/systemd/system 里往往有好几个链接，只看一次，报出最直接的那个。
+        files.sort_by_key(|f| f.components().count());
+        let mut seen = BTreeSet::new();
+        for file in files.into_iter().filter(|f| !is_noise(f)) {
+            if seen.insert(sys::real_path(&file)) {
+                look(&file, &read(&file, LIMIT, false));
+            }
+        }
+        let inner = projects.iter().flat_map(|dir| IN_PROJECT.iter().map(|(d, depth)| (dir.join(d), *depth)));
+        for file in files_in(inner).into_iter().filter(|f| !is_noise(f) && f.parent() != Some(&ctx.home)) {
+            look(&file, &read(&file, PROJECT_LIMIT, false));
+        }
+        // 用户自己的命令只看脚本，编译好的程序不用读。/usr/local 里的脚本多半是管理员写的，一样要看。
+        let system = ["/usr/local/bin", "/usr/local/sbin"].map(PathBuf::from);
+        let dirs: BTreeSet<&PathBuf> = bins.iter().chain(&system).collect();
+        for file in dirs.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
+            look(&file.path(), &read(&file.path(), LIMIT, true));
+        }
+        if let Ok(out) = sys::capture(Command::new("crontab").arg("-l")) {
+            look(Path::new("crontab"), &out.stdout);
+        }
+        Refs(found)
+    }
+
+    /// 谁指着这份安装。它自己和它的管理器内部的不算，卸载时会一起处理。
+    pub fn to(&self, ctx: &Ctx, install: &Install) -> BTreeSet<&Path> {
+        let home = owner::territory(&install.root, &ctx.layout.root);
+        let bin = ctx.home.join(".local/bin");
+        let inner = |who: &Path| {
+            // 管理器内部只有“当前版本”“默认版本”这两种链接表示有人在用。
+            let picked = ["current", "default"].iter().any(|n| who.ends_with(n));
+            // uv 装 Python 时会在这里放 python3.12 这样的链接，卸载时自己删掉。
+            let name = who.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            let by_uv = install.owner.name == "uv" && who.parent() == Some(&bin) && name.starts_with("python");
+            let own = home.as_ref().is_some_and(|h| who.starts_with(h));
+            // fnm 给每个终端各建一个通往它的链接，从那里看进去的还是它自己。
+            let place = who.parent().map(sys::real_path).unwrap_or_default();
+            place.starts_with(&install.root) || by_uv || (own && !picked)
+        };
+        self.0
+            .iter()
+            .filter(|(who, real)| part_of(install, real) && !inner(who))
+            .map(|(who, _)| who.as_path())
+            .collect()
+    }
+}
+
+/// `real` 是不是这份安装里的。系统目录里还有别的程序，只有它自己算。
+pub fn part_of(install: &Install, real: &Path) -> bool {
+    if install.exclusive() { real.starts_with(&install.root) } else { real == install.exe }
+}
+
+/// 展开其中的目录，单个的文件原样返回。链接也要：管理员常把写好的服务链接到 /etc 里。
+fn files_in(places: impl Iterator<Item = (PathBuf, u16)>) -> Vec<PathBuf> {
+    let (dirs, files): (Vec<_>, Vec<_>) = places.partition(|(p, _)| p.is_dir());
+    let out = Mutex::new(files.into_iter().map(|(p, _)| p).collect::<Vec<_>>());
+    let visit = |dir: &Path, entries: &[walk::Entry]| {
+        let files = entries.iter().filter(|e| e.kind != walk::Kind::Dir).map(|e| dir.join(&e.name));
+        out.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
+        true
+    };
+    let skip = |_: &Path, name: &OsStr| {
+        SKIP_DIRS.iter().any(|s| name == *s)
+            || name.to_str().is_some_and(|n| n.contains("Cache") || n.contains("cache"))
+    };
+    walk::walk(dirs, visit, skip);
+    out.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 提到了路径也不表示在用的：历史记录、备份、日志、包管理器的锁文件。放密码的不用看。
+fn is_noise(file: &Path) -> bool {
+    let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let secret = [".netrc", ".pgpass", ".my.cnf", ".git-credentials", ".Xauthority", ".ICEauthority"].contains(&name);
+    let part = ["history", "hist", "viminfo", ".zcompdump", ".pre-oh-my-zsh"].iter().any(|p| name.contains(p));
+    let tail = [".bak", ".old", ".orig", ".save", ".swp", "~", ".log", ".lock", "-lock.json", "-lock.yaml", ".sum"];
+    secret || part || tail.iter().any(|t| name.ends_with(t))
+}
+
+/// 读不了、太大或不是文本的，都当作空的。
+fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
+    let load = || {
+        let mut file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= limit)?;
+        let mut head = [0; 2];
+        if only_scripts && (meta.len() < 2 || file.read_exact(&mut head).is_err() || head != *b"#!") {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    };
+    load().unwrap_or_default()
+}
+
+/// 文本里写着的、确实存在的绝对路径，已经解开链接。注释里的不算。
+///
+/// 家目录的各种写法都认得，见 `HOME_NAMES`。
+fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
+    // 家目录名里可能有空格，切分之前先换成一个记号。
+    const MARK: &str = "\u{1}";
+    let mut full = String::new();
+    for line in text.lines().filter(|l| l.starts_with("#!") || !l.trim_start().starts_with(['#', ';'])) {
+        full += line.trim_start_matches("#!");
+        full.push('\n');
+    }
+    let home = home.display().to_string();
+    for name in [home.as_str(), &home.replace(' ', "\\ ")].iter().chain(HOME_NAMES) {
+        full = full.replace(name, MARK);
+    }
+    // fish 把变量存成文件时，用这个写法隔开列表里的各项。
+    let full = full.replace("\\x1e", " ");
+    let words: BTreeSet<&str> = full.split(|c: char| c.is_whitespace() || "\"'`:=,;()[]{}<>|&".contains(c)).collect();
+    let absolute = words.into_iter().filter_map(|word| {
+        let word = word.trim_end_matches('\\').replace(MARK, &home);
+        let word = word.strip_prefix("~/").map_or(word.clone(), |rest| format!("{home}/{rest}"));
+        (word.starts_with('/') && word.len() > 1).then(|| PathBuf::from(word))
+    });
+    absolute.filter_map(|p| fs::canonicalize(p).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_paths_however_the_home_directory_is_written() {
+        for name in ["refs", "refs 我的 家"] {
+            let home = fs::canonicalize(sys::temp_dir(name)).unwrap();
+            for name in ["a", "b", "c", "d", "e", "f", "g", "h", "off"] {
+                fs::create_dir_all(home.join(name).join("bin")).unwrap();
+                fs::write(home.join(name).join("bin/node"), "").unwrap();
+            }
+            std::os::unix::fs::symlink(home.join("f"), home.join("link")).unwrap();
+            let text = format!(
+                "#!{0}/a/bin/node --flag\nExecStart=%h/b/bin/node srv.js\nexport PATH=\"$HOME/c/bin:${{HOME}}/d/bin:$PATH\"\n\
+                {{\"command\": \"~/e/bin/node\", \"x\": \"${{userHome}}/g/bin/node\"}}\n# {0}/off/bin/node\n; {0}/off/bin/node\n\
+                x={0}/gone/bin y={1}/link/bin/node\nSETUVAR fish_user_paths:/x\\x1e{0}/h/bin\\x1e/y",
+                home.display(),
+                home.display().to_string().replace(' ', "\\ "),
+            );
+            let found: Vec<PathBuf> = paths(&text, &home).into_iter().collect();
+            let want =
+                ["a/bin/node", "b/bin/node", "c/bin", "d/bin", "e/bin/node", "f/bin/node", "g/bin/node", "h/bin"];
+            assert_eq!(found, want.map(|p| home.join(p)));
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn looks_where_people_keep_their_settings() {
+        let home = fs::canonicalize(sys::temp_dir("settings")).unwrap();
+        let node = Install::sample(crate::model::Runtime::Node, "20.1.0", &home.join("opt/node"));
+        let exe = node.exe.display().to_string();
+        let seen = [
+            ".vimrc",
+            ".bash_aliases",
+            ".bashrc.d/node.sh",
+            ".config/nvim/lua/plugins/lsp.lua",
+            ".config/systemd/user/a.service",
+            ".local/share/jupyter/kernels/js/kernel.json",
+            "dotfiles/node.sh",
+            "work/app/scripts/deploy.sh",
+            "work/app/Makefile",
+        ];
+        let unseen = [
+            ".bash_history",
+            ".bashrc.bak",
+            ".config/google-chrome/Default/Preferences",
+            ".config/x/Code Cache/x",
+            "notes.txt",
+            "work/app/package-lock.json",
+        ];
+        for file in seen.iter().chain(&unseen) {
+            fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            fs::write(home.join(file), format!("run {exe} x\n")).unwrap();
+        }
+        fs::write(home.join(".bashrc"), ". ~/dotfiles/node.sh\n").unwrap();
+        let ctx = Ctx::at(&home);
+        let refs = Refs::gather(&ctx, &[], &[home.join("work/app")], &[]);
+        let found: BTreeSet<PathBuf> =
+            refs.0.iter().filter(|(_, to)| *to == node.exe).map(|(who, _)| who.clone()).collect();
+        assert_eq!(found, seen.iter().map(|f| home.join(f)).collect());
+        fs::remove_dir_all(home).unwrap();
+    }
+}

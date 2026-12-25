@@ -4,7 +4,7 @@
 //! 只有系统目录、版本管理器目录和用户自己放进 PATH 的才会真正运行一次来验证。
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsStr,
     fs,
     io::Read,
@@ -31,6 +31,8 @@ pub struct Scan {
     pub venvs: Vec<PathBuf>,
     /// 当前用户的项目目录，里面有可能声明了版本的文件。
     pub projects: Vec<PathBuf>,
+    /// 从别处指向某份安装的链接：有人正经由它们使用那一份。
+    pub links: Vec<PathBuf>,
     pub stats: Stats,
     pub elapsed: Duration,
 }
@@ -59,6 +61,8 @@ const SKIP_NAMES: &[&str] = &[
     "_cacache",
     "overlay2",
     "io.containerd.snapshotter.v1.overlayfs",
+    // fnm 每开一个终端就留下一个链接，不代表还有人在用。
+    "fnm_multishells",
 ];
 const SKIP_SYSTEM: &[&str] = &[
     "/proc",
@@ -147,7 +151,8 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     let mut skip: HashSet<PathBuf> = sys::foreign_mounts();
     skip.extend(SKIP_SYSTEM.iter().map(PathBuf::from));
     skip.extend(SKIP_HOME.iter().map(|p| ctx.home.join(p)));
-    skip.extend([ctx.layout.shims(), ctx.layout.extras(), ctx.layout.journal(), ctx.layout.quarantine()]);
+    let own = [ctx.layout.shims(), ctx.layout.extras(), ctx.layout.current_java()];
+    skip.extend(own.into_iter().chain([ctx.layout.journal(), ctx.layout.quarantine(), ctx.layout.partial()]));
 
     // PATH 里的目录单独看一遍：它们可能是指向 /nix/store 之类被跳过位置的链接。
     let path = opts.path_dirs.iter().filter(|p| !table::on_windows(p)).map(|p| (p.clone(), 0));
@@ -156,7 +161,7 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     } else if opts.quick {
         let home = KNOWN_HOME.iter().map(|(p, d)| (ctx.home.join(p), *d));
         let system = KNOWN_SYSTEM.iter().map(|(p, d)| (PathBuf::from(p), *d));
-        home.chain(system).chain(path).chain([(ctx.layout.installs(), 3)]).filter(|(p, _)| p.is_dir()).collect()
+        home.chain(system).chain(path).chain(nearby(ctx)).filter(|(p, _)| p.is_dir()).collect()
     } else {
         // 家目录可能在网络盘上，那也要看。
         let remote = ctx.home.ancestors().any(|a| skip.contains(a)).then(|| (ctx.home.clone(), u16::MAX));
@@ -166,6 +171,7 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     let candidates = Mutex::new(Vec::new());
     let venvs = Mutex::new(Vec::new());
     let projects = Mutex::new(Vec::new());
+    let links = Mutex::new(Vec::new());
     let push = |list: &Mutex<Vec<PathBuf>>, path| list.lock().unwrap_or_else(|e| e.into_inner()).push(path);
     let stats = walk::walk(
         roots,
@@ -184,6 +190,14 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
             } else if entries.iter().any(|e| project::FILES.iter().any(|f| e.name == *f)) && is_project(dir) {
                 push(&projects, dir.to_owned());
             }
+            if !is_system(dir) || ["/usr/local", "/usr/bin"].iter().any(|p| dir.starts_with(p)) {
+                // 同一套软件内部的链接都是相对的；绝对的、往上跳的，或者直接放在家目录里的，才可能通到别处的安装。
+                let near = dir == ctx.home || dir.parent() == Some(&ctx.home);
+                let outward =
+                    |link: &PathBuf| near || fs::read_link(link).is_ok_and(|t| t.is_absolute() || t.starts_with(".."));
+                let list = entries.iter().filter(|e| e.kind == Kind::Link).map(|e| dir.join(&e.name));
+                list.filter(outward).for_each(|link| push(&links, link));
+            }
             true
         },
         |dir, name| {
@@ -196,13 +210,21 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
 
     let take = |list: Mutex<Vec<PathBuf>>| list.into_inner().unwrap_or_else(|e| e.into_inner());
     let (mut candidates, mut venvs, mut projects) = (take(candidates), take(venvs), take(projects));
+    let mut links = take(links);
+    let mut recheck = |list: &[Install]| {
+        candidates.extend(list.iter().filter(|i| opts.only.is_none_or(|rt| rt == i.runtime)).map(|i| i.exe.clone()));
+    };
+    // 登记过的不管在哪都要看到：它可能在网络盘上，全盘扫描不会进去。
+    if opts.roots.is_empty() {
+        recheck(&ctx.state.installs);
+    }
     // 上次全盘扫描见过的位置，快速模式下直接复核，不用重新找。
     if opts.quick {
         let last = ctx.inventory();
-        let known = last.installs.iter().chain(&ctx.state.installs);
-        candidates.extend(known.filter(|i| opts.only.is_none_or(|rt| rt == i.runtime)).map(|i| i.exe.clone()));
+        recheck(&last.installs);
         venvs.extend(last.venvs.into_iter().filter(|v| v.is_dir()));
         projects.extend(last.projects.into_iter().filter(|p| p.is_dir()));
+        links.extend(last.links);
     }
     // 用户亲手登记到 jenv 里的 JDK，和放进 PATH 的一样可信。
     let listed = fs::read_dir(ctx.home.join(JENV)).into_iter().flatten().flatten().map(|e| e.path().join("bin"));
@@ -216,17 +238,25 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
             i.size = Some(walk::size(&i.root));
         }
     }
-    for list in [&mut venvs, &mut projects] {
+    let roots: Vec<&Path> = installs.iter().filter(|i| i.exclusive()).map(|i| i.root.as_path()).collect();
+    links.retain(|link| {
+        let real = fs::canonicalize(link).unwrap_or_default();
+        roots.iter().any(|root| real.starts_with(root) && !link.starts_with(root))
+    });
+    for list in [&mut venvs, &mut projects, &mut links] {
         list.sort();
         list.dedup();
     }
-    Scan { installs, venvs, projects, stats, elapsed: start.elapsed() }
+    Scan { installs, venvs, projects, links, stats, elapsed: start.elapsed() }
+}
+
+fn is_system(dir: &Path) -> bool {
+    ["/usr", "/etc", "/lib", "/var/lib", "/var/cache"].iter().any(|p| dir.starts_with(p))
 }
 
 /// 系统目录、缓存和应用内部也有大量 package.json，那些不是用户的项目。
 fn is_project(dir: &Path) -> bool {
-    let system = ["/usr", "/etc", "/lib", "/var/lib", "/var/cache"].iter().any(|p| dir.starts_with(p));
-    !system && !owner::is_hidden(dir) && !owner::is_temp(dir) && sys::uid_of(dir) == Some(sys::euid())
+    !is_system(dir) && !owner::is_hidden(dir) && !owner::is_temp(dir) && sys::uid_of(dir) == Some(sys::euid())
 }
 
 /// 只看常见位置，找出某个运行时可以登记的安装。
@@ -237,12 +267,24 @@ pub fn known(ctx: &Ctx, rt: Runtime) -> Vec<Install> {
     run(ctx, &opts).installs.into_iter().filter(Install::eligible).collect()
 }
 
+/// 自己下载的，和登记过的安装所在的位置，包括已经不在了的默认版本：(目录, 深度)。
+///
+/// 管理器不一定在常见的地方，比如开发容器把 nvm 放在 /usr/local/share/nvm。用它换了版本，新的就在旧的旁边。
+fn nearby(ctx: &Ctx) -> BTreeSet<(PathBuf, u16)> {
+    let lost = ctx.state.defaults.values().filter_map(|exe| exe.ancestors().nth(2));
+    let roots = ctx.state.installs.iter().map(|i| i.root.as_path()).chain(lost);
+    let shelves = roots.map(|root| owner::shelf(root).map_or_else(|| (root.to_owned(), 1), |dir| (dir, 3)));
+    shelves.chain([(ctx.layout.installs(), 3)]).collect()
+}
+
 /// 登记表保存之后，常见安装位置有没有变动。只看两层目录的修改时间，不到一毫秒。
 pub fn changed(ctx: &Ctx) -> bool {
     let saved = sys::mtime(&ctx.layout.state()).unwrap_or_default();
     let newer = |dir: &Path| sys::mtime(dir).is_some_and(|t| t >= saved);
     let home = KNOWN_HOME.iter().map(|(p, _)| ctx.home.join(p));
-    let mut dirs = home.chain(KNOWN_SYSTEM.iter().map(|(p, _)| PathBuf::from(p))).filter(|d| d.is_dir());
+    let system = KNOWN_SYSTEM.iter().map(|(p, _)| PathBuf::from(p));
+    let ours = nearby(ctx).into_iter().map(|(dir, _)| dir);
+    let mut dirs = home.chain(system).chain(ours).filter(|d| d.is_dir());
     dirs.any(|dir| {
         // /usr/bin 里都是文件，不用逐个看。
         let inner = fs::read_dir(&dir).into_iter().flatten().flatten().filter(|_| !dir.ends_with("bin"));
@@ -258,6 +300,7 @@ pub fn save(ctx: &Ctx, scan: &Scan) -> anyhow::Result<()> {
         installs: scan.installs.clone(),
         venvs: scan.venvs.clone(),
         projects: scan.projects.clone(),
+        links: scan.links.clone(),
     };
     state::write_json(&ctx.layout.inventory(), &inventory)
 }
@@ -275,6 +318,9 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
     let mut unique: BTreeMap<PathBuf, (Runtime, bool)> = BTreeMap::new();
     for path in candidates {
         let Ok(mut real) = fs::canonicalize(&path) else { continue };
+        if real.ancestors().nth(2).is_some_and(state::stand_in) {
+            continue;
+        }
         let Some(rt) = real.file_name().and_then(OsStr::to_str).and_then(runtime_of) else { continue };
         // JDK 8 内嵌一份 jre，归到外层的 JDK。
         if rt == Runtime::Java
@@ -286,6 +332,10 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
         let on_path = path.parent().is_some_and(|d| path_dirs.iter().any(|p| p == d));
         unique.entry(real).or_insert((rt, false)).1 |= on_path;
     }
+    // 登记过的是用户点过头的，和放进 PATH 的一样可信。
+    for (_, (_, sure)) in unique.iter_mut().filter(|(exe, _)| ctx.state.installs.iter().any(|i| i.exe == **exe)) {
+        *sure = true;
+    }
     let jobs: Vec<_> = unique.into_iter().collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
     let mut installs: Vec<Install> = std::thread::scope(|scope| {
@@ -296,7 +346,7 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
                     jobs.iter()
                         .skip(t)
                         .step_by(threads)
-                        .filter_map(|(exe, (rt, on_path))| identify(ctx, *rt, exe, *on_path))
+                        .filter_map(|(exe, (rt, sure))| identify(ctx, *rt, exe, *sure))
                         .collect::<Vec<_>>()
                 })
             })
@@ -328,7 +378,7 @@ fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool) -> Option<Install
         owner,
         health: Health::Unverified,
         size: None,
-        mtime: sys::mtime(exe).unwrap_or_default(),
+        mtime: Install::stamp(exe).unwrap_or_default(),
     };
     if rt == Runtime::Java {
         install.flavor = java_flavor(&install.root);
@@ -430,26 +480,43 @@ fn java_flavor(root: &Path) -> Option<String> {
 }
 
 /// 在干净环境里运行，避免 NODE_OPTIONS、PYTHONHOME 之类的污染影响判断。
-fn run_clean(exe: &Path, args: &[&str]) -> Option<Captured> {
+fn clean(exe: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent").env("GOTOOLCHAIN", "local");
-    sys::capture(cmd.current_dir("/"), Duration::from_secs(8))
+    cmd.current_dir("/");
+    cmd
 }
 
-/// 运行一次并读出它自报的版本；`env` 为空时用干净环境。
-pub fn version_of(rt: Runtime, exe: &Path, env: Option<&BTreeMap<String, String>>) -> Option<Version> {
-    let args: &[&str] = match rt {
+/// 刚下载好的程序第一次启动。
+///
+/// 内容已经核对过，慢不代表坏：Python 要先编译标准库，忙碌的虚拟机上可能要几十秒。编译的结果会留下，之后就快了。
+pub fn first_run(rt: Runtime, exe: &Path) -> Result<Captured, String> {
+    let args = if rt == Runtime::Python { PYTHON_ARGS } else { version_args(rt) };
+    sys::capture_within(&mut clean(exe, args), Duration::from_secs(120))
+}
+
+/// 让它报出版本的参数。
+fn version_args(rt: Runtime) -> &'static [&'static str] {
+    match rt {
         Runtime::Node | Runtime::Python => &["--version"],
         Runtime::Java => &["-version"],
         Runtime::Go => &["version"],
-    };
+    }
+}
+
+/// 运行一次并读出它自报的版本；`env` 为空时用干净环境。
+///
+/// 在家目录里运行：终端一打开就在那里，pyenv、asdf 也会看那里的版本文件。
+pub fn version_of(rt: Runtime, exe: &Path, env: Option<&BTreeMap<String, String>>) -> Option<Version> {
+    let args = version_args(rt);
     let out = match env {
-        None => run_clean(exe, args),
+        None => sys::capture(&mut clean(exe, args)),
         Some(env) => {
             let mut cmd = Command::new(exe);
-            sys::capture(cmd.args(args).env_clear().envs(env).current_dir("/"), Duration::from_secs(10))
+            sys::capture(cmd.args(args).env_clear().envs(env).current_dir(sys::start_dir(env)))
         }
-    }?;
+    }
+    .ok()?;
     out.ok.then(|| self_report(rt, &out)).flatten()
 }
 
@@ -464,11 +531,15 @@ fn self_report(rt: Runtime, out: &Captured) -> Option<Version> {
     Version::parse(rt, raw?)
 }
 
-/// 缺失的模块 → 登记用的代号。`_ssl` 这类是 C 扩展，编译 Python 时缺依赖就会没有。
-const PYTHON_PROBE: &str = "import sys,importlib.util as u;\
+/// 试跑 Python 3：报出版本和实现，再列出缺失的模块。`_ssl` 这类是 C 扩展，编译 Python 时缺依赖就会没有。
+const PYTHON_ARGS: &[&str] = &[
+    "-I",
+    "-c",
+    "import sys,importlib.util as u;\
 print(sys.version.split()[0],sys.implementation.name,\
 *['no-'+n for m,n in [('_ssl','ssl'),('_sqlite3','sqlite3'),('zlib','zlib'),('_ctypes','ctypes'),\
-('ensurepip','venv'),('pip','pip')] if u.find_spec(m) is None])";
+('ensurepip','venv'),('pip','pip')] if u.find_spec(m) is None])",
+];
 
 pub fn note_text(code: &str) -> &str {
     match code {
@@ -486,16 +557,13 @@ pub fn note_text(code: &str) -> &str {
 fn verify(install: &mut Install) {
     let rt = install.runtime;
     let old_python = rt == Runtime::Python && install.version.major() == 2;
-    let args: &[&str] = match rt {
-        Runtime::Node => &["--version"],
-        Runtime::Python if old_python => &["--version"],
-        Runtime::Python => &["-I", "-c", PYTHON_PROBE],
-        Runtime::Java => &["-version"],
-        Runtime::Go => &["version"],
-    };
-    let Some(out) = run_clean(&install.exe, args) else {
-        install.health = Health::Broken { reason: "无法启动或没有响应".into() };
-        return;
+    let args = if rt == Runtime::Python && !old_python { PYTHON_ARGS } else { version_args(rt) };
+    let out = match sys::capture(&mut clean(&install.exe, args)) {
+        Ok(out) => out,
+        Err(reason) => {
+            install.health = Health::Broken { reason };
+            return;
+        }
     };
     if !out.ok {
         let reason = out.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("启动后异常退出");

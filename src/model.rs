@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{sys, version::Version};
+use crate::{owner, sys, version::Version};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -170,9 +170,30 @@ impl Install {
             && self.root.join(mark).exists()
     }
 
+    /// 同一条卸载命令也对得上的另一份安装，例如备份里的旧家目录。
+    ///
+    /// 这些命令只认版本号，照着运行删掉的可能是另一份。
+    pub fn has_twin(&self, all: &[Install]) -> bool {
+        let apart = |o: &Install| !o.root.starts_with(&self.root) && !self.root.starts_with(&o.root);
+        self.owner.remove.is_some() && all.iter().any(|o| o.owner.remove == self.owner.remove && apart(o))
+    }
+
+    /// 让它的主人卸载它的命令，在哪都能照抄。可能删错的不给，见 `has_twin`。
+    pub fn uninstaller(&self, all: &[Install]) -> Option<String> {
+        let home = sys::real_path(&sys::home_dir()?);
+        owner::uninstaller(self, &home).filter(|_| !self.has_twin(all))
+    }
+
+    /// 用来看出原地换过没有的时间。pnpm 放在全局的 `node` 是它自己的垫片，实际用哪个版本写在旁边。
+    pub fn stamp(exe: &Path) -> Option<i64> {
+        let own = sys::mtime(exe)?;
+        let target = format!(".pnpm-shim-v1-{}-target", exe.file_name()?.to_str()?);
+        Some(sys::mtime(&exe.with_file_name(target)).unwrap_or(own))
+    }
+
     /// 登记的信息是否还对得上：文件没有消失，也没有被包管理器原地换掉。
     pub fn fresh(&self) -> bool {
-        sys::mtime(&self.exe) == Some(self.mtime)
+        Self::stamp(&self.exe) == Some(self.mtime)
     }
 
     /// 可以登记并由垫片调用。
@@ -187,6 +208,26 @@ impl Install {
 
     pub fn spec(&self) -> String {
         format!("{}@{}", self.runtime.id(), self.version)
+    }
+
+    /// 测试用：在 `root/bin` 里放一个空文件，当作一份能用的安装。
+    #[cfg(test)]
+    pub fn sample(rt: Runtime, version: &str, root: &std::path::Path) -> Self {
+        let exe = root.join("bin").join(rt.command());
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        Install {
+            runtime: rt,
+            version: Version::parse(rt, version).unwrap(),
+            root: root.to_owned(),
+            arch: None,
+            flavor: None,
+            owner: Owner { kind: OwnerKind::Manager, name: "nvm".into(), remove: None },
+            health: Health::Ok { notes: Vec::new() },
+            size: None,
+            mtime: sys::mtime(&exe).unwrap(),
+            exe,
+        }
     }
 }
 

@@ -6,11 +6,10 @@
 //! 3. 改完用对应 shell 的语法检查过一遍再落盘。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 use crate::{probe::ShellKind, sys, table::Table};
@@ -100,10 +99,10 @@ pub struct Evidence {
     pub errors: Vec<String>,
 }
 
-/// 某个 shell 需要接入的全部启动脚本。
-pub fn files(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> Vec<Rc> {
+/// 某个 shell 会读的启动脚本，也就是需要接入的那些。
+pub fn paths(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let base = |var: &str, or: PathBuf| env.get(var).filter(|v| !v.is_empty()).map_or(or, PathBuf::from);
-    let paths: Vec<PathBuf> = match shell {
+    match shell {
         ShellKind::Bash => {
             // 登录时 bash 只读第一个存在的；图形会话读 .profile，所以两者都要接入。
             let first = [".bash_profile", ".bash_login"].iter().map(|f| home.join(f)).find(|p| p.exists());
@@ -117,8 +116,12 @@ pub fn files(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> V
         }
         ShellKind::Fish => vec![base("XDG_CONFIG_HOME", home.join(".config")).join("fish/config.fish")],
         ShellKind::Sh => vec![home.join(".profile")],
-    };
-    paths
+    }
+}
+
+/// 某个 shell 的全部启动脚本，连同内容。
+pub fn files(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> Vec<Rc> {
+    paths(shell, home, env)
         .into_iter()
         .filter_map(|path| {
             let text = match fs::read(&path) {
@@ -129,27 +132,36 @@ pub fn files(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> V
             };
             let body = text.as_deref().unwrap_or_default();
             let broken = !syntax_ok(shell, body);
-            // 非交互时提前 return 的守卫会让末尾的接入块失效，`ssh 主机 命令` 就是这种情况。
-            let top = broken || (path.ends_with(".bashrc") && has_guard(body));
+            // 非交互时提前 return 的守卫会让末尾的接入块失效，`ssh 主机 命令` 就是这种情况；
+            // 还要在旧管理器加载之前，记下当前终端切换过什么，见 `shim::env_sh`。
+            let interactive = [".bashrc", ".zshrc", "config.fish"].iter().any(|name| path.ends_with(name));
+            let top = broken || interactive || !loaders(body).is_empty();
             Some(Rc { path, shell, text, top, broken })
         })
         .collect()
 }
 
 pub fn syntax_ok(shell: ShellKind, text: &str) -> bool {
-    let Some(exe) = shell.find() else { return true };
-    let dir = sys::temp_dir("syntax");
-    let file = dir.join("rc");
-    let ok = fs::write(&file, text).is_err()
-        || sys::capture(Command::new(exe).arg("-n").arg(&file), Duration::from_secs(5)).is_none_or(|o| o.ok);
-    let _ = fs::remove_dir_all(dir);
-    ok
+    parse(shell, text).is_none_or(|o| o.ok)
 }
 
-fn has_guard(text: &str) -> bool {
-    text.lines().take(60).map(str::trim).any(|l| {
-        !l.starts_with('#') && l.contains("return") && (l.contains("$-") || l.contains("PS1") || l.starts_with("*)"))
-    })
+/// 写到这里正好是完整的几句话，后面可以插东西。heredoc 还没结束时 shell 只告警，不算出错，所以要一声不吭才行。
+fn complete(shell: ShellKind, text: &str) -> bool {
+    parse(shell, text).is_some_and(|o| o.ok && o.stderr.trim().is_empty())
+}
+
+/// 让对应的 shell 只检查语法，不运行。检查不了就是 None。
+///
+/// 从别的机器登录时带来的语言设置，这里可能没有安装，bash 每次启动都会为它告警。检查语法用不着它。
+fn parse(shell: ShellKind, text: &str) -> Option<sys::Captured> {
+    let exe = shell.find()?;
+    let dir = sys::temp_dir("syntax");
+    let file = dir.join("rc");
+    let out = fs::write(&file, text)
+        .ok()
+        .and_then(|()| sys::capture(Command::new(exe).arg("-n").arg(&file).env("LC_ALL", "C")).ok());
+    let _ = fs::remove_dir_all(dir);
+    out
 }
 
 /// 每行开头的词法状态。
@@ -337,6 +349,53 @@ fn statement(line: &str) -> Option<Stmt> {
     ident.then(|| Stmt::Set { name: name.to_owned(), value: value.to_owned() })
 }
 
+/// 各条简单命令的词，不含前面的 `then`、变量赋值和末尾的注释。只求认得出常见的写法。
+fn commands(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+    lines.flat_map(|l| l.split([';', '&', '|'])).filter_map(|part| {
+        let words = part.split_whitespace().take_while(|w| !w.starts_with('#')).map(|w| w.trim_matches(['"', '\'']));
+        let lead = |w: &&str| ["then", "else", "do", "if", "!", "{", "("].contains(w) || w.contains('=');
+        let words: Vec<&str> = words.skip_while(lead).collect();
+        (!words.is_empty()).then_some(words)
+    })
+}
+
+/// 启动脚本换掉自己的那条语句。
+pub struct Handover {
+    /// 换成哪个；写成 `exec "$SHELL"` 的从文本里看不出来。
+    pub shell: Option<ShellKind>,
+    pub login: bool,
+}
+
+/// 找出换成另一个 shell 的语句：`exec zsh`、`[ -t 1 ] && exec /usr/bin/fish -l`、单独一行的 `zsh`。
+pub fn handover(text: &str) -> Option<Handover> {
+    commands(text).find_map(|words| {
+        let exec = words[0] == "exec";
+        let mut rest =
+            words.iter().skip(usize::from(exec)).skip_while(|w| exec && (w.starts_with('-') || **w == "env"));
+        let program = rest.next()?;
+        let shell = ShellKind::of(Path::new(program));
+        // 单独写 `bash` 的多半是在提问或举例，换成别的 shell 才有意义。
+        let fits = match shell {
+            Some(ShellKind::Sh) => false,
+            Some(ShellKind::Bash) => exec,
+            Some(_) => true,
+            None => exec && program.starts_with('$') && program.to_uppercase().contains("SH"),
+        };
+        // 后面还有脚本或 `-c` 的是拿它跑一段东西，跑完就回来。
+        let flags: Vec<&&str> = rest.collect();
+        let only_flags = flags.iter().all(|w| **w != "-c" && w.starts_with(['-', '$']));
+        let login = words[1..].iter().any(|w| ["-l", "--login"].contains(w));
+        (fits && only_flags).then_some(Handover { shell, login })
+    })
+}
+
+/// 启动脚本加载的其他文件。
+pub fn sourced(text: &str, vars: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let files = commands(text).filter(|words| words.len() > 1 && ["source", "."].contains(&words[0]));
+    files.filter_map(|words| Some(PathBuf::from(expand(words[1], vars)?))).collect()
+}
+
 /// 展开 `~`、`$VAR`、`${VAR}`；遇到未知变量或复杂写法返回 None，表示无法判断。
 fn expand(text: &str, vars: &BTreeMap<String, String>) -> Option<String> {
     let mut out = String::new();
@@ -392,17 +451,11 @@ pub fn analyze(rc: &Rc, ev: &Evidence, retire: &[String]) -> Analysis {
     // 重复语句的归并键 → (行号, 保留最后一个还是第一个)
     let mut repeats: BTreeMap<String, (Vec<usize>, bool)> = BTreeMap::new();
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut ours = false;
+    let map = line_map(text);
     for (n, line) in lines.iter().enumerate() {
         let t = line.trim();
-        if t.starts_with(OPEN) {
-            ours = true;
-        }
-        if ours {
-            ours = !t.starts_with(CLOSE);
-            continue;
-        }
-        if t.is_empty() || t.starts_with('#') || t.starts_with(": #") || t.ends_with(ADD.trim_start()) {
+        let idle = t.is_empty() || t.starts_with('#') || t.starts_with(": #");
+        if map[n].is_none() || idle || t.ends_with(ADD.trim_start()) {
             continue;
         }
         let whole = !marks[n].inside && !marks[n + 1].inside && marks[n].depth == marks[n + 1].depth;
@@ -531,18 +584,101 @@ fn path_statement(
     }
 }
 
+/// 接入块放在哪里。
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spot {
+    Top,
+    /// 会让文件提前结束的语句之前，见 `exits`。
+    Exit,
+    End,
+}
+
 /// 接入块。用 `if` 而不是 `&&`：目录被手工删掉时不留下失败的退出码。
-pub fn block(env_file: &str, fish: bool) -> String {
+pub fn block(env_file: &str, fish: bool, spot: Spot) -> String {
     let load = if fish {
-        format!("if test -f \"{env_file}\"; source \"{env_file}\"; end")
+        let mark = if spot == Spot::Top { "set -g _codamend_top 1; " } else { "" };
+        format!("if test -f \"{env_file}\"; {mark}source \"{env_file}\"; end")
     } else {
-        format!("if [ -f \"{env_file}\" ]; then . \"{env_file}\"; fi")
+        let run = match spot {
+            Spot::Top => format!("_codamend_top=1; . \"{env_file}\""),
+            // 交互式的会接着往下走，由末尾那一块来做。
+            Spot::Exit => format!("case $- in *i*) ;; *) . \"{env_file}\" ;; esac"),
+            Spot::End => format!(". \"{env_file}\""),
+        };
+        format!("if [ -f \"{env_file}\" ]; then {run}; fi")
     };
     format!("{OPEN} 由 codamend 管理，撤销请运行 codamend undo\n{load}\n{CLOSE}\n")
 }
 
+/// 哪些语句会让文件提前结束，而它前面还没有接入块，或者从上一个接入块到这里又做过别的事。给出它们从第几个字节开始。
+///
+/// 非交互的 shell 读到 `[ -z "$PS1" ] && return` 这样的守卫就走了，轮不到末尾的接入块。有人特意把 nvm 和 PATH
+/// 挪到守卫前面，好让 `ssh 主机 '命令'` 也用得上，它们又会排到开头的接入块前面去。
+///
+/// 从哪里到哪里是一句话，是我们自己看出来的，要再让 shell 确认一遍：插在一句话中间，后面的别名和变量会全部丢掉。
+fn exits(shell: ShellKind, text: &str, top: bool) -> Vec<usize> {
+    struct Sentence {
+        at: usize,
+        /// 函数里的 return 不会结束文件。
+        function: bool,
+        leaves: bool,
+        off: bool,
+        /// 要看上一句的退出码，中间不能插别的。
+        status: bool,
+    }
+    let defines = |body: &str| {
+        let name = body.split_once('(').filter(|(_, rest)| rest.trim_start().starts_with(')')).map(|(name, _)| name);
+        body.starts_with("function ") || name.is_some_and(|n| !n.trim().contains([' ', '\t', '=']))
+    };
+    let leaves = |line: &str| {
+        // case 的模式写在命令前面，如 `*) return`、`* ) return`。
+        let mut first = commands(line).filter_map(|words| {
+            let pattern = words.iter().position(|w| w.ends_with(')'));
+            let pattern = pattern.filter(|at| !words[..*at].iter().any(|w| w.contains('(')));
+            words.into_iter().nth(pattern.map_or(0, |at| at + 1))
+        });
+        first.any(|word| word == "return" || word == "exit")
+    };
+    let Some(marks) = layout(text) else { return Vec::new() };
+    let mut found: Vec<Sentence> = Vec::new();
+    let (mut at, mut open, mut joined) = (0, false, false);
+    for (line, mark) in text.split_inclusive('\n').zip(marks) {
+        let (start, body) = (at, line.trim());
+        at += line.len();
+        let outer = mark == Mark { depth: 0, inside: false };
+        if outer && (body.is_empty() || body.starts_with('#')) {
+            continue;
+        }
+        if outer && !open {
+            let (function, off) = (defines(body), body.starts_with(OFF));
+            found.push(Sentence { at: start, function, leaves: false, off, status: false });
+        }
+        if let Some(now) = found.last_mut() {
+            now.status |= line.contains("$?");
+            // 引号和 heredoc 里的只是文字，用反斜杠接上来的不是。
+            now.leaves |= (joined || !mark.inside) && !now.function && leaves(line);
+        }
+        joined = body.ends_with('\\');
+        // 以 `&&`、`|` 结尾的还没说完；函数名后面的大括号可以另起一行。从中间插进去就改了意思。
+        let code = body.split(" #").next().unwrap_or_default().trim_end();
+        let ends = |mark: &str| body.ends_with(mark) || code.ends_with(mark);
+        open = ends("&&") || ends("|") || ends("()") || (code.starts_with("function ") && !code.contains('{'));
+    }
+    let mut out = Vec::new();
+    let mut busy = !top;
+    for s in found {
+        let fits = s.leaves && busy && !s.status && complete(shell, &text[..s.at]);
+        if fits {
+            out.push(s.at);
+        }
+        busy = if s.leaves { busy && !fits } else { busy || !s.off };
+    }
+    out
+}
+
 /// 停用有问题的行并放入接入块。已有的接入块会先移除，重复执行结果不变。
-pub fn edit(rc: &Rc, issues: &[Issue], block: &str) -> String {
+pub fn edit(rc: &Rc, issues: &[Issue], env_file: &str) -> String {
+    let block = |spot| block(env_file, rc.shell == ShellKind::Fish, spot);
     let original = rc.text.as_deref().unwrap_or_default();
     // 问题行号基于原文，去掉旧接入块后行号会变，先换算。
     let moved = line_map(original);
@@ -560,27 +696,37 @@ pub fn edit(rc: &Rc, issues: &[Issue], block: &str) -> String {
             out.push_str(&format!("{gap}{indent}{new}{ADD}\n"));
         }
     }
+    if rc.shell != ShellKind::Fish && !rc.broken {
+        exits(rc.shell, &out, rc.top).into_iter().rev().for_each(|at| out.insert_str(at, &block(Spot::Exit)));
+    }
     if rc.top {
         let at = if out.starts_with("#!") { out.find('\n').map_or(out.len(), |i| i + 1) } else { 0 };
-        out.insert_str(at, block);
+        out.insert_str(at, &block(Spot::Top));
     }
     if !rc.broken {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(block);
+        out.push_str(&block(Spot::End));
     }
     out
 }
 
 /// 原文行号 → 去掉接入块之后的行号。
+///
+/// 只认首尾的标记，和加载 env 的那一句。有人手工删掉过其中一行时，两个标记之间还有用户的内容，不能跟着删。
 fn line_map(text: &str) -> Vec<Option<usize>> {
-    let (mut inside, mut next) = (false, 0);
+    let (mut opened, mut next) = (false, 0);
     text.split('\n')
         .map(|l| {
-            let skip = inside || l.trim_start().starts_with(OPEN);
-            inside = skip && !l.trim_start().starts_with(CLOSE);
-            (!skip).then(|| {
+            let l = l.trim_start();
+            let named = |files: [&str; 2]| files.iter().any(|file| l.contains(file));
+            let load = ["if [ -f \"", "if test -f \""].iter().any(|head| l.starts_with(head))
+                && (opened && named(["/env.sh\"", "/env.fish\""])
+                    || named(["/.codamend/env.sh\"", "/.codamend/env.fish\""]));
+            let ours = l.starts_with(OPEN) || l.starts_with(CLOSE) || load;
+            opened = l.starts_with(OPEN);
+            (!ours).then(|| {
                 next += 1;
                 next - 1
             })
@@ -593,19 +739,34 @@ fn without_blocks(text: &str) -> String {
     text.split_inclusive('\n').enumerate().filter(|(n, _)| map[*n].is_some()).map(|(_, l)| l).collect()
 }
 
-/// 摘除我们加的一切，恢复被停用的行。用于文件后来又被用户改过时的撤销。
+/// 被我们停用的行，还原成原来的样子。
+fn reopen(line: &str) -> Option<String> {
+    let indent = line.len() - line.trim_start().len();
+    line[indent..].strip_prefix(OFF).map(|orig| format!("{}{orig}", &line[..indent]))
+}
+
+fn is_added(line: &str) -> bool {
+    line.trim_end().ends_with(ADD)
+}
+
+/// 摘除我们加的一切，恢复被停用的行。
 pub fn strip(text: &str) -> String {
-    without_blocks(text)
-        .split_inclusive('\n')
-        .filter(|l| !l.trim_end().ends_with(ADD))
-        .map(|l| {
-            let indent = l.len() - l.trim_start().len();
-            match l[indent..].strip_prefix(OFF) {
-                Some(orig) => format!("{}{orig}", &l[..indent]),
-                None => l.to_owned(),
-            }
-        })
-        .collect()
+    let rest = without_blocks(text);
+    let lines = rest.split_inclusive('\n').filter(|l| !is_added(l));
+    lines.map(|l| reopen(l).unwrap_or_else(|| l.to_owned())).collect()
+}
+
+/// 撤销一次改动，同时留住用户后来改的内容。`before`、`after` 是那次改动前后的原文，`now` 是现在的。
+///
+/// 那次之前就已经接入的，接入要留着，只退回那一次停用和添加的行。
+pub fn take_back(before: Option<&str>, after: &str, now: &str) -> String {
+    let Some(before) = before.filter(|b| attached(b)) else { return strip(now) };
+    let ours = |text: &str| -> BTreeSet<String> {
+        text.lines().filter(|l| reopen(l).is_some() || is_added(l)).map(|l| l.trim_end().to_owned()).collect()
+    };
+    let (old, new) = (ours(before), ours(after));
+    let fresh = |l: &str| new.contains(l.trim_end()) && !old.contains(l.trim_end());
+    now.split_inclusive('\n').filter_map(|l| if fresh(l) { reopen(l) } else { Some(l.to_owned()) }).collect()
 }
 
 pub fn attached(text: &str) -> bool {
@@ -626,9 +787,47 @@ pub fn loaders(text: &str) -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn recognizes_startup_files_that_hand_over_to_another_shell() {
+        use ShellKind::*;
+        let cases = [
+            ("exec zsh", Some((Some(Zsh), false))),
+            ("exec -l /usr/bin/zsh", Some((Some(Zsh), true))),
+            ("[ -t 1 ] && exec zsh -l  # 换成 zsh", Some((Some(Zsh), true))),
+            ("[[ $- == *i* ]] && exec env fish", Some((Some(Fish), false))),
+            ("if [ -t 1 ]; then\n  exec fish $LOGIN_OPTION\nfi", Some((Some(Fish), false))),
+            ("export SHELL=/bin/zsh; exec \"/bin/zsh\"", Some((Some(Zsh), false))),
+            ("export X=1\nzsh", Some((Some(Zsh), false))),
+            ("[ -z \"$ZSH_VERSION\" ] && exec \"$SHELL\" -l", Some((None, true))),
+            ("# exec zsh\necho exec zsh\nalias z='exec zsh'\nplugins=(git zsh)", None),
+            ("case $SHELL in\n  zsh) x ;;\nesac\ncommand -v zsh\n[ -x /bin/zsh ]", None),
+            ("exec tmux new zsh\nzsh -c 'echo x'\nexec bash ~/run.sh\nexec 2>/dev/null\nexec $TERMINAL", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(handover(text).map(|h| (h.shell, h.login)), want, "{text}");
+        }
+        let vars = BTreeMap::from([("HOME".to_owned(), "/h".to_owned())]);
+        let text = "[ -f ~/.a ] && . ~/.a\nif true; then source \"$HOME/.b\"; fi\n. $UNKNOWN/c";
+        assert_eq!(sourced(text, &vars), [PathBuf::from("/h/.a"), PathBuf::from("/h/.b")]);
+    }
+
+    #[test]
+    fn taking_back_one_change_keeps_earlier_ones_and_later_edits() {
+        let block = block("$HOME/.codamend/env.sh", false, Spot::End);
+        // 第一次救援停用了 a、接入；第二次停用了 b，又加了一行；之后用户自己加了 c。
+        let first = format!("{OFF}a\nb\n{block}");
+        let second = format!("{OFF}a\n  {OFF}b\nnew{ADD}\n{block}");
+        let now = second.clone() + "c\n";
+        assert_eq!(take_back(Some(&first), &second, &now), format!("{OFF}a\n  b\n{block}c\n"));
+        assert_eq!(take_back(Some("a\nb\n"), &first, &(first.clone() + "c\n")), "a\nb\nc\n");
+        assert_eq!(take_back(None, &block, &(block.clone() + "c\n")), "c\n");
+        // 已经摘干净的，再退一次不会变。
+        assert_eq!(take_back(Some("a\nb\n"), &first, "a\nb\nc\n"), "a\nb\nc\n");
+    }
+
     fn rc(text: &str) -> Rc {
         let broken = !syntax_ok(ShellKind::Bash, text);
-        Rc { path: "/x/.bashrc".into(), shell: ShellKind::Bash, text: Some(text.into()), top: has_guard(text), broken }
+        Rc { path: "/x/.bashrc".into(), shell: ShellKind::Bash, text: Some(text.into()), top: true, broken }
     }
     fn evidence() -> Evidence {
         Evidence {
@@ -644,14 +843,13 @@ mod tests {
     fn check(text: &str, retire: &[String]) -> String {
         let r = rc(text);
         let a = analyze(&r, &evidence(), retire);
-        let b = block("/c/env.sh", false);
-        let after = edit(&r, &a.issues, &b);
+        let after = edit(&r, &a.issues, "/c/env.sh");
         assert!(syntax_ok(ShellKind::Bash, &after), "改坏了语法：\n{after}");
         assert_eq!(strip(&after), text, "撤销后与原文不同");
         let again = rc(&after);
         let more = analyze(&again, &evidence(), retire);
         assert!(more.issues.is_empty(), "第二次仍报告问题：{:?}", more.issues);
-        assert_eq!(edit(&again, &[], &b), after, "重复执行结果应不变");
+        assert_eq!(edit(&again, &[], "/c/env.sh"), after, "重复执行结果应不变");
         after
     }
 
@@ -693,7 +891,7 @@ alias ll='ls -l'
             ]
         );
         let after = check(MESSY, &[]);
-        assert!(after.starts_with(OPEN), "有交互守卫时开头也要接入");
+        assert!(after.starts_with(OPEN), "有交互守卫，开头也要接入");
         assert!(after.trim_end().ends_with(CLOSE));
     }
 
@@ -745,16 +943,78 @@ alias ll='ls -l'
     }
 
     #[test]
+    fn a_damaged_block_never_takes_user_lines_with_it() {
+        let text = "x=1\n[ -z \"$PS1\" ] && return\nalias ll='ls -l'\nexport TOKEN=abc\n";
+        let attach = |text: &str| edit(&rc(text), &[], "$HOME/.codamend/env.sh");
+        let whole = attach(text);
+        let lines: Vec<&str> = whole.split_inclusive('\n').collect();
+        let ours: Vec<usize> = (0..lines.len()).filter(|n| lines[*n].contains("codamend")).collect();
+        assert_eq!(ours.len(), 9, "{whole}");
+        // 接入块里随便哪一行被手工删掉了。
+        for gone in ours {
+            let rest: String = [&lines[..gone], &lines[gone + 1..]].concat().concat();
+            assert_eq!(strip(&rest), text, "删掉的是第 {} 行", gone + 1);
+            assert_eq!(attach(&rest), whole, "删掉的是第 {} 行", gone + 1);
+        }
+        // 别的工具也有自己的 env.sh。
+        let other = "if [ -f \"$HOME/.deno/env.sh\" ]; then . \"$HOME/.deno/env.sh\"; fi\n";
+        assert_eq!(strip(&attach(other)), other);
+    }
+
+    #[test]
     fn broken_files_only_get_a_block_on_top() {
         let text = "alias a=b\nif [ -d /x ]; then\n";
         let r = rc(text);
         assert!(r.broken);
-        let r = Rc { top: true, ..r };
         let a = analyze(&r, &evidence(), &[]);
         assert!(a.opaque && a.issues.is_empty());
-        let after = edit(&r, &a.issues, &block("/c/env.sh", false));
+        let after = edit(&r, &a.issues, "/c/env.sh");
         assert!(after.starts_with(OPEN) && after.matches(OPEN).count() == 1);
         assert_eq!(strip(&after), text);
+    }
+
+    #[test]
+    fn early_exits_get_a_block_unless_nothing_ran_before_them() {
+        let cases: [(&str, &[&str]); 18] = [
+            // 发行版自带的守卫就是第一句，开头那一块已经够了。
+            ("# 说明\ncase $- in\n  *i*) ;;\n    *) return;;\nesac\nPATH=/usr:$PATH\n", &[]),
+            ("PATH=/usr:$PATH\n# 守卫\n[ -z \"$PS1\" ] && return\nx=1\n", &["[ -z"]),
+            ("PATH=/usr:$PATH\ncase $- in *i*) ;; *) return ;; esac\n", &["case"]),
+            ("x=1\nif [[ $- != *i* ]]; then\n  return\nfi\ny=1\n[ -n \"$Q\" ] || { exit; }\n", &["if [[", "[ -n"]),
+            // 两道守卫之间什么都没做。
+            ("x=1\n[ -z \"$PS1\" ] && return\n\n[ $TERM = dumb ] && return\n", &["[ -z"]),
+            // 没写完的语句，要从它的开头算。
+            ("x=1\ntrue &&\n\n  return\n", &["true"]),
+            ("x=1\ntrue || # 说明\n  return\n", &["true"]),
+            ("x=1\n[ -z \"$PS1\" ] \\\n  && return\n", &["[ -z"]),
+            // 函数里的不算，大括号另起一行的也一样。
+            ("x=1\nf() {\n  return 1\n}\ng()\n{\n  return\n}\nfunction h\n{\n  return\n}\nk () { exit; }\n", &[]),
+            // 引号和 heredoc 里的只是文字。
+            ("x=1\ncat <<E >/dev/null\nreturn\nE\ny='\nreturn\n'\nalias q='exit'\necho exit\n", &[]),
+            // 停用了的行等于没有。
+            ("export PATH=/gone:$PATH\n[ -z \"$PS1\" ] && return\n", &[]),
+            ("a=(1 2)\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
+            ("x=1\ncase $- in\n  *i* ) ;;\n  * ) return ;;\nesac\n", &["case"]),
+            // 看着像另起一句，其实上一句还没完。插不进去的那句之后，真正的守卫照样要补。
+            ("x=1\nup()\t# 说明\n{\n  [ -n \"$1\" ] || return\n}\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
+            ("x=1\nup ( )\n{\n  [ -n \"$1\" ] || return\n}\n", &[]),
+            ("x=1\n[ -z \"$PS1\" ] &&\t# 说明\n  return\n", &[]),
+            ("m=$(cat <<E\na) b\nreturn\nE\n)\n", &[]),
+            // 看的是上一句的退出码，中间不能插别的。
+            ("x=1\n[[ $- == *i* ]]\nif [ $? -ne 0 ]; then return; fi\n", &[]),
+        ];
+        for (text, want) in cases {
+            let after = check(text, &[]);
+            let lines: Vec<&str> = after.lines().collect();
+            let spots: Vec<usize> =
+                (0..lines.len()).filter(|n| lines[*n].contains("case $- in *i*) ;; *) . ")).collect();
+            let next: Vec<&str> = spots.iter().map(|n| lines[n + 2]).collect();
+            assert_eq!(next.len(), want.len(), "{after}");
+            assert!(next.iter().zip(want).all(|(line, start)| line.starts_with(start)), "{after}");
+        }
+        // 没有开头那一块的文件，守卫就算是第一句也要补上。
+        let profile = Rc { top: false, ..rc("[ -z \"$PS1\" ] && return\nx=1\n") };
+        assert_eq!(edit(&profile, &[], "/c/env.sh").matches(OPEN).count(), 2);
     }
 
     #[test]
@@ -775,8 +1035,8 @@ fi
 
     #[test]
     fn file_without_trailing_newline_stays_valid() {
-        let after = edit(&rc("alias a=b"), &[], &block("/c/env.sh", false));
-        assert!(after.starts_with("alias a=b\n# >>>"));
+        let after = edit(&rc("alias a=b"), &[], "/c/env.sh");
+        assert!(after.contains("\nalias a=b\n# >>>"));
         assert_eq!(strip(&after).trim_end(), "alias a=b");
     }
 }

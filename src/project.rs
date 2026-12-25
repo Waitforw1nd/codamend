@@ -55,9 +55,12 @@ impl Pin {
     }
 }
 
-/// 从 `start` 逐级向上，离得最近的声明生效。
-pub fn find(rt: Runtime, start: &Path) -> Option<Pin> {
-    start.ancestors().find_map(|dir| in_dir(rt, dir))
+/// 从 `start` 逐级向上，离得最近的声明生效，到家目录为止。
+///
+/// 家目录不是项目。那里的 `.nvmrc` 多半是随手留下的，nvm 也不会自动照它换版本，算数的话所有项目都跟着变。
+/// pyenv、asdf 会把那里的文件当作全局设置，而全局用哪个，救援时已经按实际用到的定下来了。
+pub fn find(rt: Runtime, start: &Path, home: &Path) -> Option<Pin> {
+    start.ancestors().take_while(|dir| !home.starts_with(dir)).find_map(|dir| in_dir(rt, dir))
 }
 
 /// 这个目录自己声明的全部版本，不看上级。
@@ -123,7 +126,7 @@ fn asdf_names(rt: Runtime) -> &'static [&'static str] {
     }
 }
 
-fn tool_versions(rt: Runtime, dir: &Path) -> Option<Pin> {
+pub fn tool_versions(rt: Runtime, dir: &Path) -> Option<Pin> {
     let (file, text) = read(dir, ".tool-versions")?;
     let raw = text.lines().find_map(|line| {
         let mut words = line.split('#').next()?.split_whitespace();
@@ -133,7 +136,11 @@ fn tool_versions(rt: Runtime, dir: &Path) -> Option<Pin> {
 }
 
 fn mise(rt: Runtime, dir: &Path) -> Option<Pin> {
-    let (file, text) = read(dir, "mise.toml").or_else(|| read(dir, ".mise.toml"))?;
+    ["mise.toml", ".mise.toml"].iter().find_map(|name| mise_file(rt, dir, name))
+}
+
+pub fn mise_file(rt: Runtime, dir: &Path, name: &str) -> Option<Pin> {
+    let (file, text) = read(dir, name)?;
     let doc: toml::Table = text.parse().ok()?;
     let tools = doc.get("tools")?.as_table()?;
     let value = asdf_names(rt).iter().find_map(|n| tools.get(*n))?;
@@ -145,7 +152,7 @@ fn mise(rt: Runtime, dir: &Path) -> Option<Pin> {
     pin(Req::parse(rt, raw)?, raw, file)
 }
 
-fn proto(rt: Runtime, dir: &Path) -> Option<Pin> {
+pub fn proto(rt: Runtime, dir: &Path) -> Option<Pin> {
     let (file, text) = read(dir, ".prototools")?;
     let doc: toml::Table = text.parse().ok()?;
     let raw = doc.get(rt.id())?.as_str()?;
@@ -234,7 +241,8 @@ mod tests {
         let dir = crate::sys::temp_dir("pin");
         fs::create_dir_all(dir.join("a/b")).unwrap();
         fs::write(dir.join(name), body).unwrap();
-        let pin = find(rt, &dir.join("a/b")).unwrap_or_else(|| panic!("{name} 没识别出来"));
+        let pin = find(rt, &dir.join("a/b"), Path::new("/home/u")).unwrap_or_else(|| panic!("{name} 没识别出来"));
+        assert!(find(rt, &dir.join("a/b"), &dir).is_none(), "家目录里的声明不算");
         let ok = |s: &str| {
             let v = Version::parse(rt, s).unwrap();
             // “任意版本都行”的退路不参与判断，它只表示这是一条建议。

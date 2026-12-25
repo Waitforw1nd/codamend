@@ -3,15 +3,16 @@
 //! 记录在执行前就落盘。中途崩溃也没关系：撤销时逐步比对现状，已改的退回、没改的跳过。
 
 use std::{
+    collections::BTreeMap,
     fs, io,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{rc, state, sys};
+use crate::{agents, model::Runtime, rc, state, sys};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -27,11 +28,14 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// 正在执行；若进程已不在，说明上次中途退出。
+    /// 正在执行、还没有验收，或者正在撤销；若进程已不在，说明上次中途退出。
     Applying,
     Done,
     Undone,
 }
+
+/// 换过的默认版本：(原来的, 换成的)，都是可执行文件的路径。
+pub type Swaps = BTreeMap<Runtime, (Option<PathBuf>, Option<PathBuf>)>;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
@@ -39,15 +43,26 @@ pub struct Record {
     pub title: String,
     pub status: Status,
     pub steps: Vec<Step>,
+    /// 默认版本写在登记表里，这里只记下换了什么，由 `rescue::undo` 换回去。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: Swaps,
 }
 
 impl Record {
-    /// 倒序退回每一步。全部成功就标记为已撤销，否则只留下没退回去的步骤。
-    fn roll_back(&mut self) -> Vec<(PathBuf, Outcome)> {
+    pub fn unfinished(&self) -> String {
+        format!("上次的“{}”没有做完就停了，先还原它：codamend undo {}", self.title, self.id)
+    }
+
+    /// 倒序退回每一步。全部成功就标记为已撤销，否则只留下没退回去的步骤。`half` 见 `Step::revert`。
+    fn roll_back(&mut self, half: bool) -> Vec<(PathBuf, Outcome)> {
         let (mut out, mut left) = (Vec::new(), Vec::new());
         for step in self.steps.iter().rev() {
+            sys::tidy(step.path());
+            if let Step::Move { to, .. } = step {
+                sys::tidy(to);
+            }
             let outcome =
-                step.revert().unwrap_or_else(|e| Outcome::Conflict(format!("{}：{e}", step.path().display())));
+                step.revert(half).unwrap_or_else(|e| Outcome::Conflict(format!("{}：{e}", step.path().display())));
             if matches!(outcome, Outcome::Conflict(_)) {
                 left.insert(0, step.clone());
             }
@@ -138,19 +153,33 @@ impl Step {
         }
     }
 
-    fn revert(&self) -> io::Result<Outcome> {
+    /// `half`：上次可能停在写某个文件的中途，见到半截的内容不要当成是用户改的。
+    fn revert(&self, half: bool) -> io::Result<Outcome> {
         let path = self.path().display();
         Ok(match self {
             Step::Write { path: p, before, after, .. } => {
+                // 单独挂载进容器的文件只能原地覆盖，会先清空，还可能断在一个汉字中间。
+                let cut = |now: Vec<u8>| {
+                    let part = |t: &String| t.len() > now.len() && t.as_bytes().starts_with(&now);
+                    before.as_ref().is_none_or(|b| b.as_bytes() != now) && before.iter().chain([after]).any(part)
+                };
+                if half && fs::read(p).is_ok_and(cut) {
+                    put_text(p, before.as_deref())?;
+                    return Ok(Outcome::Restored);
+                }
                 let now = read_text(p)?;
                 if now == *before {
                     Outcome::Untouched
                 } else if now.as_ref() == Some(after) {
                     put_text(p, before.as_deref())?;
                     Outcome::Restored
-                } else if let Some(clean) = now.map(|n| (rc::strip(&n), n)).filter(|(c, n)| c != n) {
-                    put_text(p, Some(&clean.0))?;
-                    Outcome::Merged
+                } else if let Some(clean) = now.as_ref().and_then(|now| take_back(before.as_deref(), after, now)) {
+                    if now.as_ref() == Some(&clean) {
+                        Outcome::Untouched
+                    } else {
+                        put_text(p, Some(&clean))?;
+                        Outcome::Merged
+                    }
                 } else {
                     Outcome::Conflict(format!("{path} 之后又被改过，未自动还原"))
                 }
@@ -165,7 +194,8 @@ impl Step {
                     put_link(p, before.as_deref())?;
                     Outcome::Restored
                 } else {
-                    Outcome::Conflict(format!("{path} 现在指向别处，未自动还原"))
+                    let what = if occupied { "原位已经有了别的文件" } else { "现在指向别处" };
+                    Outcome::Conflict(format!("{path} {what}，未自动还原"))
                 }
             }
             Step::Move { from, to, .. } => match (fs::symlink_metadata(from).is_ok(), to.exists()) {
@@ -174,10 +204,36 @@ impl Step {
                     Ok(()) => Outcome::Restored,
                     Err(e) => Outcome::Conflict(format!("{path} 搬不回来（{e}），内容完好，在 {}", to.display())),
                 },
+                (true, true) if remains(from, to) => {
+                    fs::remove_dir_all(from)?;
+                    sys::move_dir(to, from)?;
+                    Outcome::Restored
+                }
                 (_, false) => Outcome::Conflict(format!("{path} 的隔离副本已被清除，无法找回")),
                 (true, true) => Outcome::Conflict(format!("{path} 已有新内容，隔离副本仍在 {}", to.display())),
             },
         })
+    }
+}
+
+/// `part` 里的每个文件，`whole` 里都有一模一样的。
+///
+/// 搬到另一块磁盘是先复制、再删原来的，删到一半断电，留下的就是这样。
+fn remains(part: &Path, whole: &Path) -> bool {
+    let look = |path| fs::symlink_metadata(path).map(|m| (m.file_type(), m.is_file().then(|| (m.len(), m.mtime()))));
+    let (Ok(a), Ok(b)) = (look(part), look(whole)) else { return false };
+    let inner = || {
+        fs::read_dir(part).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| remains(&e.path(), &whole.join(e.file_name())))))
+    };
+    a == b && (!a.0.is_dir() || inner())
+}
+
+/// 用户或安装程序后来又改过的文件，不能拿旧内容盖掉，只退回我们那次写的。认不出哪些是我们写的，返回 None。
+fn take_back(before: Option<&str>, after: &str, now: &str) -> Option<String> {
+    if rc::attached(after) {
+        Some(rc::take_back(before, after, now))
+    } else {
+        agents::written(after).then(|| agents::take_back(before, now))
     }
 }
 
@@ -186,11 +242,9 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn open(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir)?;
-        // 启动脚本里可能写着令牌，记录里有它们的副本，不能让别的用户读到。
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { dir })
+    /// 目录等到第一次记账时才建：只是看看，不该留下东西。
+    pub fn open(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -201,29 +255,59 @@ impl Journal {
         self.dir.join("spare")
     }
 
+    /// 让出占住的那块空间，还原时好写文件。
+    pub fn release(&self) {
+        let _ = fs::remove_file(self.spare());
+    }
+
     fn save(&self, record: &Record) -> Result<()> {
-        state::write_json(&self.file(&record.id), record)
+        state::write_json(&self.file(&record.id), record)?;
+        sys::sync_dir(&self.dir);
+        Ok(())
     }
 
     /// 从旧到新。
     pub fn list(&self) -> Result<Vec<Record>> {
-        let mut files: Vec<_> = fs::read_dir(&self.dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
+        let dir = match fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            dir => dir?,
+        };
+        let mut files: Vec<_> =
+            dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
-        files.iter().filter_map(|p| state::read_json(p).transpose()).collect()
+        let remedy = "这次改动没法再自动撤销了；把它移到别处，其余的照常可用";
+        files.iter().filter_map(|p| state::read_json(p, remedy).transpose()).collect()
     }
 
-    /// 执行一组步骤。任何一步失败都会把已完成的退回去再报错；退不干净就留下记录，之后还能接着撤销。
+    /// 做到一半就停了的那一笔。
+    pub fn stuck(&self) -> Result<Option<Record>> {
+        Ok(self.list()?.into_iter().find(|r| r.status == Status::Applying))
+    }
+
+    /// 执行一组不需要验收的步骤。任何一步失败都全部退回；退不干净就留下记录，之后还能接着撤销。
     pub fn apply(&self, title: &str, steps: Vec<Step>) -> Result<Record> {
-        if let Some(stuck) = self.list()?.into_iter().find(|r| r.status == Status::Applying) {
-            bail!("上次操作（{}）中途退出，请先运行 codamend undo {} 还原", stuck.title, stuck.id);
+        let _hold = sys::hold();
+        let mut record = self.begin(title, steps, Swaps::new())?;
+        match self.run(&mut record).and_then(|()| self.finish(&mut record)) {
+            Ok(()) => Ok(record),
+            Err(e) => Err(match self.discard(record) {
+                Ok(()) => e.context("没有做成，已全部还原"),
+                Err(more) => e.context(format!("没有做成，{more:#}")),
+            }),
+        }
+    }
+
+    /// 只记账，还没有动手。之后依次 `run`、`finish`，不成就 `discard`；都没等到就断了电，会提醒用户撤销。
+    pub fn begin(&self, title: &str, steps: Vec<Step>, defaults: Swaps) -> Result<Record> {
+        if let Some(stuck) = self.stuck()? {
+            bail!(stuck.unfinished());
         }
         for step in &steps {
             step.check()?;
         }
+        fs::create_dir_all(&self.dir)?;
+        // 启动脚本里可能写着令牌，记录里有它们的副本，不能让别的用户读到。
+        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
         let mut id = sys::stamp();
         for n in 2.. {
             if !self.file(&id).exists() {
@@ -231,43 +315,49 @@ impl Journal {
             }
             id = format!("{}-{n}", sys::stamp());
         }
-        let mut record = Record { id, title: title.to_owned(), status: Status::Applying, steps };
+        let record = Record { id, title: title.to_owned(), status: Status::Applying, steps, defaults };
         self.save(&record)?;
         // 磁盘可能恰好在中途写满，而还原和收尾也要写文件。先占住一块，到时候让出来。
         let need = fs::metadata(self.file(&record.id))?.len() + 64 * 1024;
         if let Err(e) = sys::reserve(&self.spare(), need) {
-            let _ = fs::remove_file(self.spare());
+            self.release();
             fs::remove_file(self.file(&record.id))?;
             return Err(e).context("磁盘空间不足，没有改动任何文件");
         }
+        Ok(record)
+    }
+
+    /// 逐步执行，停在失败的那一步。
+    pub fn run(&self, record: &mut Record) -> Result<()> {
         let failed = record.steps.iter().enumerate().find_map(|(i, step)| Some((i, step.run().err()?)));
-        let _ = fs::remove_file(self.spare());
-        let (what, e) = match failed {
-            Some((i, e)) => {
-                let what = format!("修改 {} 失败", record.steps[i].path().display());
-                // 失败的那一步也可能做了一半，一起退。
-                record.steps.truncate(i + 1);
-                (what, e.into())
-            }
-            None => {
-                record.status = Status::Done;
-                match self.save(&record) {
-                    Ok(()) => return Ok(record),
-                    Err(e) => ("更新记录失败".to_owned(), e),
-                }
-            }
-        };
-        Err(e.context(match self.discard(record) {
-            Ok(()) => format!("{what}，已全部还原"),
-            Err(more) => format!("{what}，{more:#}"),
-        }))
+        self.release();
+        let Some((i, e)) = failed else { return Ok(()) };
+        let what = format!("修改 {} 失败", record.steps[i].path().display());
+        // 失败的那一步也可能做了一半，要一起退；后面的还没有动过。
+        record.steps.truncate(i + 1);
+        Err(e).context(what)
+    }
+
+    /// 验收过了，正式生效。
+    pub fn finish(&self, record: &mut Record) -> Result<()> {
+        record.status = Status::Done;
+        self.save(record).context("更新记录失败")
+    }
+
+    /// 撤销同样先记下来再动手，断在半路才看得出没有做完。返回上次是不是就停在了半路。
+    pub fn reopen(&self, record: &mut Record) -> bool {
+        // 上次中途断电时可能留下。
+        self.release();
+        let half = record.status == Status::Applying;
+        record.status = Status::Applying;
+        // 磁盘写满时记不下来，不耽误撤销。
+        let _ = self.save(record);
+        half
     }
 
     /// 倒序撤销；返回每一步的结果。只有全部成功才标记为已撤销，否则记录里只留下没退回去的步骤，处理后可以再试。
-    pub fn undo(&self, record: &mut Record) -> Result<Vec<(PathBuf, Outcome)>> {
-        // 上次中途断电时可能留下。
-        let _ = fs::remove_file(self.spare());
-        let out = record.roll_back();
+    pub fn undo(&self, record: &mut Record, half: bool) -> Result<Vec<(PathBuf, Outcome)>> {
+        let out = record.roll_back(half);
         self.save(record).context("文件已经处理完，但记录没能更新")?;
         Ok(out)
     }
@@ -295,7 +385,7 @@ impl Journal {
     /// 只退回其中一部分步骤，并从记录里删去。
     pub fn withdraw(&self, record: &mut Record, pick: impl Fn(&Step) -> bool) -> Result<()> {
         for step in record.steps.iter().rev().filter(|s| pick(s)) {
-            if let Outcome::Conflict(why) = step.revert()? {
+            if let Outcome::Conflict(why) = step.revert(false)? {
                 bail!(why);
             }
         }
@@ -305,7 +395,8 @@ impl Journal {
 
     /// 整笔作废：全部退回，不留记录。退不干净时记录还在，可以处理后再撤销。
     pub fn discard(&self, mut record: Record) -> Result<()> {
-        let out = record.roll_back();
+        self.release();
+        let out = record.roll_back(true);
         if record.status == Status::Undone {
             return fs::remove_file(self.file(&record.id)).map_err(Into::into);
         }
@@ -319,12 +410,16 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{os::unix::fs::symlink, process::Command};
 
     fn setup(tag: &str) -> (PathBuf, Journal) {
         let dir = sys::temp_dir(tag);
-        let journal = Journal::open(dir.join("journal")).unwrap();
+        let journal = Journal::open(dir.join("journal"));
         (dir, journal)
+    }
+    fn undo(journal: &Journal, record: &mut Record) -> Vec<(PathBuf, Outcome)> {
+        let half = journal.reopen(record);
+        journal.undo(record, half).unwrap()
     }
     fn write(path: PathBuf, before: Option<&str>, after: &str) -> Step {
         Step::Write { path, before: before.map(Into::into), after: after.into(), why: String::new() }
@@ -354,7 +449,7 @@ mod tests {
         let mut rec = j.apply("t", steps).unwrap();
         assert_eq!(fs::read_link(dir.join("d")).unwrap(), Path::new("/kept"));
         assert!(fs::symlink_metadata(dir.join("dead")).is_err());
-        let out = j.undo(&mut rec).unwrap();
+        let out = undo(&j, &mut rec);
         assert!(out.iter().all(|(_, o)| matches!(o, Outcome::Restored)));
         assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "1");
         assert!(!dir.join("new/file").exists());
@@ -362,7 +457,7 @@ mod tests {
         assert_eq!(fs::read_link(dir.join("dead")).unwrap(), Path::new("/gone"));
         assert!(fs::symlink_metadata(dir.join("d")).unwrap().is_dir());
         // 再撤销一次不应有任何动作。
-        assert!(j.undo(&mut rec).unwrap().iter().all(|(_, o)| matches!(o, Outcome::Untouched)));
+        assert!(undo(&j, &mut rec).iter().all(|(_, o)| matches!(o, Outcome::Untouched)));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -384,7 +479,7 @@ mod tests {
         symlink("/gone", &path).unwrap();
         let mut rec = j.apply("t", vec![step(Some("/gone"), None)]).unwrap();
         fs::write(&path, "新文件").unwrap();
-        assert!(matches!(j.undo(&mut rec).unwrap()[0].1, Outcome::Conflict(_)));
+        assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Conflict(_)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "新文件");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -406,19 +501,20 @@ mod tests {
 
     #[test]
     fn incomplete_rollback_says_so_and_can_be_resumed() {
-        let (dir, j) = setup("half");
+        let (dir, j) = setup("partly");
         fs::create_dir(dir.join("d")).unwrap();
-        fs::create_dir(dir.join("e")).unwrap();
-        fs::write(dir.join("notdir"), "").unwrap();
-        let away = |from: &str, to: &str| Step::Move { from: dir.join(from), to: dir.join(to), why: String::new() };
-        // 第二步又建出了 d，等第三步失败时，第一步就搬不回来了。
-        let steps = vec![away("d", "q"), write(dir.join("d/new"), None, "x"), away("e", "notdir/x")];
-        let why = j.apply("t", steps).unwrap_err().to_string();
-        assert!(why.contains("还原不完整") && !why.contains("已全部还原"), "{why}");
+        let away = Step::Move { from: dir.join("d"), to: dir.join("q"), why: String::new() };
+        let mut rec = j.begin("t", vec![away, write(dir.join("a"), None, "x")], Swaps::new()).unwrap();
+        j.run(&mut rec).unwrap();
+        // 验收期间有别的程序又建出了 d，第一步就搬不回来了。
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/new"), "").unwrap();
+        let why = j.discard(rec).unwrap_err().to_string();
+        assert!(why.contains("还原不完整") && !dir.join("a").exists(), "{why}");
         let mut rec = j.list().unwrap().remove(0);
         assert_eq!((rec.status, rec.steps.len()), (Status::Done, 1));
-        fs::remove_dir(dir.join("d")).unwrap();
-        j.undo(&mut rec).unwrap();
+        fs::remove_dir_all(dir.join("d")).unwrap();
+        undo(&j, &mut rec);
         assert!(rec.status == Status::Undone && dir.join("d").is_dir() && !dir.join("q").exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -438,14 +534,14 @@ mod tests {
     fn later_edits_survive_undo_or_are_reported() {
         let (dir, j) = setup("merge");
         let rc_file = dir.join(".bashrc");
-        let after = format!("alias a=b\n{}", rc::block("$HOME/.codamend/env.sh", false));
+        let after = format!("alias a=b\n{}", rc::block("$HOME/.codamend/env.sh", false, rc::Spot::End));
         fs::write(&rc_file, "alias a=b\n").unwrap();
         fs::write(dir.join("plain"), "1").unwrap();
         let steps = vec![write(rc_file.clone(), Some("alias a=b\n"), &after), write(dir.join("plain"), Some("1"), "2")];
         let mut rec = j.apply("t", steps).unwrap();
         fs::write(&rc_file, after + "alias user=added\n").unwrap();
         fs::write(dir.join("plain"), "3").unwrap();
-        let out = j.undo(&mut rec).unwrap();
+        let out = undo(&j, &mut rec);
         assert!(matches!(out[0].1, Outcome::Conflict(_)) && matches!(out[1].1, Outcome::Merged));
         assert_eq!(fs::read_to_string(&rc_file).unwrap(), "alias a=b\nalias user=added\n");
         assert_eq!(fs::read_to_string(dir.join("plain")).unwrap(), "3");
@@ -473,23 +569,80 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cut_off_while_being_overwritten_in_place_is_restored() {
+        let (dir, j) = setup("cut");
+        let (file, old) = (dir.join(".bashrc"), "alias a=b\nexport TOKEN=1\n");
+        let new =
+            format!("{}{old}{}", rc::block("env.sh", false, rc::Spot::Top), rc::block("env.sh", false, rc::Spot::End));
+        // 清空了还没写、写了一部分；撤销时写回原文，也可能断在半路。
+        for half in ["", &new[..new.len() / 2], &old[..old.len() / 2]] {
+            fs::write(&file, old).unwrap();
+            let mut rec = j.begin("t", vec![write(file.clone(), Some(old), &new)], Swaps::new()).unwrap();
+            fs::write(&file, half).unwrap();
+            assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Restored));
+            assert_eq!(fs::read_to_string(&file).unwrap(), old);
+        }
+        // 已经做完的，是用户自己删成这样的，不能把旧内容塞回去。
+        let mut rec = j.apply("t", vec![write(file.clone(), Some(old), &new)]).unwrap();
+        fs::write(&file, "").unwrap();
+        undo(&j, &mut rec);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_cut_off_while_deleting_the_original_is_restored() {
+        let (dir, j) = setup("half");
+        let (from, to) = (dir.join("node"), dir.join("away/node"));
+        for name in ["bin/node", "lib/a", "lib/b"] {
+            fs::create_dir_all(from.join(name).parent().unwrap()).unwrap();
+            fs::write(from.join(name), name).unwrap();
+        }
+        let keep = || Command::new("cp").arg("-a").arg(&from).arg(&to).status().unwrap().success();
+        fs::create_dir(dir.join("away")).unwrap();
+        assert!(keep());
+        fs::remove_dir_all(from.join("bin")).unwrap();
+        fs::remove_file(from.join("lib/a")).unwrap();
+        let step = Step::Move { from: from.clone(), to: to.clone(), why: String::new() };
+        let mut rec = Record {
+            id: "x".into(),
+            title: "t".into(),
+            status: Status::Applying,
+            steps: vec![step],
+            defaults: Swaps::new(),
+        };
+        // 原位后来有了别的内容，就不是删剩下的，不能动。
+        fs::write(from.join("mine"), "").unwrap();
+        fs::create_dir(dir.join("away/.node.codamend-tmp-1")).unwrap();
+        assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Conflict(_)));
+        fs::remove_file(from.join("mine")).unwrap();
+        assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Restored));
+        assert!(["bin/node", "lib/a", "lib/b"].iter().all(|n| fs::read_to_string(from.join(n)).unwrap() == *n));
+        assert_eq!(fs::read_dir(dir.join("away")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn interrupted_run_blocks_new_changes_until_undone() {
         let (dir, j) = setup("crash");
         fs::write(dir.join("a"), "2").unwrap();
         fs::write(dir.join("b"), "1").unwrap();
+        fs::write(dir.join(".b.codamend-tmp-1"), "写到一半").unwrap();
         // 模拟执行完第一步后崩溃。
         let steps = vec![write(dir.join("a"), Some("1"), "2"), write(dir.join("b"), Some("1"), "2")];
-        j.save(&Record { id: "x".into(), title: "t".into(), status: Status::Applying, steps }).unwrap();
+        let (id, title, status) = ("x".into(), "t".into(), Status::Applying);
+        j.save(&Record { id, title, status, steps, defaults: Swaps::new() }).unwrap();
         assert!(j.apply("next", vec![]).is_err());
         let mut rec = j.list().unwrap().remove(0);
         fs::write(dir.join("b"), "别人改的").unwrap();
-        assert!(matches!(j.undo(&mut rec).unwrap()[0].1, Outcome::Conflict(_)));
+        assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Conflict(_)));
         assert!(j.apply("next", vec![]).is_ok(), "剩下的冲突由用户处理，不能一直挡着后面的操作");
         fs::write(dir.join("b"), "1").unwrap();
-        j.undo(&mut rec).unwrap();
+        undo(&j, &mut rec);
         assert_eq!(rec.status, Status::Undone);
         assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "1");
         assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "1");
+        assert!(!dir.join(".b.codamend-tmp-1").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

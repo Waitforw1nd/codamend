@@ -6,22 +6,25 @@
 //! 2. 不与用户的明确操作作对。激活的虚拟环境、`nvm use`、改过的 JAVA_HOME 都优先于自动选择。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::{
     model::{Install, Runtime},
-    project::Pin,
+    owner::{self, Env},
+    project::{self, Pin},
     resolve::{self, Miss, Why},
     scan,
-    state::Ctx,
-    sys, table,
+    state::{self, Ctx},
+    sys,
+    table::{self, Lister},
     version::Req,
 };
 
@@ -138,14 +141,23 @@ fn launch(cmd: &str) -> Result<u8> {
             // 登记表或配置坏了不能连累用户的命令，退回 PATH 里原来的那个。
             let Some(next) = next_in_path(cmd, |_| false) else { return Err(e) };
             eprintln!("codamend: {e:#}\n  这次改用 {}", next.display());
-            return Err(sys::replace_process(Command::new(&next).args(&args)))
-                .with_context(|| format!("无法启动 {}", next.display()));
+            let mut child = Command::new(&next);
+            detour(cmd, child.args(&args))?;
+            return Err(sys::replace_process(&mut child)).with_context(|| format!("无法启动 {}", next.display()));
         }
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let route = route(&mut ctx, cmd, &cwd, &args)?;
+    // 上面各条路都已经排除了自己，这里是最后一道保险：报错总好过一直占满一个核。
+    anyhow::ensure!(!is_self(&route.program), "{cmd} 绕回了 codamend 自己。重新登记：codamend rescue --apply");
     let mut child = Command::new(&route.program);
     child.args(&route.lead).args(&args);
+    if let Some(dir) = beside_corepack(cmd, &args, &route) {
+        child.arg("--install-directory").arg(dir);
+    }
+    if route.outside {
+        detour(cmd, &mut child)?;
+    }
     if GO_TOOLS.contains(&cmd) {
         // 旧教程常把 GOROOT 写死在启动脚本里，换了版本就编译失败；go 自己知道该用哪个。
         child.env_remove("GOROOT");
@@ -165,34 +177,106 @@ fn launch(cmd: &str) -> Result<u8> {
     Err(sys::replace_process(&mut child)).with_context(|| format!("无法启动 {}", route.program.display()))
 }
 
+/// `corepack enable` 把 yarn、pnpm 装在 PATH 里的 corepack 旁边，那是垫片目录，一刷新就清掉了。
+/// 替它指明真正的 corepack 所在的目录，和没有垫片时一样。
+fn beside_corepack(cmd: &str, args: &[OsString], route: &Route) -> Option<PathBuf> {
+    let switch = args.first().is_some_and(|a| a == "enable" || a == "disable");
+    let named = args.iter().any(|a| a.as_encoded_bytes().starts_with(b"--install-directory"));
+    let real = route.lead.last().map_or(route.program.as_path(), Path::new);
+    (cmd == "corepack" && switch && !named).then(|| real.parent().map(Path::to_owned))?
+}
+
 /// 选中的版本够不上项目要求时，返回那条声明。
 fn unmet<'a>(install: &Install, why: &'a Why) -> Option<&'a Pin> {
     let Why::Project(pin) = why else { return None };
     pin.short(install.runtime, &install.version).then_some(pin)
 }
 
-/// 本机没有项目要求的版本时提醒一次。`npm run` 会层层启动子进程，记在环境变量里，免得每一层都说一遍。
+/// 用的不是用户要的那个版本时提醒一次。`npm run` 会层层启动子进程，记在环境变量里，免得每一层都说一遍。
 fn remind(ctx: &Ctx, route: &Route, child: &mut Command) {
     const TOLD: &str = "_CODAMEND_TOLD";
     let Some(install) = &route.install else { return };
-    let Some(pin) = unmet(install, &route.why) else { return };
-    if std::env::var_os(TOLD).is_some_and(|told| told == pin.file) {
+    let (id, version) = (install.runtime.id(), &install.version);
+    let lost = ctx.missing_default(install.runtime).filter(|_| matches!(route.why, Why::Highest));
+    let (about, text) = if let Some(pin) = unmet(install, &route.why) {
+        let (file, raw) = (ctx.show(&pin.file), &pin.raw);
+        (pin.file.as_path(), format!("{file} 要求 {id} {raw}，本机没有，先用 {version} 运行。补齐：codamend install"))
+    } else if let Some(lost) = lost {
+        let (name, place) = (install.runtime.label(), ctx.show(lost));
+        let how = format!("选一个当默认：codamend use {id}@{version}");
+        (lost, format!("默认的 {name} 已经不在了（原在 {place}），先用 {version} 运行。{how}"))
+    } else {
+        return;
+    };
+    if std::env::var_os(TOLD).is_some_and(|told| told == about) {
         return;
     }
-    let (file, id) = (ctx.show(&pin.file), install.runtime.id());
-    eprintln!(
-        "codamend: {file} 要求 {id} {}，本机没有，先用 {} 运行。补齐：codamend install",
-        pin.raw, install.version
-    );
-    child.env(TOLD, &pin.file);
+    eprintln!("codamend: {text}");
+    child.env(TOLD, about);
 }
 
-/// PATH 里排在垫片之后的同名命令；`ours` 排除我们自己的目录。
-fn next_in_path(cmd: &str, ours: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let me = sys::file_id(&std::env::current_exe().ok()?);
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(cmd))
-        .find(|p| p.is_absolute() && !ours(p) && sys::is_executable(p) && sys::file_id(p) != me)
+/// 交给 PATH 里的下一个程序之前记一笔。
+///
+/// 它可能是另一个管理器的垫片，又回到 PATH 里来找，找到的还是我们。这样绕下去永远不会结束。
+/// 正常的嵌套，比如 `npm run` 套着 `npm run`，一分钟之内到不了这么多层。
+fn detour(cmd: &str, child: &mut Command) -> Result<()> {
+    const TRAIL: &str = "_CODAMEND_DETOUR";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let trail = std::env::var(TRAIL).unwrap_or_default();
+    let (count, since) = trail
+        .split_once(' ')
+        .and_then(|(count, since)| Some((count.parse::<u32>().ok()?, since.parse::<u64>().ok()?)))
+        .filter(|(_, since)| now.saturating_sub(*since) < 60)
+        .unwrap_or((0, now));
+    let program = child.get_program().display();
+    anyhow::ensure!(count < 40, "{cmd} 交给 {program} 之后又绕了回来，已经停下。检查：codamend doctor");
+    child.env(TRAIL, format!("{} {since}", count + 1));
+    Ok(())
+}
+
+/// PATH 里排在垫片之后的同名命令；`skip` 排除不要的，比如我们自己的目录。
+fn next_in_path(cmd: &str, skip: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    next_in(&path_dirs(), cmd, skip)
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default()
+}
+
+fn next_in(path: &[PathBuf], cmd: &str, skip: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut places = path.iter().map(|dir| dir.join(cmd));
+    places.find(|p| p.is_absolute() && !skip(p) && sys::is_executable(p) && !is_self(p))
+}
+
+/// PATH 里写成相对路径的目录（`./node_modules/.bin`、`./.venv/bin`）跟着当前目录走，里面是项目自己的。
+/// 没有垫片时最先找到的是它，就照旧用它。返回那个目录和里面的程序。
+fn nearby(ctx: &Ctx, path: &[PathBuf], cmd: &str, cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    // 多数人的 PATH 里没有这样的目录，不用逐个去看。
+    path.iter().find(|dir| dir.is_relative())?;
+    let has = |dir: &PathBuf| {
+        let program: PathBuf = cwd.join(dir).join(cmd).components().collect();
+        let usable = !ctx.layout.owns(&program) && sys::is_executable(&program) && !is_self(&program);
+        usable.then(|| (dir.clone(), program))
+    };
+    path.iter().find_map(has).filter(|(dir, _)| dir.is_relative())
+}
+
+/// 不经过任何版本管理器时会用到的那一份。
+fn system(ctx: &Ctx, cmd: &str) -> Option<PathBuf> {
+    // 管理器的垫片要么放在 shims 里，要么是一个链接，指向管理器自己。
+    let relay = |p: &Path| {
+        let real = fs::canonicalize(p).unwrap_or_default();
+        let name = real.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        p.parent().is_some_and(|dir| dir.ends_with("shims")) || ["volta-shim", "mise", "rtx", "asdf"].contains(&name)
+    };
+    next_in_path(cmd, |p| ctx.layout.owns(p) || relay(p))
+}
+
+/// 是不是垫片自己。选中它，命令就会不停地启动自己，永远不会结束。
+fn is_self(program: &Path) -> bool {
+    let me = std::env::current_exe().ok().and_then(|me| sys::file_id(&me));
+    let real = fs::canonicalize(program).unwrap_or_default();
+    (me.is_some() && sys::file_id(program) == me) || real.ancestors().nth(2).is_some_and(state::stand_in)
 }
 
 fn adds_commands(cmd: &str, args: &[OsString]) -> bool {
@@ -215,11 +299,13 @@ pub struct Route {
     /// 临时切换到的版本可能没有登记过。
     pub install: Option<Install>,
     pub why: Why,
+    /// 是在 PATH 里往后找到的，不知道它究竟是什么。
+    outside: bool,
 }
 
 pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<Route> {
     let role = role(cmd);
-    let direct = |program, why| Ok(Route { program, lead: Vec::new(), install: None, why });
+    let direct = |program, why, outside| Ok(Route { program, lead: Vec::new(), install: None, why, outside });
     let forced = |rt| std::env::var_os(resolve::override_var(rt)).is_some_and(|v| !v.is_empty());
     let mut cwd = cwd;
     if !role.runtime().is_some_and(forced) {
@@ -227,13 +313,29 @@ pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<
         if let Some(script) = global_script(cmd, args).filter(|_| interpreter) {
             let beside = script.with_file_name(cmd);
             if !ctx.layout.owns(&beside) && sys::is_executable(&beside) {
-                return direct(beside, Why::Global);
+                return direct(beside, Why::Global, false);
             }
             // 装在自定义前缀里的全局工具，旁边没有解释器：用默认版本，不受当前项目影响。
             cwd = Path::new("/");
         }
-        if let Some((program, how)) = session(ctx, role.runtime(), cmd, cwd) {
-            return direct(program, Why::Session(how));
+        if let Some((dir, program)) = nearby(ctx, &path_dirs(), cmd, cwd) {
+            return direct(program, Why::Nearby(dir), true);
+        }
+        if let Some((to, how)) = role.runtime().and_then(|rt| session(ctx, rt, cmd, cwd)).or_else(|| activated(cmd)) {
+            // pip 必须与 python3 成对，否则装好的包 python3 看不到。
+            let python = match &role {
+                Role::Pip(None) => Some("python3".to_owned()),
+                Role::Pip(Some(_)) => Some(cmd.replacen("pip", "python", 1)),
+                _ => None,
+            };
+            let (found, lead, outside) = match (to, python) {
+                (To::Dir(program), _) => (Some(program), Vec::new(), false),
+                (To::System, None) => (system(ctx, cmd), Vec::new(), true),
+                (To::System, Some(python)) => (system(ctx, &python), vec!["-m".into(), "pip".into()], true),
+            };
+            if let Some(program) = found {
+                return Ok(Route { program, lead, install: None, why: Why::Session(how), outside });
+            }
         }
     }
     let (install, why) = match &role {
@@ -254,8 +356,21 @@ pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<
             })?
         }
     };
+    let outside = |cmd: &str| next_in_path(cmd, |p| ctx.layout.owns(p));
     // 老系统的 `python` 是 Python 2，没有明确要求换版本时照旧用它。
-    let apart = ctx.state.split_python && matches!(cmd, "python" | "pip") && matches!(why, Why::Default | Why::Highest);
+    if matches!(cmd, "python" | "pip")
+        && matches!(why, Why::Default | Why::Highest)
+        && let Some(python) = outside("python").and_then(|next| ctx.state.split_python.program(&next))
+        && let Some(program) = if cmd == "python" { Some(python) } else { outside(cmd) }
+    {
+        return direct(program, why, true);
+    }
+    if role == Role::Tool(Runtime::Node)
+        && let Some(script) = upgraded(ctx, cmd, &install, &path_dirs())
+    {
+        let program = install.exe.clone();
+        return Ok(Route { program, lead: vec![script.into()], install: Some(install), why, outside: false });
+    }
     // Debian 的 nodejs 不带 npm：先找同一个大版本里带它的，再看用户原来有没有别的来源。
     // pip 不能这样找：它必须与 python3 成对，否则装好的包 python3 看不到。
     let line = |i: &Install| i.version.line(i.runtime);
@@ -265,10 +380,10 @@ pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<
         let twins = ctx.installs_of(install.runtime).filter(|i| offers(i, cmd) && line(i) == line(&install));
         twins.max_by(|a, b| a.version.cmp(&b.version)).cloned().unwrap_or(install)
     };
-    if (apart || !offers(&install, cmd))
-        && let Some(program) = next_in_path(cmd, |p| ctx.layout.owns(p))
+    if !offers(&install, cmd)
+        && let Some(program) = outside(cmd)
     {
-        return direct(program, why);
+        return direct(program, why, true);
     }
     if !offers(&install, cmd) {
         let rt = install.runtime;
@@ -295,7 +410,44 @@ pub fn route(ctx: &mut Ctx, cmd: &str, cwd: &Path, args: &[OsString]) -> Result<
             }
         }
     };
-    Ok(Route { program, lead, install: Some(install), why })
+    Ok(Route { program, lead, install: Some(install), why, outside: false })
+}
+
+/// 用户自己升级过的 npm、corepack。`sudo npm i -g npm` 会装到 /usr/local，设过 `prefix` 的装到那里，
+/// 都不属于哪一份 Node，却排在它自带的那个前面，用户敲的一直是它。换回自带的，就是悄悄降级。
+fn upgraded(ctx: &Ctx, cmd: &str, install: &Install, path: &[PathBuf]) -> Option<PathBuf> {
+    if cmd == "node" {
+        return None;
+    }
+    let next = |cmd: &str| next_in(path, cmd, |p| ctx.layout.owns(p));
+    let script = next(cmd)?;
+    let real = fs::canonicalize(&script).ok()?;
+    let by_node = table::env_command(&real).is_some_and(|words| words[0] == "node");
+    let bundled = |i: &Install| {
+        fs::canonicalize(i.tool(cmd)).is_ok_and(|own| own == real) || i.exclusive() && real.starts_with(&i.root)
+    };
+    // 旁边就有 node 的，是那一份 node 自带的。
+    let beside = sys::is_executable(&script.with_file_name("node"));
+    if !by_node || beside || ctx.installs_of(Runtime::Node).any(bundled) {
+        return None;
+    }
+    // 它原来是和 PATH 里的 node 搭着用的。选中的还是那一份就照旧，哪怕它声明不支持；是另一份时，用那一份自带的。
+    if let Some(node) = next("node") {
+        return (fs::canonicalize(node).ok().as_ref() == Some(&install.exe)).then_some(script);
+    }
+    let text = real.ancestors().find_map(|dir| fs::read_to_string(dir.join("package.json")).ok())?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let runs = match doc["engines"]["node"].as_str() {
+        Some(range) => Req::parse_npm(Runtime::Node, range)?.matches(Runtime::Node, &install.version, true),
+        None => true,
+    };
+    runs.then_some(script)
+}
+
+/// 接管之后，PATH 是 `path` 的入口里 npm 或 corepack 用的是哪一份脚本。
+pub fn companion(ctx: &Ctx, cmd: &str, install: &Install, path: &[PathBuf]) -> Option<PathBuf> {
+    let own = || offers(install, cmd).then(|| install.tool(cmd));
+    upgraded(ctx, cmd, install, path).or_else(own)
 }
 
 /// `#!/usr/bin/env node` 的全局工具会以“node 脚本绝对路径”的形式来到这里。
@@ -313,114 +465,199 @@ fn listed(dir: &Path) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir))
 }
 
-/// 靠环境变量在当前终端切换版本的管理器：(运行时, 切换变量, 根目录变量, 默认根目录, 版本目录, 切换命令)。
-///
-/// 它们的垫片排在我们后面，不认这些变量的话，切换就不起作用了。
-const SWITCHES: &[(Runtime, &str, &str, &str, &str, &str)] = &[
-    (Runtime::Node, "NODENV_VERSION", "NODENV_ROOT", ".nodenv", "versions", "nodenv shell"),
-    (Runtime::Node, "ASDF_NODEJS_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/nodejs", "asdf shell"),
-    (Runtime::Python, "PYENV_VERSION", "PYENV_ROOT", ".pyenv", "versions", "pyenv shell"),
-    (Runtime::Python, "ASDF_PYTHON_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/python", "asdf shell"),
-    (Runtime::Java, "JENV_VERSION", "JENV_ROOT", ".jenv", "versions", "jenv shell"),
-    (Runtime::Java, "ASDF_JAVA_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/java", "asdf shell"),
-    (Runtime::Go, "GOENV_VERSION", "GOENV_ROOT", ".goenv", "versions", "goenv shell"),
-    (Runtime::Go, "ASDF_GOLANG_VERSION", "ASDF_DATA_DIR", ".asdf", "installs/golang", "asdf shell"),
-];
+/// 环境变量，空的等于没设。
+fn var(name: &str) -> Option<PathBuf> {
+    sys::env(name).map(PathBuf::from)
+}
+
+/// 终端刚打开时某个变量的值，由 env.sh 记下，没有设过的是空的。
+/// 外层是 None 说明这个会话没有经过 env.sh，或者启动脚本中途就 return 了，没有记全，无从比较。
+fn opened(name: &str) -> Option<String> {
+    let record = std::env::var("_CODAMEND_BASE").ok().filter(|r| r.starts_with("full;"))?;
+    let found = record.split(';').find_map(|part| part.split_once('=').filter(|(k, _)| *k == name));
+    Some(found.map(|(_, v)| v.to_owned()).unwrap_or_default())
+}
+
+/// 用户在当前终端里切换到了哪里。
+enum To {
+    Dir(PathBuf),
+    /// 切回了系统自带的，即 PATH 里排在各个管理器之后的那一份。
+    System,
+}
+
+/// 激活了的虚拟环境和 conda 环境。它们里面装的命令不管叫什么都优先。
+fn activated(cmd: &str) -> Option<(To, &'static str)> {
+    let bin = |name: &str| var(name).map(|root| root.join("bin")).filter(|dir| listed(dir));
+    let base = std::env::var("CONDA_DEFAULT_ENV").is_ok_and(|env| env.is_empty() || env == "base");
+    // 启动时就自动激活的 base 和装在别处的 Python 没有区别；自己动手激活的是要换到那里。
+    // `conda run -n base` 里各个变量都和外面一样，只多一个 CONDA_ROOT。
+    let changed = |name: &str| opened(name).is_some_and(|was| var(name).unwrap_or_default() != Path::new(&was));
+    let by_hand = || changed("CONDA_PREFIX") || changed("CONDA_ROOT");
+    let venv = bin("VIRTUAL_ENV").map(|dir| (dir, "已激活的虚拟环境"));
+    let conda = bin("CONDA_PREFIX").filter(|_| !base || by_hand()).map(|dir| (dir, "已激活的 conda 环境"));
+    let found = venv.into_iter().chain(conda).map(|(dir, how)| (dir.join(cmd), how));
+    found.into_iter().find(|(p, _)| sys::is_executable(p) && !is_self(p)).map(|(p, how)| (To::Dir(p), how))
+}
 
 /// 当前终端里已经明确切换过的版本。
 ///
-/// nvm、conda、SDKMAN 切换版本时在 PATH 里原位替换自己的目录，结果仍排在垫片后面。
-/// 不照顾它们的话，用户看到的是“切换成功”，实际版本却没变。
-fn session(ctx: &Ctx, rt: Option<Runtime>, cmd: &str, cwd: &Path) -> Option<(PathBuf, &'static str)> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
-    if let Some(dir) = var("VIRTUAL_ENV").map(|v| v.join("bin")).filter(|d| listed(d)) {
-        dirs.push((dir, "已激活的虚拟环境"));
+/// nvm、conda、SDKMAN 切换版本时在 PATH 里原位替换自己的目录，结果仍排在垫片后面；nodenv、pyenv 等只设一个变量，
+/// 等它们的垫片来读。不照顾它们的话，用户看到的是“切换成功”，实际版本却没变。
+fn session(ctx: &Ctx, rt: Runtime, cmd: &str, cwd: &Path) -> Option<(To, &'static str)> {
+    if let Some(found) = activated(cmd) {
+        return Some(found);
     }
-    if std::env::var("CONDA_DEFAULT_ENV").is_ok_and(|e| !e.is_empty() && e != "base")
-        && let Some(dir) = var("CONDA_PREFIX").map(|v| v.join("bin")).filter(|d| listed(d))
-    {
-        dirs.push((dir, "已激活的 conda 环境"));
-    }
-    // 启动脚本末尾记下的初始状态；没有它就说明这个会话没有经过 env.sh，无从比较。
-    let start = std::env::var_os("_CODAMEND_NVM_BIN").map(PathBuf::from);
-    for (_, switch, root, default, versions, how) in SWITCHES.iter().filter(|s| Some(s.0) == rt) {
-        // pyenv 可以同时写几个版本，用冒号隔开，排在最前的说了算。
-        let Some(name) = std::env::var(switch).ok().and_then(|v| Some(v.split(':').next()?.trim().to_owned())) else {
+    let mut found: Vec<(To, &'static str)> = Vec::new();
+    let mut go = |dir: PathBuf, how| found.push((To::Dir(dir.join(cmd)), how));
+    let env: Env = &var;
+    for shelf in resolve::SHELVES.iter().filter(|s| s.runtime == rt) {
+        let Ok(now) = std::env::var(shelf.switch) else { continue };
+        // 写在启动脚本里的不算切换：救援时已经按各个入口实际用到的定好了默认版本。
+        if now.is_empty() || opened(shelf.switch).as_ref() == Some(&now) {
             continue;
-        };
-        if !name.is_empty() {
-            let dir = var(root).unwrap_or_else(|| ctx.home.join(default)).join(versions).join(name);
-            // asdf 把整个 Go 放在下一层的 go 目录里。
-            dirs.extend([(dir.join("bin"), *how), (dir.join("go/bin"), *how)]);
+        }
+        // pyenv 可以同时写几个版本，用冒号隔开，排在最前的说了算。
+        let name = now.split(':').next().unwrap_or_default().trim();
+        if name == "system" {
+            return Some((To::System, shelf.switch));
+        }
+        for dir in shelf.bins(&owner::home_of(shelf.manager, env, &ctx.home), name) {
+            go(dir, shelf.switch);
         }
     }
+    let was = |name: &str| opened(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     match rt {
-        Some(Runtime::Node) => {
-            if let (Some(now), Some(start)) = (var("NVM_BIN"), &start)
-                && now != *start
-            {
-                dirs.push((now, "nvm use"));
+        Runtime::Node => {
+            match var("NVM_BIN") {
+                Some(now)
+                    if opened("NVM_BIN").is_some_and(|was| now != Path::new(&was)) || reselected(cwd, &ctx.home) =>
+                {
+                    go(now, "nvm use")
+                }
+                None if was("NVM_BIN").is_some() => return Some((To::System, "nvm deactivate")),
+                _ => {}
             }
-            // fnm 给每个终端建一个链接，初始指向 default 别名。
-            if let (Some(now), Some(root)) = (var("FNM_MULTISHELL_PATH"), var("FNM_DIR"))
-                && let Ok(real) = fs::canonicalize(now)
-                && fs::canonicalize(root.join("aliases/default")).ok().as_ref() != Some(&real)
-            {
-                dirs.push((real.join("bin"), "fnm use"));
+            // fnm 给每个终端建一个链接，初始指向 default 别名。切换之后直接指向那个版本的目录，
+            // 哪怕选的就是 default 那个版本，所以看链接里写的，不看它最终是谁。
+            if let Some(now) = var("FNM_MULTISHELL_PATH") {
+                let to = fs::read_link(&now).unwrap_or_default();
+                if to.starts_with("/dev/null") {
+                    return Some((To::System, "fnm use system"));
+                }
+                if let Ok(real) = fs::canonicalize(now)
+                    && !to.ends_with("aliases/default")
+                {
+                    go(real.join("bin"), "fnm use");
+                }
             }
         }
-        Some(Runtime::Python) => {
-            let versions = var("PYENV_ROOT").unwrap_or_else(|| ctx.home.join(".pyenv")).join("versions");
-            if let Some(dir) = named_env(&versions, cwd) {
-                dirs.push((dir, "pyenv 虚拟环境"));
+        Runtime::Python => {
+            let versions = owner::home_of("pyenv", env, &ctx.home).join("versions");
+            if let Some(dir) = named_env(&versions, cwd, &ctx.home) {
+                go(dir, "pyenv 虚拟环境");
+            }
+            // 默认版本是别处的一份时，退出 base 不影响它。
+            let base = was("CONDA_PREFIX").filter(|_| var("CONDA_PREFIX").is_none());
+            if base.is_some_and(|base| ctx.default_of(rt).is_some_and(|i| i.root == sys::real_path(&base))) {
+                return Some((To::System, "conda deactivate"));
             }
         }
-        Some(Runtime::Java) => {
-            if let Some(home) = var("JAVA_HOME").filter(|h| start.is_some() && *h != ctx.layout.current_java()) {
-                dirs.push((home.join("bin"), "JAVA_HOME"));
+        Runtime::Java => {
+            if let Some(home) = var("JAVA_HOME").filter(|_| opened("JAVA_HOME").is_some()) {
+                go(home.join("bin"), "JAVA_HOME");
             }
         }
-        _ => {}
+        Runtime::Go => {}
     }
-    dirs.into_iter().map(|(d, how)| (d.join(cmd), how)).find(|(p, _)| sys::is_executable(p))
+    let usable = |to: &To| matches!(to, To::Dir(p) if sys::is_executable(p) && !is_self(p));
+    found.into_iter().find(|(to, _)| usable(to))
+}
+
+/// 敲了 `nvm use`，选的恰好是终端刚打开时的那个版本，NVM_BIN 前后一样，看不出来。
+///
+/// env.sh 在 NVM_INC 末尾添了一个斜杠，nvm 每次切换都会重写它，斜杠就没了。
+/// 脚本和 git 钩子自己加载一遍 nvm.sh 时也会重写它，那不是谁选的，所以只认终端里敲的。
+fn reselected(cwd: &Path, home: &Path) -> bool {
+    let was = opened("NVM_INC").filter(|v| !v.is_empty());
+    let again = was.is_some_and(|was| std::env::var("NVM_INC").is_ok_and(|now| now != was));
+    // `nvm exec` 和 `nvm run` 把选定的版本写在这里，在脚本里用也算数。
+    let named = || var("NODE_VERSION").is_some_and(|v| var("NVM_BIN").is_some_and(|bin| bin.ends_with(v.join("bin"))));
+    // 有人让 cd 自动运行 `nvm use`，一离开项目就切回 nvm 的默认版本，那不是他选的。
+    // 写了 .nvmrc 的项目里，这样的设置早就按它切好了，还和它不一样，就是他自己切的。
+    let auto = || opened("NVM_CD").is_some_and(|v| !v.is_empty());
+    let pinned = || project::find(Runtime::Node, cwd, home).is_some_and(|pin| pin.file.ends_with(".nvmrc"));
+    again && (named() || sys::typed("NVM_INC") && (!auto() || pinned()))
 }
 
 /// pyenv-virtualenv 用户的 `.python-version` 里写的是环境名而不是版本号。
-fn named_env(versions: &Path, cwd: &Path) -> Option<PathBuf> {
-    let text = cwd.ancestors().find_map(|d| fs::read_to_string(d.join(".python-version")).ok())?;
+fn named_env(versions: &Path, cwd: &Path, home: &Path) -> Option<PathBuf> {
+    let dirs = cwd.ancestors().take_while(|dir| !home.starts_with(dir));
+    let text = dirs.into_iter().find_map(|d| fs::read_to_string(d.join(".python-version")).ok())?;
     let name = text.lines().next()?.trim();
     let plain = Req::parse(Runtime::Python, name).is_some() || name.is_empty() || name.contains('/');
     (!plain).then(|| versions.join(name).join("bin"))
 }
 
-/// 按登记表选一份。对不上时可能是刚用 nvm、uv 之类装过或升级过，补扫一次再选；平时没有额外开销。
+/// 按登记表选一份。对不上时可能是刚用 nvm、uv 之类装过、升级过或卸载过，补扫一次再选；平时没有额外开销。
 fn settle(ctx: &mut Ctx, rts: &[Runtime], choose: impl Fn(&Ctx) -> Result<(Install, Why)>) -> Result<(Install, Why)> {
-    let moved = |rt: &Runtime| ctx.state.defaults.get(rt).is_some_and(|exe| !exe.exists());
-    if !rts.iter().any(moved)
-        && let Ok(found) = choose(ctx)
-        && found.0.fresh()
-        && (unmet(&found.0, &found.1).is_none() || !scan::changed(ctx))
-    {
+    let settled = |ctx: &Ctx| {
+        let found = choose(ctx).ok().filter(|(install, _)| install.fresh())?;
+        let lost: Vec<_> = rts.iter().filter_map(|rt| Some((*rt, ctx.missing_default(*rt)?))).collect();
+        // 先卸掉旧的、过后才用 `nvm alias default` 指定新的，这时安装目录没有变动，要另外看。
+        let named = || lost.iter().any(|(rt, lost)| resolve::heir(ctx, *rt, lost, ctx.state.lost.get(rt)).is_some());
+        let sure = lost.is_empty() && unmet(&found.0, &found.1).is_none();
+        (sure || !scan::changed(ctx) && !named()).then_some(found)
+    };
+    if let Some(found) = settled(ctx) {
         return Ok(found);
     }
-    if let Ok(_lock) = ctx.begin() {
-        for rt in rts {
-            let found = scan::known(ctx, *rt);
-            ctx.adopt(found);
-            // 用户亲自登记的位置不在常见目录里，逐个复核。
-            let stale: Vec<PathBuf> = ctx.installs_of(*rt).filter(|i| !i.fresh()).map(|i| i.exe.clone()).collect();
-            let found: Vec<_> = stale.iter().flat_map(|exe| scan::identify_path(ctx, exe)).collect();
-            ctx.adopt(found.into_iter().filter(Install::eligible));
+    // 并行编译会同时启动许多个，排在后面的等到锁时，前面的多半已经补扫过了。
+    let lock = ctx.begin();
+    if let Some(found) = settled(ctx) {
+        return Ok(found);
+    }
+    // 临时文件写不了时，每个程序看上去都是坏的，扫了也白扫。
+    if sys::scratch().is_some() {
+        rescan(ctx, rts);
+        // 登记表写不进去（磁盘满了、目录只读）不耽误这一次，下次再扫就是。
+        if lock.is_ok() {
+            let _ = keep(ctx);
         }
-        // 复核不出结果的记下新时间，免得以后每次都重扫。
-        for i in ctx.state.installs.iter_mut().filter(|i| rts.contains(&i.runtime) && !i.fresh()) {
-            i.mtime = sys::mtime(&i.exe).unwrap_or_default();
-        }
-        ctx.save()?;
-        refresh(ctx)?;
     }
     choose(ctx)
+}
+
+/// 重新盘点：常见位置扫一遍，已经登记的逐个复核。只改内存里的登记表。
+fn rescan(ctx: &mut Ctx, rts: &[Runtime]) {
+    for rt in rts {
+        let found = scan::known(ctx, *rt);
+        ctx.adopt(found);
+        // 用户亲自登记的位置不在常见目录里，逐个复核。
+        let stale: Vec<PathBuf> = ctx.installs_of(*rt).filter(|i| !i.fresh()).map(|i| i.exe.clone()).collect();
+        let found: Vec<_> = stale.iter().flat_map(|exe| scan::identify_path(ctx, exe)).collect();
+        ctx.adopt(found.into_iter().filter(Install::eligible));
+    }
+    // 复核不出结果的记下新时间，免得以后每次都重扫。
+    for i in ctx.state.installs.iter_mut().filter(|i| rts.contains(&i.runtime) && !i.fresh()) {
+        i.mtime = Install::stamp(&i.exe).unwrap_or_default();
+    }
+}
+
+fn keep(ctx: &Ctx) -> Result<()> {
+    ctx.save()?;
+    refresh(ctx)
+}
+
+/// 让登记表跟上别的工具刚装上、刚卸掉的版本。垫片用到时自己会跟上，直接读登记表的命令要先做这一步。
+pub fn catch_up(ctx: &mut Ctx) -> Result<()> {
+    let moved = |ctx: &Ctx| ctx.state.installs.iter().any(|i| !i.fresh()) || scan::changed(ctx);
+    // 临时文件写不了时，每个程序看上去都是坏的，不能拿来更新登记。
+    if ctx.state.installs.is_empty() || !moved(ctx) || sys::scratch().is_none() {
+        return Ok(());
+    }
+    let _lock = ctx.begin()?;
+    rescan(ctx, &Runtime::ALL);
+    keep(ctx)
 }
 
 pub fn explain(miss: &Miss) -> String {
@@ -458,24 +695,27 @@ pub fn provider<'a>(ctx: &'a Ctx, cmd: &str, cwd: &Path) -> Option<&'a Install> 
     })
 }
 
-/// 放在 PATH 最前面的命令，只包含默认版本确实具备的。
+/// 放在 PATH 最前面的命令，只包含本机确实有的。
+///
+/// 默认的那份被卸掉之后也要留着：撤掉垫片，命令会在它还有别的版本可用时整个消失。
 pub fn front(ctx: &Ctx) -> BTreeMap<String, Runtime> {
     let mut out = BTreeMap::new();
+    let managed = |rt| resolve::standing(ctx, rt).is_some();
     let mut put = |name: &str, rt| out.insert(name.to_owned(), rt);
     // 默认版本不带的命令也要有：Debian 的 nodejs 没有 npm，而项目用的那个版本可能有。
     for (rt, tools) in [(Runtime::Node, NODE_TOOLS), (Runtime::Java, JAVA_TOOLS), (Runtime::Go, GO_TOOLS)] {
-        let default = ctx.default_of(rt).is_some();
-        tools.iter().filter(|t| default && ctx.installs_of(rt).any(|i| offers(i, t))).for_each(|t| {
+        let managed = managed(rt);
+        tools.iter().filter(|t| managed && ctx.installs_of(rt).any(|i| offers(i, t))).for_each(|t| {
             put(t, rt);
         });
     }
-    if ctx.default_of(Runtime::Python).is_some() {
+    if managed(Runtime::Python) {
         for cmd in ["python", "python3", "pip", "pip3"] {
             if ctx.installs_of(Runtime::Python).any(|i| offers(i, cmd)) {
                 put(cmd, Runtime::Python);
             }
         }
-        for other in ctx.installs_of(Runtime::Python).filter(|i| i.eligible()) {
+        for other in ctx.installs_of(Runtime::Python).filter(|i| offers(i, "python")) {
             let minor = other.version.line_text(Runtime::Python);
             put(&format!("python{minor}"), Runtime::Python);
             if !other.lacks("no-pip") {
@@ -486,12 +726,12 @@ pub fn front(ctx: &Ctx) -> BTreeMap<String, Runtime> {
     out
 }
 
-/// 这份安装带不带某条命令。
+/// 这份安装带不带某条命令。它可能刚被别的工具卸掉，还没从登记表里清理。
 pub fn offers(i: &Install, cmd: &str) -> bool {
     i.eligible()
         && match role(cmd) {
-            Role::Python(_) => true,
-            Role::Pip(_) => !i.lacks("no-pip"),
+            Role::Python(_) => i.exe.exists(),
+            Role::Pip(_) => i.exe.exists() && !i.lacks("no-pip"),
             Role::Tool(_) | Role::Extra => sys::is_executable(&i.tool(cmd)),
         }
 }
@@ -503,6 +743,19 @@ fn extras(ctx: &Ctx) -> impl Iterator<Item = String> {
         .filter(|e| sys::is_executable(&e.path()))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| role(n) == Role::Extra)
+}
+
+/// 命令表只收我们目录里背后确实还有东西的命令。
+///
+/// 版本被它自己的管理器卸掉之后，链接要到下次刷新才清理。这期间它还看得到，运行起来却什么都没有，
+/// 算作能用的话，救援一刷新就成了“命令丢失”。
+pub fn drop_stale(ctx: &Ctx, lister: &mut Lister) {
+    let live: BTreeSet<String> = front(ctx).into_keys().chain(extras(ctx)).chain(["codamend".to_owned()]).collect();
+    for dir in [ctx.layout.path_entry(), ctx.layout.shims()] {
+        lister.only(&dir, |cmd| live.contains(cmd));
+    }
+    lister.only(&ctx.layout.extras(), |cmd| live.contains(cmd));
+    lister.only(&ctx.layout.current_java().join("bin"), |cmd| !is_tool(cmd) || live.contains(cmd));
 }
 
 /// 让目录里恰好只有指定的这些链接。
@@ -520,6 +773,11 @@ fn sync(dir: &Path, want: &BTreeMap<String, PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 接管着，却一份都不剩了。
+fn emptied(ctx: &Ctx, rt: Runtime) -> bool {
+    ctx.missing_default(rt).is_some() && ctx.installs_of(rt).next().is_none()
 }
 
 /// 用相对路径，整个目录搬家后仍然有效。
@@ -540,8 +798,17 @@ pub fn refresh(ctx: &Ctx) -> Result<()> {
             (name, target.into())
         })
         .collect();
-    shims.insert("codamend".into(), PROGRAM.into());
-    sync(&ctx.layout.shims(), &shims)?;
+    shims.extend([("codamend".into(), PROGRAM.into()), ("bin".into(), ".".into())]);
+    // 卸得一份不剩时，留着原来的那些：之后再用 nvm 装一份，代理入口只有靠垫片才找得到它。
+    let shims_dir = ctx.layout.shims();
+    for entry in fs::read_dir(&shims_dir).into_iter().flatten().flatten() {
+        if let (Ok(name), Ok(target)) = (entry.file_name().into_string(), fs::read_link(entry.path()))
+            && role(&name).runtime().is_some_and(|rt| emptied(ctx, rt))
+        {
+            shims.insert(name, target);
+        }
+    }
+    sync(&shims_dir, &shims)?;
     refresh_extras(ctx)?;
     sys::write_file(&ctx.layout.env_sh(), &env_sh(&ctx.layout.root))?;
     sys::write_file(&ctx.layout.env_fish(), &env_fish(&ctx.layout.root))?;
@@ -554,8 +821,12 @@ pub fn refresh(ctx: &Ctx) -> Result<()> {
 /// 垫片用硬链接而不是符号链接：`readlink -f $(which java)` 要停在这里，推导出的 JAVA_HOME 才正确。
 fn java_home(ctx: &Ctx) -> Result<()> {
     let home = ctx.layout.current_java();
-    let Some(jdk) = ctx.default_of(Runtime::Java) else {
-        if home.exists() {
+    // 它只能是一个真实的目录。顺着链接写进去，改掉的会是别人的 JDK。
+    if home.is_symlink() {
+        fs::remove_file(&home)?;
+    }
+    let Some(jdk) = resolve::standing(ctx, Runtime::Java) else {
+        if home.exists() && !emptied(ctx, Runtime::Java) {
             fs::remove_dir_all(&home)?;
         }
         return Ok(());
@@ -613,14 +884,34 @@ fn install_self(ctx: &Ctx) -> Result<()> {
     fs::rename(&tmp, &home).context("无法更新 codamend 本体")
 }
 
+/// 各个切换变量当时的值，`read` 是那种 shell 里取变量的写法。
+fn record(read: impl Fn(&str) -> String) -> String {
+    let names = resolve::SHELVES.iter().map(|s| s.switch).chain(["CONDA_ROOT"]);
+    names.map(|name| format!("{name}={}", read(name))).collect::<Vec<_>>().join(";")
+}
+
 /// 只用 POSIX 语法：`~/.profile` 可能由 dash 执行。
 fn env_sh(root: &Path) -> String {
     let root = root.display().to_string().replace('\'', r"'\''");
     format!(
         r#"# 由 codamend 生成，改动会被覆盖。
-# 垫片放到 PATH 最前，附加命令放到最后；已激活的虚拟环境仍然优先于垫片。
 _cm_root='{root}'
 _cm_path=":$PATH:"
+
+# 在外层终端里切换过的版本，里层要照旧；`source ~/.bashrc` 把启动脚本又跑一遍，等于在当前终端里再开一层。
+# 旧管理器一加载就会重新选，所以先记下带进来的是什么：开头的接入块设了 _codamend_top，没有的在第一次加载时记。
+# 这几个变量不导出，每个 shell 各记各的。
+if [ -n "${{_codamend_top:-}}" ] || [ -z "${{_codamend_outer+x}}" ]; then
+  # 启动到一半就 `exec zsh`、`exec tmux` 的，还没有记全，不算数。
+  case "${{_CODAMEND_BASE:-}}" in "full;"*) _codamend_outer=$_CODAMEND_BASE ;; *) _codamend_outer= ;; esac
+  _codamend_nvm=${{NVM_BIN:-}} _codamend_conda=${{CONDA_PREFIX:-}} _codamend_java=${{JAVA_HOME:-}}
+  _codamend_inc=${{NVM_INC:-}}
+  _codamend_rest="{record}"
+  # PATH 里没有垫片，是登录时重置过，nvm 本来就会选回默认的。
+  case "$_cm_path" in *":$_cm_root/shims"*) ;; *) _codamend_nvm= ;; esac
+fi
+
+# 垫片放到 PATH 最前，附加命令放到最后；已激活的虚拟环境仍然优先于垫片。
 _cm_venv=
 if [ -n "${{VIRTUAL_ENV:-}}" ]; then
   _cm_venv="$VIRTUAL_ENV/bin"
@@ -631,7 +922,7 @@ case "$_cm_path" in
   *":$_cm_venv:"*) ;;
   *) _cm_venv= ;;
 esac
-for _cm_dir in "$_cm_root/shims" "$_cm_root/extras" "$_cm_venv"; do
+for _cm_dir in "$_cm_root/shims/bin" "$_cm_root/shims" "$_cm_root/extras" "$_cm_venv"; do
   [ -n "$_cm_dir" ] || continue
   while :; do
     case "$_cm_path" in
@@ -642,50 +933,151 @@ for _cm_dir in "$_cm_root/shims" "$_cm_root/extras" "$_cm_venv"; do
 done
 _cm_path=${{_cm_path#:}}
 _cm_path=${{_cm_path%:}}
-PATH="${{_cm_venv:+$_cm_venv:}}$_cm_root/shims:$_cm_path:$_cm_root/extras"
+PATH="${{_cm_venv:+$_cm_venv:}}$_cm_root/shims/bin:$_cm_path:$_cm_root/extras"
 export PATH
-if [ -x "$_cm_root/current/java/bin/java" ]; then
-  JAVA_HOME="$_cm_root/current/java"
-  export JAVA_HOME
-fi
+
 # goenv 发现 PATH 里先有别的 go，就会在每个终端里告警；这是它自己给出的解法。
 if [ -d "${{GOENV_ROOT:-${{HOME:-}}/.goenv}}" ]; then
   GOENV_PATH_ORDER="${{GOENV_PATH_ORDER:-front}}"
   export GOENV_PATH_ORDER
 fi
-# 记下终端刚打开时 nvm 选的版本，之后不同就说明用过 nvm use。脚本里的 shell 沿用外层的记录。
-case "$-:${{_CODAMEND_NVM_BIN+set}}" in
-  *i*:* | *:) _CODAMEND_NVM_BIN="${{NVM_BIN:-}}"; export _CODAMEND_NVM_BIN ;;
-esac
-unset _cm_root _cm_path _cm_venv _cm_dir
-"#
+
+# 记下终端刚打开时各个管理器选的是什么，之后不同就说明切换过。
+# 与带进来的相同，说明启动脚本没有动过它，外层记的照旧；不同就是启动脚本新选的。
+_cm_nvm=${{NVM_BIN:-}} _cm_inc= _cm_cd= _cm_conda=${{CONDA_PREFIX:-}} _cm_rest="{record}"
+_cm_java="$_cm_root/current/java"
+[ -x "$_cm_java/bin/java" ] || _cm_java=${{JAVA_HOME:-}}
+_cm_home=$_cm_java
+if [ -n "$_codamend_outer" ]; then
+  # 懒加载 nvm 的，启动脚本直接把默认版本的目录放到 PATH 前面，也是重新选过。
+  case ":$PATH:" in *":${{_codamend_nvm%/*/*}}/"*":$_codamend_nvm:"*) _codamend_nvm= ;; esac
+  _cm_was=${{_codamend_outer#*;NVM_BIN=}}
+  case "$_cm_nvm" in
+    "${{_cm_was%%;*}}" | "$_codamend_nvm")
+      _cm_nvm=${{_cm_was%%;*}}
+      # nvm 本来会沿用外层切换到的，可它认不出垫片背后是谁，又选回了默认的。
+      if [ -n "$_codamend_nvm" ]; then
+        NVM_BIN=$_codamend_nvm
+        [ -z "${{_codamend_inc:-}}" ] || NVM_INC=$_codamend_inc
+        _cm_inc=${{_cm_was#*;NVM_INC=}}
+        _cm_inc=${{_cm_inc%%;*}}
+      fi ;;
+  esac
+  _cm_was=${{_cm_was#*;CONDA_PREFIX=}}
+  [ "$_cm_conda" != "$_codamend_conda" ] || _cm_conda=${{_cm_was%%;*}}
+  _cm_was=${{_cm_was#*;JAVA_HOME=}}
+  case "$_codamend_java" in
+    '' | "${{_cm_was%%;*}}") ;;
+    "${{JAVA_HOME:-}}") _cm_home=$_codamend_java _cm_java=${{_cm_was%%;*}} ;;
+  esac
+  [ "$_cm_rest" != "$_codamend_rest" ] || _cm_rest=${{_cm_was#*;}}
+fi
+if [ -n "$_cm_home" ]; then
+  JAVA_HOME=$_cm_home
+  export JAVA_HOME
+fi
+if [ -n "${{NVM_INC:-}}" ]; then
+  # `nvm use` 选的恰好是刚打开时的那个版本，别的变量前后都一样。这一个只用来找头文件，末尾多一个斜杠不影响，
+  # 而 nvm 每次切换都会重写它：斜杠没了，就是切换过。
+  if [ -z "$_cm_inc" ]; then
+    NVM_INC=${{NVM_INC%/}}/
+    _cm_inc=$NVM_INC
+  fi
+  # 让 cd 自动运行 `nvm use` 的，斜杠没了不等于用户自己切换过。
+  case "${{chpwd_functions:-}} ${{precmd_functions:-}} ${{PROMPT_COMMAND:-}} $(type cd 2>/dev/null)" in
+    *nvm*) _cm_cd=1 ;;
+  esac
+fi
+_CODAMEND_BASE="${{_codamend_top:+half}}"
+_CODAMEND_BASE="${{_CODAMEND_BASE:-full}};NVM_BIN=$_cm_nvm;NVM_INC=$_cm_inc;NVM_CD=$_cm_cd"
+_CODAMEND_BASE="$_CODAMEND_BASE;CONDA_PREFIX=$_cm_conda;JAVA_HOME=$_cm_java;$_cm_rest"
+export _CODAMEND_BASE
+unset _cm_root _cm_path _cm_venv _cm_dir _cm_nvm _cm_inc _cm_cd _cm_conda _cm_java _cm_home _cm_rest _cm_was _codamend_top
+"#,
+        record = record(|name| format!("${{{name}:-}}")),
     )
 }
 
+/// 与 `env_sh` 是同一套规则。
 fn env_fish(root: &Path) -> String {
     let root = root.display().to_string().replace('\\', r"\\").replace('\'', r"\'");
     format!(
-        r#"# 由 codamend 生成，改动会被覆盖。
+        r#"# 由 codamend 生成，改动会被覆盖。各部分的道理见同目录的 env.sh。
 set -l cm '{root}'
+if set -q _codamend_top; or not set -q _codamend_outer
+    set -g _codamend_outer
+    string match -q 'full;*' -- "$_CODAMEND_BASE"; and set _codamend_outer "$_CODAMEND_BASE"
+    set -g _codamend_nvm "$NVM_BIN"
+    set -g _codamend_inc "$NVM_INC"
+    set -g _codamend_conda "$CONDA_PREFIX"
+    set -g _codamend_java "$JAVA_HOME"
+    set -g _codamend_rest "{record}"
+    contains -- "$cm/shims/bin" $PATH; or contains -- "$cm/shims" $PATH; or set _codamend_nvm ''
+end
+
 set -l venv
 if set -q VIRTUAL_ENV; and contains -- "$VIRTUAL_ENV/bin" $PATH
     set venv "$VIRTUAL_ENV/bin"
 end
-set -l rest
+set -l dirs
 for dir in $PATH
-    contains -- $dir "$cm/shims" "$cm/extras" $venv; or set -a rest $dir
+    contains -- $dir "$cm/shims/bin" "$cm/shims" "$cm/extras" $venv; or set -a dirs $dir
 end
-set -gx PATH $venv "$cm/shims" $rest "$cm/extras"
-if test -x "$cm/current/java/bin/java"
-    set -gx JAVA_HOME "$cm/current/java"
-end
+set -gx PATH $venv "$cm/shims/bin" $dirs "$cm/extras"
+
 set -l goenv "$GOENV_ROOT"
 test -n "$goenv"; or set goenv "$HOME/.goenv"
 if test -d "$goenv"; and not set -q GOENV_PATH_ORDER
     set -gx GOENV_PATH_ORDER front
 end
-set -gx _CODAMEND_NVM_BIN "$NVM_BIN"
-"#
+
+set -l nvm "$NVM_BIN"
+set -l inc
+set -l auto
+set -l conda "$CONDA_PREFIX"
+set -l rest "{record}"
+set -l java "$cm/current/java"
+test -x "$java/bin/java"; or set java "$JAVA_HOME"
+set -l home "$java"
+if test -n "$_codamend_outer"
+    set -l shelf (string replace -r '[^/]*/[^/]*$' '' -- "$_codamend_nvm")
+    for dir in $PATH
+        test "$dir" != "$_codamend_nvm"; or break
+        string match -q "$shelf*/bin" -- $dir; and set _codamend_nvm ''
+    end
+    set -l was (string match -r '^full;NVM_BIN=([^;]*);NVM_INC=([^;]*);NVM_CD=[^;]*;CONDA_PREFIX=([^;]*);JAVA_HOME=([^;]*);(.*)' -- "$_codamend_outer")
+    if contains -- "$nvm" "$was[2]" "$_codamend_nvm"
+        set nvm "$was[2]"
+        if test -n "$_codamend_nvm"
+            set -gx NVM_BIN "$_codamend_nvm"
+            test -z "$_codamend_inc"; or set -gx NVM_INC "$_codamend_inc"
+            set inc "$was[3]"
+        end
+    end
+    test "$conda" != "$_codamend_conda"; or set conda "$was[4]"
+    if test -n "$_codamend_java" -a "$_codamend_java" != "$was[5]" -a "$_codamend_java" = "$JAVA_HOME"
+        set home "$_codamend_java"
+        set java "$was[5]"
+    end
+    test "$rest" != "$_codamend_rest"; or set rest "$was[6]"
+end
+test -z "$home"; or set -gx JAVA_HOME "$home"
+if test -n "$NVM_INC"
+    if test -z "$inc"
+        set -gx NVM_INC (string replace -r '/?$' / -- "$NVM_INC")
+        set inc "$NVM_INC"
+    end
+    set -l hooks (functions --handlers-type variable 2>/dev/null) (functions cd 2>/dev/null)
+    string match -q '*nvm*' -- "$hooks"; and set auto 1
+end
+set -l state full
+if set -q _codamend_top
+    set state half
+    set -e _codamend_top
+end
+set -gx _CODAMEND_BASE "$state;NVM_BIN=$nvm;NVM_INC=$inc;NVM_CD=$auto;CONDA_PREFIX=$conda;JAVA_HOME=$java;$rest"
+"#,
+        record = record(|name| format!("${name}")),
     )
 }
 
@@ -696,6 +1088,8 @@ pub fn describe(ctx: &mut Ctx, cmd: &str, cwd: &Path) -> Result<(Route, String)>
     let why = match &route.why {
         Why::Override(var) => format!("环境变量 {var} 指定"),
         Why::Session(how) => format!("当前终端切换过：{how}"),
+        Why::Nearby(dir) if dir.as_os_str().is_empty() => "PATH 里有一项是空的，等于当前目录，排在前面".into(),
+        Why::Nearby(dir) => format!("PATH 里的相对目录 {} 排在前面", dir.display()),
         Why::Global => "全局工具，用装它的那个版本".into(),
         Why::Named => "命令名里指定了版本".into(),
         Why::Package => "由这个版本的全局包提供".into(),
@@ -705,7 +1099,10 @@ pub fn describe(ctx: &mut Ctx, cmd: &str, cwd: &Path) -> Result<(Route, String)>
             format!("{} 要求 {}{tail}", ctx.show(&pin.file), pin.raw)
         }
         Why::Default => "全局默认".into(),
-        Why::Highest => "没有设默认，取最高版本".into(),
+        Why::Highest => match role(cmd).runtime().and_then(|rt| ctx.missing_default(rt)) {
+            Some(lost) => format!("默认的那份已经不在了（原在 {}），取最高版本", ctx.show(lost)),
+            None => "没有设默认，取最高版本".into(),
+        },
     };
     Ok((route, why))
 }
@@ -725,31 +1122,153 @@ mod tests {
         let file = dir.join("env.sh");
         fs::write(&file, env_sh(&root)).unwrap();
         let r = root.display();
-        let run = |shell: &str, path: &str, vars: &[(&str, &str)]| {
+        let sh = |shell: &str, how: &str, script: &str, path: &str, vars: &[(&str, &str)]| {
             let mut c = Command::new(shell);
-            c.args(["-euc", ". \"$1\"; printf '%s\\n%s\\n%s' \"$PATH\" \"$JAVA_HOME\" \"$_CODAMEND_NVM_BIN\"", "x"]);
-            let out = c.arg(&file).env_clear().env("PATH", path).envs(vars.iter().copied()).output().unwrap();
+            c.args([how, script, "x"]).arg(&file).env_clear().env("PATH", path).envs(vars.iter().copied());
+            let out = c.output().unwrap();
             assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap()
+        };
+        let run = |shell: &str, path: &str, vars: &[(&str, &str)]| {
+            sh(shell, "-euc", ". \"$1\"; printf '%s\\n%s\\n' \"$PATH\" \"$JAVA_HOME\"", path, vars)
         };
         let mut tested = 0;
         for shell in ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash"].into_iter().filter(|s| Path::new(s).exists()) {
             tested += 1;
             let java = format!("{r}/current/java");
-            assert_eq!(run(shell, "/a:/b", &[]), format!("{r}/shims:/a:/b:{r}/extras\n{java}\n"));
-            // 重复加载、夹在中间、首尾都有，结果都一样。
-            let again = format!("/x:{r}/shims:/a:{r}/extras:{r}/shims:/b:{r}/extras");
-            assert_eq!(run(shell, &again, &[]), format!("{r}/shims:/x:/a:/b:{r}/extras\n{java}\n"));
+            assert_eq!(run(shell, "/a:/b", &[]), format!("{r}/shims/bin:/a:/b:{r}/extras\n{java}\n"));
+            // 重复加载、夹在中间、首尾都有，结果都一样；v0.1.0 写的是 shims。
+            let again = format!("/x:{r}/shims/bin:/a:{r}/extras:{r}/shims:/b:{r}/extras");
+            assert_eq!(run(shell, &again, &[]), format!("{r}/shims/bin:/x:/a:/b:{r}/extras\n{java}\n"));
             assert_eq!(
                 run(shell, "/a:/v/bin:/b", &[("VIRTUAL_ENV", "/v")]),
-                format!("/v/bin:{r}/shims:/a:/b:{r}/extras\n{java}\n"),
+                format!("/v/bin:{r}/shims/bin:/a:/b:{r}/extras\n{java}\n"),
                 "已激活的虚拟环境要保持优先"
             );
-            assert_eq!(run(shell, "/a", &[("VIRTUAL_ENV", "/v")]), format!("{r}/shims:/a:{r}/extras\n{java}\n"));
-            // 首次加载记下 nvm 的初始版本；非交互的子 shell 不能覆盖外层的记录。
-            let (v18, v20) = ("/root/.nvm/versions/node/v18/bin", "/root/.nvm/versions/node/v20/bin");
-            assert!(run(shell, "/a", &[("NVM_BIN", v20)]).ends_with(v20));
-            assert!(run(shell, "/a", &[("NVM_BIN", v18), ("_CODAMEND_NVM_BIN", v20)]).ends_with(v20), "{shell}");
+            assert_eq!(run(shell, "/a", &[("VIRTUAL_ENV", "/v")]), format!("{r}/shims/bin:/a:{r}/extras\n{java}\n"));
+            // 终端里切换过的，再开一层之后还在不在：(进来时的变量, 启动脚本, 记下的, 最后的)，变量依次是
+            // NVM_BIN、CONDA_PREFIX、JAVA_HOME、NODENV_VERSION。NVM=x 模仿 nvm.sh，总是重新选。
+            let (top, end) = ("_codamend_top=1; . \"$1\";", ". \"$1\";");
+            let full = |vars: &str| {
+                let v: Vec<&str> = vars.split(' ').map(|v| v.trim_matches('-')).collect();
+                let (nvm, conda, java, node) = (v[0], v[1], v[2], v[3]);
+                format!(
+                    "full;NVM_BIN={nvm};NVM_INC=;NVM_CD=;CONDA_PREFIX={conda};JAVA_HOME={java};NODENV_VERSION={node}"
+                )
+            };
+            let outer = full("/v20 - /our -");
+            let half = outer.replace("full", "half");
+            let cases = [
+                // 第一层终端：以启动脚本最后选的为准。
+                (
+                    "",
+                    "- - - -",
+                    format!("{top} NVM_BIN=/v20; NODENV_VERSION=18; {end}"),
+                    "/v20 - /our 18",
+                    "/v20 - /our 18",
+                ),
+                ("", "- - /jdk -", format!("{top} {end} NVM_BIN=/v16; {end}"), "/v16 - /our -", "/v16 - /our -"),
+                // 外层没有切换过。
+                (&outer, "/v20 - /our -", format!("{top} NVM_BIN=/v20; {end}"), "/v20 - /our -", "/v20 - /our -"),
+                // 外层切换过，里层的 nvm 又选回了默认的：改回来，并且仍然看得出是切换过。
+                (&outer, "/v18 /c /jdk 18", format!("{top} NVM_BIN=/v20; {end}"), "/v20 - /our -", "/v18 /c /jdk 18"),
+                (
+                    &outer,
+                    "/v18 /c /jdk 18",
+                    format!("{top} NVM_BIN=/v20; {end} {end}"),
+                    "/v20 - /our -",
+                    "/v18 /c /jdk 18",
+                ),
+                // 不加载 nvm 的 shell，以及只在末尾接入的。
+                (&outer, "/v18 /c /jdk 18", end.to_owned(), "/v20 - /our -", "/v18 /c /jdk 18"),
+                (&outer, "- - /our -", end.to_owned(), "/v20 - /our -", "- - /our -"),
+                // 里层的启动脚本自己选了别的，以它为准。
+                (
+                    &outer,
+                    "/v18 - /jdk 18",
+                    format!("{top} NVM_BIN=/v16; CONDA_PREFIX=/c; JAVA_HOME=/x; NODENV_VERSION=16; {end}"),
+                    "/v16 /c /our 16",
+                    "/v16 /c /our 16",
+                ),
+                // 启动到一半就换了 shell 的，不算切换。
+                (&half, "/v18 /c /jdk 18", format!("{top} NVM_BIN=/v20; {end}"), "/v20 /c /our 18", "/v20 /c /our 18"),
+                // 切换之后重新加载启动脚本，切回默认的之后再加载一次。
+                (
+                    "",
+                    "- - - -",
+                    format!("{top} NVM_BIN=/v20; {end} NVM_BIN=/v18; NODENV_VERSION=18; {top} NVM_BIN=/v20; {end}"),
+                    "/v20 - /our -",
+                    "/v18 - /our 18",
+                ),
+                (
+                    "",
+                    "- - - -",
+                    format!(
+                        "{top} NVM_BIN=/v20; {end} NVM_BIN=/v18; {top} NVM_BIN=/v20; {end} NVM_BIN=/v20; {top} NVM_BIN=/v20; {end}"
+                    ),
+                    "/v20 - /our -",
+                    "/v20 - /our -",
+                ),
+            ];
+            let names = ["NVM_BIN", "CONDA_PREFIX", "JAVA_HOME", "NODENV_VERSION"];
+            let ask = |path: &str, was: &str, before: &str, script: &str| {
+                let was = was.replace("/our", &java);
+                let mut vars: Vec<(&str, &str)> =
+                    names.into_iter().zip(before.split(' ')).filter(|(_, v)| *v != "-").collect();
+                vars.push(("_CODAMEND_BASE", &was));
+                let print = names.map(|n| format!("${{{n}:--}}")).join(" ");
+                let out =
+                    sh(shell, "-euc", &format!("{script} echo \"$_CODAMEND_BASE\"; echo \"{print}\""), path, &vars);
+                let out = out.replace(&java, "/our");
+                let (record, now) = out.trim().split_once('\n').unwrap();
+                let find =
+                    |n: &str| record.split(';').find_map(|part| part.strip_prefix(n)?.strip_prefix('=')).unwrap();
+                let base = names.map(|n| Some(find(n)).filter(|v| !v.is_empty()).unwrap_or("-")).join(" ");
+                assert!(record.starts_with("full;"), "{shell}: {record}");
+                (base, now.to_owned())
+            };
+            for (was, before, script, base, now) in &cases {
+                let got = ask(&format!("{r}/shims/bin:/a"), was, before, script);
+                assert_eq!(got, (base.to_string(), now.to_string()), "{shell}：{was}，{before}，{script}");
+            }
+            // `nvm use` 选的恰好是刚打开时的那个版本：只有 NVM_INC 末尾的斜杠看得出来。
+            // (外层记下的, 进来时的 NVM_BIN 和 NVM_INC, 启动脚本, 记下的 NVM_INC, 最后的 NVM_BIN 和 NVM_INC, 是否自动切换)
+            let load = "NVM_BIN=/v20; NVM_INC=/i20;";
+            let opened = outer.replace("NVM_INC=;", "NVM_INC=/i20/;");
+            let cases = [
+                ("", "- -", format!("{top} {load} {end}"), "/i20/", "/v20 /i20/", ""),
+                ("", "- -", format!("{top} {load} {end} {end}"), "/i20/", "/v20 /i20/", ""),
+                // 切换之后重新加载启动脚本。
+                ("", "- -", format!("{top} {load} {end} {load} {top} {load} {end}"), "/i20/", "/v20 /i20", ""),
+                // 再开一层：外层没有切换过、切换到同一个、切换到别的。
+                (&opened, "/v20 /i20/", format!("{top} {load} {end}"), "/i20/", "/v20 /i20/", ""),
+                (&opened, "/v20 /i20", format!("{top} {load} {end}"), "/i20/", "/v20 /i20", ""),
+                (&opened, "/v20 /i20", end.to_owned(), "/i20/", "/v20 /i20", ""),
+                (&opened, "/v18 /i18", format!("{top} {load} {end}"), "/i20/", "/v18 /i18", ""),
+                // 里层的启动脚本自己选了别的。
+                (&opened, "/v20 /i20", format!("{top} NVM_BIN=/v16; NVM_INC=/i16; {end}"), "/i16/", "/v16 /i16/", ""),
+                // 很老的 nvm 没有 NVM_INC。
+                ("", "- -", format!("{top} NVM_BIN=/v20; {end}"), "", "/v20 -", ""),
+                ("", "- -", format!("{top} {load} PROMPT_COMMAND=load-nvmrc; {end}"), "/i20/", "/v20 /i20/", "1"),
+            ];
+            for (was, before, script, inc, now, auto) in &cases {
+                let mut vars: Vec<(&str, &str)> =
+                    ["NVM_BIN", "NVM_INC"].into_iter().zip(before.split(' ')).filter(|(_, v)| *v != "-").collect();
+                vars.push(("_CODAMEND_BASE", was));
+                let script = format!("{script} echo \"$_CODAMEND_BASE\"; echo \"${{NVM_BIN:--}} ${{NVM_INC:--}}\"");
+                let out = sh(shell, "-euc", &script, &format!("{r}/shims/bin:/a"), &vars);
+                let (record, got) = out.trim().split_once('\n').unwrap();
+                let want = format!(";NVM_INC={inc};NVM_CD={auto};");
+                assert!(record.contains(&want) && got == *now, "{shell}：{was}，{before}，{script}：{out}");
+            }
+            // 懒加载 nvm 的写法：启动脚本直接把默认版本的目录放到 PATH 前面，也是重新选过。
+            let path = |order: &str| format!("{r}/shims/bin:{order}:/a");
+            let ask_lazy = |order: &str| ask(&path(order), &outer, "/n/v18/bin - - -", end).0;
+            assert_eq!(ask_lazy("/n/v20/bin:/n/v18/bin"), "/n/v18/bin - /our -", "{shell}");
+            assert_eq!(ask_lazy("/n/v18/bin:/n/v20/bin"), "/v20 - /our -", "{shell}");
+            // 登录时重置过 PATH，nvm 本来就会选回默认的，不替它改。
+            let got = ask("/a", &outer, "/v18 - - 18", &format!("{top} NVM_BIN=/v20; {end}"));
+            assert_eq!(got, ("/v20 - /our -".to_owned(), "/v20 - /our 18".to_owned()), "{shell}");
         }
         assert!(tested > 0);
         fs::remove_dir_all(dir).unwrap();

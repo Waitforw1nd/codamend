@@ -57,6 +57,11 @@ impl Version {
         Some(Self { nums, pre: is_pre.then(|| suffix.to_owned()) })
     }
 
+    /// 只留前两位：3.13.5 → 3.13。
+    pub fn minor(&self) -> Self {
+        Self { nums: self.nums.iter().take(2).copied().collect(), pre: None }
+    }
+
     pub fn major(&self) -> u64 {
         self.nums.first().copied().unwrap_or(0)
     }

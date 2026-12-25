@@ -5,27 +5,28 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    os::unix::fs::MetadataExt,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, bail};
 
 use crate::{
-    doctor::Facts,
+    doctor::{self, Facts},
     journal::{Journal, Record, Status, Step},
     model::{Install, OwnerKind, Runtime},
-    project,
+    owner, project,
+    refs::{self, Refs},
+    resolve,
     state::Ctx,
-    sys, walk,
+    sys, venv, walk,
 };
 
 pub enum Action {
     /// 可以由我们合并。
     Merge,
-    /// 交给它的主人卸载。
-    Owner(String),
+    /// 交给它的主人卸载：(命令, 会一并删掉、而保留的那份里没有的包)。
+    Owner(String, Vec<String>),
     /// 不能动，附原因。
     Keep(String),
 }
@@ -36,8 +37,73 @@ pub struct Duplicate {
     pub action: Action,
 }
 
+/// 正在使用的安装，和谁在用它。
+#[derive(Default)]
+pub struct Used {
+    by: BTreeMap<PathBuf, Vec<String>>,
+    /// 接管之前各个入口用的，见 `State::before`。
+    before: BTreeSet<PathBuf>,
+    /// 拿不到环境的入口。看不到那里用的是哪个版本，就不能说哪个没人用。
+    pub blind: Vec<String>,
+}
+
+impl Used {
+    /// 默认版本、各个入口实际运行到的、旧管理器设为默认的、虚拟环境依赖的，以及被别处写死了路径的。
+    pub fn gather(ctx: &Ctx, facts: &Facts) -> Self {
+        let mut by: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut note = |exe: PathBuf, who: String| {
+            let list = by.entry(exe).or_default();
+            if !list.contains(&who) {
+                list.push(who);
+            }
+        };
+        doctor::defaults(ctx).into_values().for_each(|exe| note(exe, "默认版本".into()));
+        for (probe, hits) in facts.probes.ok.iter().zip(&facts.hits) {
+            hits.values().filter_map(|h| h.exe.clone()).for_each(|exe| note(exe, probe.label()));
+        }
+        // 接管之后，旧管理器的默认版本暂时用不上；可一旦撤销，就又要靠它。
+        let usable: Vec<&Install> = facts.scan.installs.iter().filter(|i| i.eligible()).collect();
+        let env = |name: &str| facts.main().env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let homes: BTreeSet<PathBuf> =
+            usable.iter().filter_map(|i| owner::territory(&i.root, &ctx.layout.root)).collect();
+        for rt in Runtime::ALL {
+            let mut found = resolve::presets(&env, &ctx.home, rt, &usable);
+            found.extend(homes.iter().flat_map(|dir| resolve::presets_in(dir, &ctx.home, rt, &usable)));
+            found.into_iter().for_each(|preset| note(preset.install.exe, preset.why));
+        }
+        for v in &facts.scan.venvs {
+            venv::base(v).into_iter().for_each(|exe| note(exe, format!("虚拟环境 {}", ctx.show(v))));
+        }
+        let refs = Refs::gather(ctx, &facts.scan.links, &facts.scan.projects, &facts.bins);
+        for i in &facts.scan.installs {
+            // 链接也可能指向配置仓库里的一个文件，路径写在那里面。
+            let linked = |who: &Path| fs::canonicalize(who).is_ok_and(|real| refs::part_of(i, &real));
+            let kind = |who: &Path| if linked(who) { "指向它的链接" } else { "里面写着它的路径" };
+            refs.to(ctx, i)
+                .into_iter()
+                .for_each(|who| note(i.exe.clone(), format!("{}（{}）", ctx.show(who), kind(who))));
+        }
+        Self { by, before: ctx.state.before.clone(), blind: facts.probes.blind.clone() }
+    }
+
+    /// 都有谁在用。
+    pub fn all(&self, i: &Install) -> &[String] {
+        self.by.get(&i.exe).map_or(&[], Vec::as_slice)
+    }
+
+    /// 现在虽然没人用，撤销接管之后又要靠它。
+    pub fn was(&self, i: &Install) -> bool {
+        self.before.contains(&i.exe)
+    }
+
+    fn who(&self, i: &Install) -> Option<&str> {
+        let now = self.all(i).first().map(String::as_str);
+        now.or_else(|| self.was(i).then_some("撤销接管之后又要靠它"))
+    }
+}
+
 /// 同一运行时、版本、架构和发行方的多份安装，保留最稳定的一份。
-pub fn duplicates(ctx: &Ctx, installs: &[Install]) -> Vec<Duplicate> {
+pub fn duplicates(ctx: &Ctx, installs: &[Install], used: &Used) -> Vec<Duplicate> {
     let mut groups: BTreeMap<String, Vec<&Install>> = BTreeMap::new();
     for i in installs.iter().filter(|i| i.exclusive() && i.version.nums != [0]) {
         let flavor = i.flavor.as_deref().unwrap_or_default();
@@ -47,8 +113,9 @@ pub fn duplicates(ctx: &Ctx, installs: &[Install]) -> Vec<Duplicate> {
             groups.entry(format!("{}|{arch}|{flavor}", i.spec())).or_default().push(i);
         }
     }
+    let defaults = doctor::defaults(ctx);
     let rank = |i: &Install| {
-        let default = ctx.state.defaults.get(&i.runtime) == Some(&i.exe);
+        let default = defaults.get(&i.runtime) == Some(&i.exe);
         let order = [
             OwnerKind::System,
             OwnerKind::Manager,
@@ -59,37 +126,56 @@ pub fn duplicates(ctx: &Ctx, installs: &[Install]) -> Vec<Duplicate> {
             OwnerKind::Bundled,
             OwnerKind::Other,
         ];
-        (!default, order.iter().position(|k| *k == i.owner.kind))
+        // 临时位置的副本用得再多也不可靠，不能因为它在用就留它。
+        let busy = i.owner.adoptable() && used.who(i).is_some();
+        (!default, !busy, order.iter().position(|k| *k == i.owner.kind))
     };
     let mut out = Vec::new();
     for mut group in groups.into_values().filter(|g| g.len() > 1) {
         group.sort_by_key(|i| rank(i));
         let keep = group[0];
         for i in &group[1..] {
-            out.push(Duplicate { install: (*i).clone(), keep: keep.clone(), action: judge(i, keep) });
+            let action = judge(ctx, i, keep, installs, used);
+            out.push(Duplicate { install: (*i).clone(), keep: keep.clone(), action });
         }
     }
     out
 }
 
-fn judge(i: &Install, keep: &Install) -> Action {
+fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Used) -> Action {
+    let name = &i.owner.name;
     match i.owner.kind {
-        OwnerKind::Bundled => return Action::Keep(format!("{}，删掉会弄坏那个应用", i.owner.name)),
-        OwnerKind::Other => return Action::Keep(format!("属于{}", i.owner.name)),
-        OwnerKind::System | OwnerKind::Manager => {
-            return match &i.owner.remove {
-                Some(cmd) => Action::Owner(cmd.clone()),
-                None => Action::Keep(format!("由 {} 管理", i.owner.name)),
-            };
-        }
+        OwnerKind::Bundled => return Action::Keep(format!("{name}，删掉会弄坏那个应用")),
+        OwnerKind::Other => return Action::Keep(format!("属于{name}")),
         _ => {}
     }
     if !keep.owner.adoptable() {
         return Action::Keep("其余副本也都在临时位置，没有可靠的一份可以保留".into());
     }
-    let extra = private_content(i, keep);
-    if !extra.is_empty() {
-        return Action::Keep(format!("里面有另一份没有的内容：{}", extra.join("、")));
+    if matches!(i.owner.kind, OwnerKind::System | OwnerKind::Manager) {
+        // 合并会在原位留链接，卸载不会：还有谁在用就不能建议卸载。
+        return match i.uninstaller(installs) {
+            None if i.has_twin(installs) => {
+                Action::Keep(format!("由 {name} 管理，但同一个版本不止一份，用它的命令卸载可能删错"))
+            }
+            None => Action::Keep(format!("由 {name} 管理")),
+            _ if let Some(who) = used.who(i) => Action::Keep(format!("由 {name} 管理，还在使用（{who}）")),
+            _ if in_use(&i.root) => Action::Keep(format!("由 {name} 管理，正在运行")),
+            _ if let [first, ..] = used.blind.as_slice() => {
+                Action::Keep(format!("由 {name} 管理。看不到 {first} 用的是哪个版本，不能确定它没人用"))
+            }
+            Some(command) => Action::Owner(command, packages(i).difference(&packages(keep)).cloned().collect()),
+        };
+    }
+    if sys::uid_of(&i.root) != Some(sys::euid()) {
+        return Action::Keep("它属于别的账户".into());
+    }
+    if hides(&ctx.home, i, keep) {
+        let place = ctx.show(&keep.root);
+        return Action::Keep(format!("别的账户和系统服务也可能在用它，而它们进不去保留的那份（{place}）"));
+    }
+    if let Some(why) = difference(i, keep) {
+        return Action::Keep(why);
     }
     if in_use(&i.root) {
         return Action::Keep("有程序正在使用它".into());
@@ -97,27 +183,56 @@ fn judge(i: &Install, keep: &Install) -> Action {
     Action::Merge
 }
 
-/// 找不到使用者的版本：不是默认、不在任何入口的 PATH 里、没有项目或虚拟环境需要它，也没有进程在跑。
-pub fn idle<'a>(ctx: &Ctx, facts: &'a Facts) -> Vec<&'a Install> {
+/// 换成链接之后，会不会有原来能运行它的账户再也运行不了。
+fn hides(home: &Path, i: &Install, keep: &Install) -> bool {
+    let open = |exe: &Path| exe.ancestors().all(sys::open_to_all);
+    // 家目录即使权限放开，systemd 的 ProtectHome 也会把它整个藏起来。
+    let inward = keep.root.starts_with(home) && !i.root.starts_with(home);
+    inward || (open(&i.exe) && !open(&keep.exe))
+}
+
+/// 找不到使用者的版本：没有任何入口、项目、虚拟环境、链接、脚本或服务用到，也没有进程在跑。
+/// 一并给出卸载它的命令。
+///
+/// 建议合并的副本要靠保留的那份，不能同时又建议卸载它：两条都照做，用副本的项目就坏了。
+pub fn idle<'a>(ctx: &Ctx, facts: &'a Facts, used: &Used, copies: &[Duplicate]) -> Vec<(&'a Install, String)> {
     let installs = &facts.scan.installs;
-    let mut used: BTreeSet<PathBuf> = ctx.state.defaults.values().cloned().collect();
-    used.extend(facts.hits.iter().flat_map(|h| h.values()).filter_map(|h| h.exe.clone()));
-    used.extend(facts.scan.venvs.iter().filter_map(|v| fs::canonicalize(v.join("bin/python")).ok()));
+    let defaults = doctor::defaults(ctx);
+    let now = ctx.suppose(installs.clone(), defaults.clone());
+    let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
     for (rt, pin) in facts.scan.projects.iter().flat_map(|dir| project::pins(dir)) {
         // 能满足要求的都算在用，宁可少报。
         let fits = |i: &&Install| i.runtime == rt && pin.req.matches(rt, &i.version, false);
-        let default = ctx.state.defaults.get(&rt);
-        if !installs.iter().filter(fits).any(|i| default == Some(&i.exe)) {
-            used.extend(installs.iter().filter(fits).map(|i| i.exe.clone()));
+        if !installs.iter().filter(fits).any(|i| defaults.get(&rt) == Some(&i.exe)) {
+            wanted.extend(installs.iter().filter(fits).map(|i| i.exe.clone()));
         }
+        // 要求的本机没有时，用的是另外一份；`lts/*` 用的是最新的 LTS，不一定是默认的那份。
+        wanted.extend(resolve::fit(&now, rt, &pin).map(|i| i.exe.clone()));
     }
-    let mut out: Vec<&Install> = installs
+    let kept = |i: &Install| copies.iter().any(|d| matches!(d.action, Action::Merge) && d.keep.exe == i.exe);
+    let mut out: Vec<(&Install, String)> = installs
         .iter()
-        .filter(|i| matches!(i.owner.kind, OwnerKind::Managed | OwnerKind::Manager) && i.owner.remove.is_some())
-        .filter(|i| !used.contains(&i.exe) && !in_use(&i.root))
+        .filter(|i| matches!(i.owner.kind, OwnerKind::Managed | OwnerKind::Manager) && !kept(i))
+        .filter(|i| used.who(i).is_none() && !wanted.contains(&i.exe) && !in_use(&i.root))
+        .filter_map(|i| Some((i, i.uninstaller(installs)?)))
         .collect();
-    out.sort_by_key(|i| std::cmp::Reverse(i.size));
+    out.sort_by_key(|(i, _)| std::cmp::Reverse(i.size));
     out
+}
+
+/// 卸掉这一份之后会换成别的版本的项目。
+pub fn projects(ctx: &Ctx, facts: &Facts, gone: &Install) -> Vec<String> {
+    let rt = gone.runtime;
+    let all = &facts.scan.installs;
+    let rest = all.iter().filter(|i| i.exe != gone.exe).cloned().collect();
+    let defaults = doctor::defaults(ctx);
+    let (now, then) = (ctx.suppose(all.clone(), defaults.clone()), ctx.suppose(rest, defaults));
+    let pins = facts.scan.projects.iter().flat_map(|dir| project::pins(dir)).filter(|(r, _)| *r == rt);
+    let hurt = pins.filter(|(_, pin)| {
+        resolve::fit(&now, rt, pin).is_some_and(|i| i.exe == gone.exe)
+            && resolve::fit(&then, rt, pin).is_none_or(|i| i.version != gone.version)
+    });
+    hurt.map(|(_, pin)| format!("{}（要求 {}）", ctx.show(&pin.file), pin.raw)).collect()
 }
 
 /// 用户装进这份运行时里的包，形如 `cowsay@1.6.0`，不含自带的。
@@ -153,43 +268,74 @@ pub fn packages(i: &Install) -> BTreeSet<String> {
     }
 }
 
-/// 目录里全部文件的相对路径。有一处读不了就报错，看不全就不能断定两份相同。
-fn files(root: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
-    let (mut out, mut todo) = (BTreeSet::new(), vec![root.to_owned()]);
+/// 目录里的全部文件：相对路径和属性。有一处读不了就报错，看不全就不能断定两份相同。
+fn files(root: &Path) -> io::Result<BTreeMap<PathBuf, fs::Metadata>> {
+    let (mut out, mut todo) = (BTreeMap::new(), vec![root.to_owned()]);
     while let Some(dir) = todo.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            let path = entry.path();
+            let (path, meta) = (entry.path(), entry.metadata()?);
             if entry.file_name() == "__pycache__" {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
+            if meta.is_dir() {
                 todo.push(path);
             } else if let Ok(rel) = path.strip_prefix(root) {
-                out.insert(rel.to_owned());
+                out.insert(rel.to_owned(), meta);
             }
         }
     }
     Ok(out)
 }
 
-/// 副本里有、而保留的那份没有的东西。
+/// 合并之后会丢掉的东西：副本里有、而保留的那份没有或不一样的。
 ///
 /// 除了装进去的包，还可能有内网证书、改过的配置，甚至是解压到同一个目录的其他程序。
-fn private_content(i: &Install, keep: &Install) -> Vec<String> {
+fn difference(i: &Install, keep: &Install) -> Option<String> {
     let extra: Vec<String> = packages(i).difference(&packages(keep)).cloned().collect();
     if !extra.is_empty() {
-        return extra;
+        return Some(format!("里面有另一份没有的内容：{}", extra.join("、")));
     }
-    let certs = |x: &Install| {
-        ["lib/security/cacerts", "jre/lib/security/cacerts"].iter().find_map(|p| fs::read(x.root.join(p)).ok())
+    let (Ok(ours), Ok(theirs)) = (files(&i.root), files(&keep.root)) else {
+        return Some("里面有读不了的文件，无法确认两份相同".into());
     };
-    if i.runtime == Runtime::Java && certs(i) != certs(keep) {
-        return vec!["证书库 cacerts".into()];
+    let list = |paths: Vec<&PathBuf>| paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("、");
+    let extra: Vec<_> = ours.keys().filter(|p| !theirs.contains_key(*p)).take(3).collect();
+    if !extra.is_empty() {
+        return Some(format!("里面有另一份没有的内容：{}", list(extra)));
     }
-    match (files(&i.root), files(&keep.root)) {
-        (Ok(a), Ok(b)) => a.difference(&b).take(3).map(|p| p.display().to_string()).collect(),
-        _ => vec!["有读不了的文件，无法确认".into()],
+    let changed =
+        |(p, meta): &(&PathBuf, &fs::Metadata)| !same_file(&i.root.join(p), meta, &keep.root.join(p), &theirs[*p]);
+    let changed: Vec<_> = ours.iter().filter(changed).map(|(p, _)| p).take(3).collect();
+    (!changed.is_empty()).then(|| format!("有些文件和另一份不一样，可能是改过的配置：{}", list(changed)))
+}
+
+/// 两个文件是否相同。大小和修改时间都一样就不必读内容：解压同一个压缩包得到的就是这样。
+fn same_file(a: &Path, a_meta: &fs::Metadata, b: &Path, b_meta: &fs::Metadata) -> bool {
+    if a_meta.is_symlink() || b_meta.is_symlink() {
+        return fs::read_link(a).ok() == fs::read_link(b).ok();
+    }
+    let brief = |path: &Path, m: &fs::Metadata| (m.is_file(), sys::is_executable(path), m.len());
+    let same_time = a_meta.modified().is_ok_and(|t| b_meta.modified().is_ok_and(|other| other == t));
+    a_meta.is_file() && brief(a, a_meta) == brief(b, b_meta) && (same_time || same_bytes(a, b).unwrap_or(false))
+}
+
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    use io::{BufRead, BufReader};
+    let mut files =
+        [BufReader::with_capacity(1 << 16, fs::File::open(a)?), BufReader::with_capacity(1 << 16, fs::File::open(b)?)];
+    loop {
+        let [a, b] = &mut files;
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] || (n == 0 && x.len() != y.len()) {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+        a.consume(n);
+        b.consume(n);
     }
 }
 
@@ -209,7 +355,9 @@ pub fn merge(ctx: &mut Ctx, list: &[Duplicate], paths: &[PathBuf]) -> Result<Rec
         match list.iter().find(|d| d.install.root == real) {
             None => bail!("{} 不在重复列表里", path.display()),
             Some(Duplicate { action: Action::Merge, .. }) => {}
-            Some(Duplicate { action: Action::Owner(cmd), .. }) => bail!("{} 请运行：{cmd}", path.display()),
+            Some(Duplicate { action: Action::Owner(command, _), .. }) => {
+                bail!("{} 归别的工具管，不能合并。不需要就运行：{command}", path.display())
+            }
             Some(Duplicate { action: Action::Keep(why), .. }) => bail!("{} 不能合并：{why}", path.display()),
         }
     }
@@ -221,8 +369,8 @@ pub fn merge(ctx: &mut Ctx, list: &[Duplicate], paths: &[PathBuf]) -> Result<Rec
             continue;
         }
         let name = format!("{}-{}", d.install.spec().replace('@', "-"), steps.len());
-        let device = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
         // 跨文件系统改名会失败，那就隔离在原地旁边。
+        let device = |p: &Path| sys::file_id(p).map(|(device, _)| device);
         let same = root.parent().and_then(device) == device(&area);
         let to = if same {
             area.join(format!("{}-{name}", sys::stamp()))
@@ -236,12 +384,12 @@ pub fn merge(ctx: &mut Ctx, list: &[Duplicate], paths: &[PathBuf]) -> Result<Rec
     if steps.is_empty() {
         bail!("没有可以合并的副本");
     }
-    Journal::open(ctx.layout.journal())?.apply("合并重复的运行时", steps)
+    Journal::open(ctx.layout.journal()).apply("合并重复的运行时", steps)
 }
 
 /// 仍在隔离区里的目录及大小。
 pub fn quarantined(ctx: &Ctx) -> Result<Vec<(PathBuf, u64)>> {
-    let journal = Journal::open(ctx.layout.journal())?;
+    let journal = Journal::open(ctx.layout.journal());
     let steps = journal.list()?.into_iter().filter(|r| r.status == Status::Done).flat_map(|r| r.steps);
     let dirs = steps.filter_map(|s| if let Step::Move { to, .. } = s { Some(to) } else { None });
     Ok(dirs.filter(|d| d.is_dir()).map(|d| (d.clone(), walk::size(&d))).collect())
@@ -266,12 +414,17 @@ const CACHES: &[(&str, &str, &str)] = &[
     ("anaconda3/pkgs", "conda 包缓存", "conda clean --all"),
 ];
 
-pub fn caches(ctx: &Ctx) -> Vec<(PathBuf, &'static str, &'static str, u64)> {
+pub fn caches(ctx: &Ctx, used: &Used) -> Vec<(PathBuf, &'static str, String, u64)> {
+    // Go 会把自动下载的工具链放进模块缓存，它可能正是用户在用的那份。
+    let how = |dir: &Path, cmd: &str| match used.by.iter().find(|(exe, _)| exe.starts_with(dir)) {
+        Some((_, who)) => format!("先别清空：{} 正在用里面的程序", who.join("、")),
+        None => cmd.to_owned(),
+    };
     let mut out: Vec<_> = CACHES
         .iter()
         .map(|(dir, name, cmd)| (ctx.home.join(dir), *name, *cmd))
         .filter(|(dir, ..)| dir.is_dir())
-        .map(|(dir, name, cmd)| (dir.clone(), name, cmd, walk::size(&dir)))
+        .map(|(dir, name, cmd)| (dir.clone(), name, how(&dir, cmd), walk::size(&dir)))
         .filter(|(.., size)| *size > 50 << 20)
         .collect();
     out.sort_by_key(|(.., size)| std::cmp::Reverse(*size));
@@ -281,28 +434,13 @@ pub fn caches(ctx: &Ctx) -> Vec<(PathBuf, &'static str, &'static str, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        model::{Health, Owner},
-        version::Version,
-    };
+    use crate::model::Owner;
 
     fn node(root: PathBuf) -> Install {
-        for (file, text) in [("bin/node", ""), ("include/node/node.h", ""), ("lib/node_modules/npm/package.json", "{}")]
-        {
-            put(&root, file, text);
-        }
-        Install {
-            runtime: Runtime::Node,
-            version: Version::parse(Runtime::Node, "20.1.0").unwrap(),
-            exe: root.join("bin/node"),
-            arch: None,
-            flavor: None,
-            owner: Owner { kind: OwnerKind::Standalone, name: String::new(), remove: None },
-            health: Health::Ok { notes: Vec::new() },
-            size: None,
-            mtime: 0,
-            root,
-        }
+        put(&root, "include/node/node.h", "");
+        put(&root, "lib/node_modules/npm/package.json", "{}");
+        let owner = Owner { kind: OwnerKind::Standalone, name: String::new(), remove: None };
+        Install { owner, ..Install::sample(Runtime::Node, "20.1.0", &root) }
     }
     fn put(root: &Path, file: &str, text: &str) {
         let path = root.join(file);
@@ -314,20 +452,73 @@ mod tests {
     fn only_copies_without_anything_extra_can_be_merged() {
         let dir = sys::temp_dir("dup");
         let (copy, keep) = (node(dir.join("copy")), node(dir.join("keep")));
-        assert!(private_content(&copy, &keep).is_empty());
+        assert_eq!(difference(&copy, &keep), None);
+        let says = |part: &str| assert!(difference(&copy, &keep).is_some_and(|d| d.ends_with(part)), "应当提到 {part}");
         // 同一个 @scope 下的不同包、同一个包的不同版本，都算另有内容。
         put(&keep.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.0.0"}"#);
         put(&copy.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.0.0"}"#);
-        assert!(private_content(&copy, &keep).is_empty());
+        assert_eq!(difference(&copy, &keep), None);
         put(&copy.root, "lib/node_modules/@a/y/package.json", r#"{"version":"2.0.0"}"#);
-        assert_eq!(private_content(&copy, &keep), ["@a/y@2.0.0"]);
+        says("@a/y@2.0.0");
         fs::remove_dir_all(copy.root.join("lib/node_modules/@a/y")).unwrap();
         put(&copy.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.1.0"}"#);
-        assert_eq!(private_content(&copy, &keep), ["@a/x@1.1.0"]);
+        says("@a/x@1.1.0");
         put(&copy.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.0.0"}"#);
         // 别的程序也解压在同一个目录里。
         put(&copy.root, "bin/terraform", "");
-        assert_eq!(private_content(&copy, &keep), ["bin/terraform"]);
+        says("bin/terraform");
+        fs::remove_file(copy.root.join("bin/terraform")).unwrap();
+        // 改过的配置，长度一样也要看出来。
+        put(&copy.root, "etc/npmrc", "registry=a");
+        put(&keep.root, "etc/npmrc", "registry=b");
+        sys::set_mtime(&keep.root.join("etc/npmrc"), 1);
+        says("etc/npmrc");
+        put(&keep.root, "etc/npmrc", "registry=a");
+        sys::set_mtime(&keep.root.join("etc/npmrc"), 1);
+        assert_eq!(difference(&copy, &keep), None, "内容相同，只是时间不同");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn never_suggests_removing_a_copy_that_matters() {
+        let dir = fs::canonicalize(sys::temp_dir("judge")).unwrap();
+        let ctx = Ctx::at(&dir.join("home"));
+        let nvm = |at: &str| {
+            let owner =
+                Owner { kind: OwnerKind::Manager, name: "nvm".into(), remove: Some("nvm uninstall 20.1.0".into()) };
+            put(&dir.join(at), ".nvm/nvm.sh", "");
+            Install { owner, ..node(dir.join(at).join(".nvm/versions/node/v20.1.0")) }
+        };
+        let (keep, mine, backup) = (node(dir.join("home/keep")), nvm("home"), nvm("backup"));
+        put(&mine.root, "lib/node_modules/cowsay/package.json", r#"{"version":"1.6.0"}"#);
+        let two = [keep.clone(), mine.clone()];
+        let nobody = Used::default();
+        let Action::Owner(command, lost) = judge(&ctx, &mine, &keep, &two, &nobody) else { panic!("应当能卸载") };
+        assert!(command.ends_with("nvm uninstall 20.1.0'"), "{command}");
+        assert_eq!(lost, ["cowsay@1.6.0"]);
+        let kept = |i: &Install, all: &[Install], used: &Used| match judge(&ctx, i, &keep, all, used) {
+            Action::Keep(why) => why,
+            _ => panic!("应当保留"),
+        };
+        // 终端或虚拟环境正在用它；或者有入口看不到，说不准。
+        let busy = Used { by: BTreeMap::from([(mine.exe.clone(), vec!["SSH 登录".into()])]), ..Used::default() };
+        assert!(kept(&mine, &two, &busy).contains("SSH 登录"));
+        let before = Used { before: BTreeSet::from([mine.exe.clone()]), ..Used::default() };
+        assert!(kept(&mine, &two, &before).contains("撤销"));
+        let blind = Used { blind: vec!["bash -ic".into()], ..Used::default() };
+        assert!(kept(&mine, &two, &blind).contains("bash -ic"));
+        // 备份里也有一份：nvm 只认版本号，删掉的会是家目录里那份。
+        let three = [keep.clone(), mine.clone(), backup.clone()];
+        for copy in [&mine, &backup] {
+            kept(copy, &three, &nobody);
+            assert_eq!(copy.uninstaller(&three), None);
+        }
+        // 家目录之外的副本，可能是别的账户或系统服务在用，换成通往家目录的链接它们就进不去了。
+        let service = node(dir.join("srv/app/node"));
+        assert!(kept(&service, &two, &nobody).contains("系统服务"));
+        // JDK 8 里套着一份 jre，那是同一份安装。
+        let inner = Install { root: mine.root.join("jre"), ..mine.clone() };
+        assert!(mine.uninstaller(&[mine.clone(), inner]).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

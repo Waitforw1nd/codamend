@@ -31,12 +31,18 @@ impl Lister {
         let names = fs::read_dir(dir).map(|d| {
             d.flatten()
                 .filter(|e| foreign || sys::is_executable(&e.path()))
-                .filter_map(|e| e.file_name().into_string().ok())
+                .filter_map(|e| e.file_name().into_string().ok().filter(|name| !passing(name)))
                 .collect::<Vec<_>>()
         });
         let list = Rc::new(names.unwrap_or_default());
         self.dirs.insert(dir.to_owned(), list.clone());
         list
+    }
+
+    /// 这个目录里只有 `usable` 认可的命令是真的能用的。
+    pub fn only(&mut self, dir: &Path, usable: impl Fn(&str) -> bool) {
+        let names = self.commands(dir).iter().filter(|name| usable(name)).cloned().collect();
+        self.dirs.insert(dir.to_owned(), Rc::new(names));
     }
 
     pub fn table(&mut self, path: &[PathBuf]) -> Table {
@@ -50,10 +56,20 @@ impl Lister {
     }
 }
 
+/// 包管理器正在更新时的临时文件，一会儿就没了，不能当成丢了命令。系统自动更新随时可能在后台跑。
+///
+/// pyenv、npm 和 Alpine 的 apk 用点开头，dpkg 用 `foo.dpkg-new`，rpm 用 `foo;6a1b2c3d`。
+fn passing(name: &str) -> bool {
+    let rpm = |(_, id): (&str, &str)| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    name.starts_with('.')
+        || [".dpkg-new", ".dpkg-tmp"].iter().any(|end| name.ends_with(end))
+        || name.rsplit_once(';').is_some_and(rpm)
+}
+
 /// WSL 里挂载的 Windows 盘，如 `/mnt/c`。
 pub fn on_windows(path: &Path) -> bool {
     let drive = path.strip_prefix("/mnt").ok().and_then(|p| p.iter().next());
-    drive.is_some_and(|d| d.len() == 1) && std::env::var_os("WSL_DISTRO_NAME").is_some()
+    drive.is_some_and(|d| d.len() == 1) && sys::in_wsl()
 }
 
 #[derive(Default)]
@@ -106,7 +122,9 @@ mod tests {
     #[test]
     fn first_match_wins_and_diff_reports_every_change() {
         let dir = sys::temp_dir("table");
-        for (d, f) in [("a", "x"), ("a", "y"), ("b", "x"), ("b", "z")] {
+        // 后面几个是 pyenv、apt、dnf 正在更新时的临时文件。
+        let passing = [("a", ".pyenv-shim"), ("a", "bison.dpkg-new"), ("b", "bison;6a1b2c3d")];
+        for (d, f) in [("a", "x"), ("a", "y"), ("b", "x"), ("b", "z")].into_iter().chain(passing) {
             fs::create_dir_all(dir.join(d)).unwrap();
             fs::write(dir.join(d).join(f), "#!/usr/bin/env -S node --x\n").unwrap();
             sys::make_executable(&dir.join(d).join(f)).unwrap();
@@ -116,7 +134,7 @@ mod tests {
         let mut l = Lister::default();
         let before = l.table(&[a.clone(), b.clone()]);
         assert_eq!(before["x"], a.join("x"));
-        assert!(!before.contains_key("readme"));
+        assert_eq!(before.keys().collect::<Vec<_>>(), ["x", "y", "z"]);
         let after = l.table(std::slice::from_ref(&b));
         let d = diff(&before, &after, |p| p.to_owned());
         assert_eq!((d.lost, d.same, d.changed.len()), (vec!["y".to_owned()], 1, 1));

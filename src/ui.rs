@@ -93,9 +93,23 @@ pub fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
+/// 写进命令里的路径，能直接照抄：有空格之类的字符时加引号。
+pub fn arg(path: &Path, home: &Path) -> String {
+    let shown = tilde(path, home);
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@:=,%".contains(c);
+    if shown.trim_start_matches('~').chars().all(plain) { shown } else { crate::sys::quote(path) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_in_commands_can_be_pasted() {
+        let home = Path::new("/home/u");
+        assert_eq!(arg(Path::new("/home/u/jdk-17.0.9+9"), home), "~/jdk-17.0.9+9");
+        assert_eq!(arg(Path::new("/home/u/我的 项目/it's"), home), r"'/home/u/我的 项目/it'\''s'");
+    }
 
     #[test]
     fn aligns_mixed_width_text() {

@@ -7,7 +7,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 use crate::{
@@ -65,6 +64,17 @@ pub fn inspect(root: &Path) -> Option<Venv> {
             .map(|now| Damage::Drift { now: format!("{}.{}", now[0], now[1]) }),
     };
     Some(Venv { root: root.to_owned(), minor: minor.clone(), damage })
+}
+
+/// 它靠哪个解释器启动。失效的环境没有。
+pub fn base(root: &Path) -> Option<PathBuf> {
+    let real = fs::canonicalize(root.join("bin/python")).ok()?;
+    if !real.starts_with(root) {
+        return Some(real);
+    }
+    // `--copies` 建出来的环境自带解释器，但标准库还在原来那份里。
+    let cfg = fs::read_to_string(root.join("pyvenv.cfg")).ok()?;
+    fs::canonicalize(Path::new(field(&cfg, "home")?).join("python3")).ok()
 }
 
 fn field<'a>(cfg: &'a str, key: &str) -> Option<&'a str> {
@@ -125,7 +135,7 @@ impl Venv {
         let mut cmd = Command::new(self.root.join("bin/python"));
         cmd.args(["-I", "-S", "-c", "import sys,encodings,json;print('%d.%d'%sys.version_info[:2])"]);
         cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH").current_dir("/");
-        sys::capture(&mut cmd, Duration::from_secs(8)).is_some_and(|o| o.ok && o.stdout.trim() == self.minor_text())
+        sys::capture(&mut cmd).is_ok_and(|o| o.ok && o.stdout.trim() == self.minor_text())
     }
 }
 

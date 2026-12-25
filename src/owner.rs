@@ -2,11 +2,14 @@
 //!
 //! 归属决定处置方式：别人装的东西只登记、不搬动，要删也交给原来的工具删。
 
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    model::{Owner, OwnerKind, Runtime},
-    sys,
+    model::{Install, Owner, OwnerKind, Runtime},
+    sys, ui,
     version::Version,
 };
 
@@ -18,7 +21,7 @@ const MANAGERS: &[(&str, &str, &str)] = &[
     ("/.fnm/node-versions/", "fnm", "fnm uninstall {v}"),
     ("/.volta/tools/image/node/", "volta", ""),
     ("/pnpm/nodejs/", "pnpm env", "pnpm env remove --global {v}"),
-    ("/.nodenv/versions/", "nodenv", "nodenv uninstall {dir}"),
+    ("/.nodenv/versions/", "nodenv", "nodenv uninstall -f {dir}"),
     ("/n/versions/node/", "n", "n rm {v}"),
     ("/.asdf/installs/nodejs/", "asdf", "asdf uninstall nodejs {dir}"),
     ("/.asdf/installs/python/", "asdf", "asdf uninstall python {dir}"),
@@ -28,15 +31,15 @@ const MANAGERS: &[(&str, &str, &str)] = &[
     ("/mise/installs/python/", "mise", "mise uninstall python@{dir}"),
     ("/mise/installs/java/", "mise", "mise uninstall java@{dir}"),
     ("/mise/installs/go/", "mise", "mise uninstall go@{dir}"),
-    ("/.proto/tools/node/", "proto", "proto uninstall node {dir}"),
-    ("/.proto/tools/python/", "proto", "proto uninstall python {dir}"),
-    ("/.proto/tools/go/", "proto", "proto uninstall go {dir}"),
-    ("/.pyenv/versions/", "pyenv", "pyenv uninstall {dir}"),
+    ("/.proto/tools/node/", "proto", "proto uninstall node {dir} --yes"),
+    ("/.proto/tools/python/", "proto", "proto uninstall python {dir} --yes"),
+    ("/.proto/tools/go/", "proto", "proto uninstall go {dir} --yes"),
+    ("/.pyenv/versions/", "pyenv", "pyenv uninstall -f {dir}"),
     ("/uv/python/", "uv", "uv python uninstall {v}"),
     ("/.sdkman/candidates/java/", "SDKMAN", "sdk uninstall java {dir}"),
     ("/.jabba/jdk/", "jabba", "jabba uninstall {dir}"),
     ("/.gvm/gos/", "gvm", "gvm uninstall {dir}"),
-    ("/.goenv/versions/", "goenv", "goenv uninstall {dir}"),
+    ("/.goenv/versions/", "goenv", "goenv uninstall -f {dir}"),
     ("/pkg/mod/golang.org/toolchain@", "Go 自动下载", ""),
     ("/sdk/go1", "golang.org/dl", "rm -rf ~/sdk/go1{dir}"),
     ("/.jdks/", "IntelliJ IDEA", ""),
@@ -44,6 +47,60 @@ const MANAGERS: &[(&str, &str, &str)] = &[
     ("/Cellar/", "Homebrew", ""),
     ("/nix/store/", "Nix", ""),
 ];
+
+/// 根目录改了名、放在别处时（`NVM_DIR=/opt/node`、开发容器的 /usr/local/sdkman），按里面的样子认：
+/// (放各个版本的目录, 证明是它的文件, 上表里的路径特征)。
+const RENAMED: &[(&str, &str, &str)] = &[
+    ("/versions/node/", "nvm.sh", "/.nvm/versions/node/"),
+    ("/node-versions/", "aliases", "/fnm/node-versions/"),
+    ("/tools/image/node/", "tools/inventory", "/.volta/tools/image/node/"),
+    ("/versions/", "libexec/nodenv", "/.nodenv/versions/"),
+    ("/versions/", "libexec/pyenv", "/.pyenv/versions/"),
+    ("/versions/", "libexec/goenv", "/.goenv/versions/"),
+    ("/candidates/java/", "bin/sdkman-init.sh", "/.sdkman/candidates/java/"),
+    ("/gos/", "scripts/gvm", "/.gvm/gos/"),
+    ("/installs/nodejs/", "plugins/nodejs", "/.asdf/installs/nodejs/"),
+    ("/installs/python/", "plugins/python", "/.asdf/installs/python/"),
+    ("/installs/java/", "plugins/java", "/.asdf/installs/java/"),
+    ("/installs/golang/", "plugins/golang", "/.asdf/installs/golang/"),
+    ("/tools/node/", "tools/proto", "/.proto/tools/node/"),
+    ("/tools/python/", "tools/proto", "/.proto/tools/python/"),
+    ("/tools/go/", "tools/proto", "/.proto/tools/go/"),
+];
+
+/// 各个管理器放东西的根目录：(名字, 环境变量, 默认位置)。
+const HOMES: &[(&str, &str, &str)] = &[
+    ("nvm", "NVM_DIR", ".nvm"),
+    ("fnm", "FNM_DIR", ".local/share/fnm"),
+    ("volta", "VOLTA_HOME", ".volta"),
+    ("pnpm", "PNPM_HOME", ".local/share/pnpm"),
+    ("nodenv", "NODENV_ROOT", ".nodenv"),
+    ("asdf", "ASDF_DATA_DIR", ".asdf"),
+    ("mise", "MISE_DATA_DIR", ".local/share/mise"),
+    ("proto", "PROTO_HOME", ".proto"),
+    ("pyenv", "PYENV_ROOT", ".pyenv"),
+    ("sdk", "SDKMAN_DIR", ".sdkman"),
+    ("jenv", "JENV_ROOT", ".jenv"),
+    ("jabba", "JABBA_HOME", ".jabba"),
+    ("goenv", "GOENV_ROOT", ".goenv"),
+    ("gvm", "GVM_ROOT", ".gvm"),
+];
+/// 只是 shell 函数、要先加载才有的管理器，和加载它的脚本。Arch 和 Homebrew 把 nvm.sh 放在别处。
+const LOADERS: &[(&str, &[&str])] = &[
+    ("nvm", &["nvm.sh", "/usr/share/nvm/nvm.sh", "/home/linuxbrew/.linuxbrew/opt/nvm/nvm.sh"]),
+    ("sdk", &["bin/sdkman-init.sh"]),
+    ("gvm", &["scripts/gvm"]),
+];
+
+/// 环境变量从哪里读。
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
+/// 管理器的根目录：环境变量指定的，或默认的位置。
+pub fn home_of(name: &str, env: Env, home: &Path) -> PathBuf {
+    let found = HOMES.iter().find(|(n, ..)| *n == name);
+    let (_, var, place) = found.copied().unwrap_or((name, "", name));
+    env(var).unwrap_or_else(|| home.join(place))
+}
 
 const BUNDLED: &[&str] = &[
     "/jbr",
@@ -77,6 +134,120 @@ pub struct Place<'a> {
     pub on_path: bool,
 }
 
+/// 管着一份安装的版本管理器。
+struct Keeper {
+    /// 它自己的根目录，例如 `~/.nvm`。
+    ground: PathBuf,
+    /// 放各个版本的目录，例如 `~/.nvm/versions/node`。
+    shelf: PathBuf,
+    /// 这个版本的目录名。
+    dir: String,
+    name: &'static str,
+    /// 卸载命令模板。
+    remove: &'static str,
+}
+
+fn keeper(root: &Path) -> Option<Keeper> {
+    let path = format!("{}/", root.display());
+    let first = |text: &str| text.split('/').next().unwrap_or_default().to_owned();
+    let usual = MANAGERS.iter().find_map(|(mark, name, remove)| {
+        let (before, after) = path.split_once(mark)?;
+        let (dirs, _) = mark.rsplit_once('/')?;
+        let ground = format!("{before}/{}", first(&mark[1..])).into();
+        Some(Keeper { ground, shelf: format!("{before}{dirs}").into(), dir: first(after), name, remove })
+    });
+    let renamed = || {
+        RENAMED.iter().find_map(|(inside, sign, like)| {
+            let (at, _) = path.match_indices(inside).find(|(at, _)| Path::new(&path[..*at]).join(sign).exists())?;
+            let (_, name, remove) = MANAGERS.iter().find(|(mark, ..)| mark == like)?;
+            let end = at + inside.len();
+            Some(Keeper {
+                ground: path[..at].into(),
+                shelf: path[..end - 1].into(),
+                dir: first(&path[end..]),
+                name,
+                remove,
+            })
+        })
+    };
+    usual.or_else(renamed)
+}
+
+/// 管理着这份安装的工具自己的目录，例如 `~/.nvm`。
+pub fn territory(root: &Path, codamend: &Path) -> Option<PathBuf> {
+    if root.starts_with(codamend) { Some(codamend.to_owned()) } else { Some(keeper(root)?.ground) }
+}
+
+/// 管理器放各个版本的目录：装上、卸掉一个版本，变动的都是它。
+pub fn shelf(root: &Path) -> Option<PathBuf> {
+    Some(keeper(root)?.shelf)
+}
+
+/// 让原来的管理器卸载它的命令，在哪都能照抄：代理和定时任务里没有加载过那些管理器，
+/// 用 `--retire` 停用之后终端里也没有。管理器自己已经不在了就没有命令可给。
+pub fn uninstaller(i: &Install, home: &Path) -> Option<String> {
+    let command = i.owner.remove.as_deref()?;
+    let (name, rest) = command.split_once(' ')?;
+    if ["codamend", "rm"].contains(&name) {
+        return Some(command.to_owned());
+    }
+    // 它管着的根目录，和不在默认位置时要设的变量。
+    let ground = keeper(&i.root).map(|k| k.ground).unwrap_or_default();
+    let (root, var, usual) = match name {
+        "uv" => (ground.join("python"), "UV_PYTHON_INSTALL_DIR", home.join(".local/share/uv/python")),
+        "n" => (ground.parent()?.to_owned(), "N_PREFIX", "/usr/local".into()),
+        "conda" => (i.root.ancestors().nth(2)?.to_owned(), "", PathBuf::new()),
+        "pnpm" => (ground, "PNPM_HOME", PathBuf::new()),
+        _ => {
+            let (_, var, place) = HOMES.iter().find(|(n, ..)| *n == name)?;
+            (ground, *var, home.join(place))
+        }
+    };
+    let loader = LOADERS.iter().find(|(n, _)| *n == name).map(|(_, files)| files.iter().map(|f| root.join(f)));
+    let (run, inside) = match loader {
+        Some(mut files) => {
+            let file = files.find(|f| f.is_file())?;
+            let script = format!(". {}; {command}", ui::arg(&file, home));
+            (format!("bash -c {}", sys::quote(Path::new(&script))), file.starts_with(&root))
+        }
+        None => {
+            let exe = program(name, &root, home)?;
+            // 系统目录里的在哪都找得到，写名字就够了。
+            let plain = exe.parent().is_some_and(|dir| std::env::split_paths(sys::BASE_PATH).any(|d| d == dir));
+            let shown = if plain { name.to_owned() } else { ui::arg(&exe, home) };
+            (format!("{shown} {rest}"), true)
+        }
+    };
+    let elsewhere = !var.is_empty() && !(inside && sys::real_path(&usual) == root);
+    let mut set = if elsewhere { format!("{var}={} ", ui::arg(&root, home)) } else { String::new() };
+    if name == "pnpm" {
+        // 少了这两样它就不肯管 Node，而它们只写在交互式终端的启动脚本里。
+        set += &format!("PATH={}:$PATH ", ui::arg(&root, home));
+    }
+    // 装在系统位置的 n、nvm 归 root 所有。
+    let shut = i.root.parent().is_some_and(|dir| !sys::can_write(dir));
+    Some(match (shut, elsewhere) {
+        (true, true) => format!("{}env {set}{run}", sys::sudo()),
+        (true, false) => format!("{}{run}", sys::sudo()),
+        _ => set + &run,
+    })
+}
+
+/// 管理器自己的程序。
+fn program(name: &str, root: &Path, home: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let usual = [".local/bin", "bin", ".cargo/bin"].map(|d| home.join(d)).into_iter();
+    let system = ["/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin"].map(PathBuf::from);
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).chain(usual).chain(system).collect();
+    let find = |name: &str| dirs.iter().map(|d| d.join(name)).find(|p| p.is_absolute() && sys::is_executable(p));
+    // nodenv 的卸载功能在另外安装的插件里。
+    if name == "nodenv" && find("nodenv-uninstall").is_none() {
+        let plugins = fs::read_dir(root.join("plugins")).into_iter().flatten().flatten();
+        plugins.map(|p| p.path().join("bin/nodenv-uninstall")).find(|p| sys::is_executable(p))?;
+    }
+    [root.join("bin").join(name), root.join(name)].into_iter().find(|p| sys::is_executable(p)).or_else(|| find(name))
+}
+
 /// 随时可能被清空的位置。
 pub fn is_temp(path: &Path) -> bool {
     let path = format!("{}/", path.display());
@@ -102,18 +273,23 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
         let remove = Some(format!("codamend uninstall {}@{version}", rt.id()));
         return Owner { kind: OwnerKind::Managed, name: "codamend".into(), remove };
     }
-    if let Some((mark, name, remove)) = MANAGERS.iter().find(|(mark, ..)| path.contains(mark)) {
-        // 版本目录是特征后的第一段；fnm 在它下面还有一层 installation。
-        let dir = path.split_once(mark).and_then(|(_, r)| r.split('/').next()).unwrap_or_default();
-        let remove = remove.replace("{v}", &version.to_string()).replace("{dir}", dir);
-        return Owner { remove: (!remove.is_empty()).then_some(remove), ..own(OwnerKind::Manager, name) };
+    // golang.org/dl 只装在自己的家目录里，别处同名的目录不是它的，不能拿它的命令去删。
+    let its_place = |k: &Keeper| k.name != "golang.org/dl" || root.starts_with(home.join("sdk"));
+    if let Some(k) = keeper(root).filter(its_place) {
+        let remove = k.remove.replace("{v}", &version.to_string()).replace("{dir}", &k.dir);
+        return Owner { remove: (!remove.is_empty()).then_some(remove), ..own(OwnerKind::Manager, k.name) };
+    }
+    // 新版 pnpm 放在全局的 node 是它自己的垫片，和它在同一个目录里。
+    if root.join("bin/.pnpm-shim-v1-node-target").exists() {
+        return own(OwnerKind::Manager, "pnpm");
     }
     if BUNDLED.iter().any(|m| path.contains(m)) {
         return own(OwnerKind::Bundled, "应用自带");
     }
     if root.join("conda-meta").is_dir() {
         if let Some((_, env)) = path.trim_end_matches('/').split_once("/envs/") {
-            let remove = Some(format!("conda env remove -n {env}"));
+            // 装了几套 conda 时环境会重名，用路径指明是哪一个。
+            let remove = Some(format!("conda env remove -y -p {}", sys::quote(root)));
             return Owner { remove, ..own(OwnerKind::Project, &format!("conda 环境 {env}")) };
         }
         return own(OwnerKind::Manager, "conda");
@@ -192,11 +368,104 @@ mod tests {
         assert_eq!(at(Node, "18.0.0", "/home/u/Downloads/node-v18").kind, OwnerKind::Temp);
         assert_eq!(at(Java, "17", "/opt/android-studio/jbr").kind, OwnerKind::Bundled);
         assert_eq!(at(Go, "1.26.1", "/home/u/sdk/go1.26.1").remove.as_deref(), Some("rm -rf ~/sdk/go1.26.1"));
+        assert_eq!(at(Go, "1.26.1", "/opt/sdk/go1.26.1").remove, None, "不是家目录里的那份");
+    }
+
+    #[test]
+    fn uninstall_commands_work_without_loading_the_manager() {
+        let home = std::fs::canonicalize(sys::temp_dir("uninstall")).unwrap();
+        let put = |path: &str| {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), "").unwrap();
+            sys::make_executable(&home.join(path)).unwrap();
+        };
+        let command = |rt: Runtime, v: &str, root: &str| {
+            let root = home.join(root);
+            let owner = classify(rt, &Version::parse(rt, v).unwrap(), &root, Place { home: &home, ..place(false) });
+            uninstaller(&Install { owner, ..Install::sample(rt, v, &root) }, &home)
+        };
+        use Runtime::*;
+        let at = home.display();
+        assert_eq!(command(Node, "18.20.8", ".nvm/versions/node/v18.20.8"), None, "nvm 自己已经不在了");
+        [".nvm/nvm.sh", "x/nvm/nvm.sh", ".pyenv/bin/pyenv", ".sdkman/bin/sdkman-init.sh", ".local/bin/uv"]
+            .iter()
+            .chain(&["n/bin/n", ".nodenv/bin/nodenv", ".local/share/pnpm/pnpm"])
+            // 改过名字的根目录。nvm 自己是个仓库，不能把它当成某个项目。
+            .chain(&["node/nvm.sh", "node/package.json", "opt/sdkman/bin/sdkman-init.sh"])
+            .for_each(|p| put(p));
+        let cases = [
+            (Node, "18.20.8", ".nvm/versions/node/v18.20.8", "bash -c '. ~/.nvm/nvm.sh; nvm uninstall 18.20.8'".into()),
+            (
+                Node,
+                "18.20.8",
+                "x/nvm/versions/node/v18.20.8",
+                "NVM_DIR=~/x/nvm bash -c '. ~/x/nvm/nvm.sh; nvm uninstall 18.20.8'".into(),
+            ),
+            (
+                Node,
+                "18.20.8",
+                "node/versions/node/v18.20.8",
+                "NVM_DIR=~/node bash -c '. ~/node/nvm.sh; nvm uninstall 18.20.8'".into(),
+            ),
+            (
+                Node,
+                "18.20.8",
+                ".local/share/pnpm/nodejs/18.20.8",
+                "PNPM_HOME=~/.local/share/pnpm PATH=~/.local/share/pnpm:$PATH ~/.local/share/pnpm/pnpm env remove --global 18.20.8"
+                    .into(),
+            ),
+            (Python, "3.10.2", ".pyenv/versions/3.10.2", "~/.pyenv/bin/pyenv uninstall -f 3.10.2".into()),
+            (
+                Java,
+                "17.0.9",
+                ".sdkman/candidates/java/17.0.9-tem",
+                "bash -c '. ~/.sdkman/bin/sdkman-init.sh; sdk uninstall java 17.0.9-tem'".into(),
+            ),
+            (
+                Java,
+                "17.0.9",
+                "opt/sdkman/candidates/java/17.0.9-tem",
+                "SDKMAN_DIR=~/opt/sdkman bash -c '. ~/opt/sdkman/bin/sdkman-init.sh; sdk uninstall java 17.0.9-tem'"
+                    .into(),
+            ),
+            (Node, "20.1.0", "n/n/versions/node/20.1.0", "N_PREFIX=~/n ~/n/bin/n rm 20.1.0".into()),
+            (Go, "1.20.1", "sdk/go1.20.1", "rm -rf ~/sdk/go1.20.1".into()),
+            (
+                Python,
+                "3.12.4",
+                "y/uv/python/cpython-3.12.4",
+                format!("UV_PYTHON_INSTALL_DIR=~/y/uv/python {} python uninstall 3.12.4", uv(&home)),
+            ),
+        ];
+        for (rt, v, root, want) in cases {
+            assert_eq!(command(rt, v, root), Some(want), "{at}/{root}");
+        }
+        assert_eq!(command(Node, "20.1.0", ".nodenv/versions/20.1.0"), None, "没有装卸载用的插件");
+        put(".nodenv/plugins/node-build/bin/nodenv-uninstall");
+        let nodenv = command(Node, "20.1.0", ".nodenv/versions/20.1.0");
+        assert_eq!(nodenv.as_deref(), Some("~/.nodenv/bin/nodenv uninstall -f 20.1.0"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// 开发机上可能真的装了 uv，那时用的是它。
+    fn uv(home: &Path) -> String {
+        let exe = program("uv", Path::new("/nonexistent"), home).unwrap();
+        let system = exe.parent().is_some_and(|d| std::env::split_paths(sys::BASE_PATH).any(|p| p == d));
+        if system { "uv".into() } else { ui::arg(&exe, home) }
     }
 
     #[test]
     fn private_runtimes_belong_to_their_app_unless_put_on_path() {
         let v = Version::parse(Runtime::Node, "24.0.0").unwrap();
+        let inside = |root: &str| territory(Path::new(root), Path::new("/home/u/.codamend"));
+        assert_eq!(inside("/home/u/.nvm/versions/node/v20.11.0"), Some("/home/u/.nvm".into()));
+        assert_eq!(inside("/home/u/.codamend/installs/node/18.0.0"), Some("/home/u/.codamend".into()));
+        assert_eq!(inside("/home/u/.local/share/uv/python/cpython-3.12.4"), Some("/home/u/.local/share/uv".into()));
+        assert_eq!(inside("/opt/node-18"), None);
+        let shelf = |root: &str| shelf(Path::new(root)).map(|p| p.display().to_string());
+        assert_eq!(shelf("/x/nvm/versions/node/v20.1.0").as_deref(), Some("/x/nvm/versions/node"));
+        assert_eq!(shelf("/x/fnm/node-versions/v20.1.0/installation").as_deref(), Some("/x/fnm/node-versions"));
+        assert_eq!(shelf("/opt/node-18"), None);
         for root in ["/home/u/.someapp/runtimes/node-1", "/opt/gitlab/embedded", "/home/u/.tool/node"] {
             let kind = |on_path| classify(Runtime::Node, &v, Path::new(root), place(on_path)).kind;
             assert_eq!((kind(false), kind(true)), (OwnerKind::Bundled, OwnerKind::Standalone), "{root}");

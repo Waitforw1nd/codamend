@@ -5,7 +5,6 @@ use std::{
     fs,
     io::{IsTerminal, Read, Write},
     path::Path,
-    process::Command,
     time::Duration,
 };
 
@@ -14,8 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    clean, doctor,
     model::{Health, Install, OwnerKind, Runtime},
-    scan, shim,
+    rescue, scan, shim,
     state::Ctx,
     sys, ui,
     version::{Req, Version},
@@ -280,16 +280,51 @@ pub fn present<'a>(ctx: &'a Ctx, rt: Runtime, req: &Req, strict: bool) -> Option
 
 /// 保证本机有这个版本：已经有就直接用，没有才下载。第二个返回值表示是不是新下载的。
 pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(Install, bool)> {
-    let _lock = ctx.begin()?;
-    // 刚用 nvm、uv 等装好的可能还没登记。
-    ctx.adopt(scan::known(ctx, rt));
-    let had = present(ctx, rt, req, strict).cloned();
+    let known = |ctx: &mut Ctx| -> Result<_> {
+        let lock = ctx.begin()?;
+        // 刚用 nvm、uv 等装好的可能还没登记。
+        ctx.adopt(scan::known(ctx, rt));
+        Ok((lock, present(ctx, rt, req, strict).cloned()))
+    };
+    let (mut lock, mut had) = known(ctx)?;
     let install = match &had {
         Some(i) => i.clone(),
-        None => obtain(ctx, rt, req, strict)?,
+        None => {
+            // 下载可能要几分钟。这期间让出登记表，别的终端里的命令才不会停下来等。
+            drop(lock);
+            let busy = "另一个 codamend 正在下载，请等它结束";
+            let _alone = sys::lock(&ctx.layout.root.join("install.lock"))?.context(busy)?;
+            // 等的时候，别人可能正好把它装上了。
+            (lock, had) = known(ctx)?;
+            match &had {
+                Some(i) => i.clone(),
+                None => {
+                    drop(lock);
+                    let install = obtain(ctx, rt, req, strict)?;
+                    lock = ctx.begin()?;
+                    install
+                }
+            }
+        }
     };
+    let _lock = lock;
     ctx.adopt([install.clone()]);
-    ctx.state.defaults.entry(rt).or_insert_with(|| install.exe.clone());
+    // 一有默认版本就会接管这条命令。用户可能正用着别处的一份，不能换成刚装的。
+    let attached = doctor::attached(ctx);
+    let default = if ctx.state.defaults.contains_key(&rt) {
+        // 默认的那份被卸掉之后，由用户自己选下一个；本机只剩刚装的这份时，没什么可选的。
+        let only = ctx.installs_of(rt).filter(|i| i.eligible() && i.exe.exists()).count() == 1;
+        (ctx.missing_default(rt).is_some() && (only || !attached)).then(|| install.clone())
+    } else if attached {
+        rescue::first_default(ctx, rt, &install)
+    } else {
+        // 还没接入时先占个位置，救援时再按各个入口的实际情况定。
+        Some(install.clone())
+    };
+    if let Some(i) = default {
+        ctx.state.defaults.insert(rt, i.exe.clone());
+        ctx.adopt([i]);
+    }
     ctx.save()?;
     shim::refresh(ctx)?;
     Ok((install, had.is_none()))
@@ -298,24 +333,36 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
 fn obtain(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Install> {
     let package = locate(ctx, rt, req, strict)?;
     let dest = ctx.layout.installs().join(rt.id()).join(package.version.to_string());
-    if !dest.exists() {
-        fetch(rt, &package, &dest)?;
+    let had = dest.exists();
+    if !had {
+        fetch(ctx, rt, &package, &dest)?;
     }
-    let found = scan::identify_path(ctx, &dest).into_iter().find(|i| i.runtime == rt && i.health.usable());
-    found.with_context(|| {
-        let why = complaint(&dest.join("bin").join(rt.command()));
-        let _ = fs::remove_dir_all(&dest);
-        format!("{} {} 在本机启动不了，已清除下载的文件{why}", rt.label(), package.version)
-    })
+    let first = scan::first_run(rt, &dest.join("bin").join(rt.command()));
+    let found = scan::identify_path(ctx, &dest).into_iter().find(|i| i.runtime == rt);
+    let why = match (found, first) {
+        (Some(found), _) if found.health.usable() => return Ok(found),
+        (Some(_), Err(why)) => why,
+        (Some(Install { health: Health::Broken { reason }, .. }), Ok(out)) => {
+            missing_library(&out.stderr).unwrap_or(reason)
+        }
+        _ => "下载的内容与预期不符".into(),
+    };
+    let name = format!("{} {}", rt.label(), package.version);
+    if had {
+        // 不是刚下载的，里面可能有用户装的包。
+        bail!("{name} 早就在本机，但现在启动不了，没有动它（{}）\n  {why}", ctx.show(&dest));
+    }
+    let _ = remove(ctx, &dest);
+    bail!("{name} 在本机启动不了，已清除下载的文件\n  {why}")
 }
 
-/// 启动不了的原因。最常见的是精简系统缺库：Node 25 起要 libatomic，musl 版要 libstdc++。
-fn complaint(exe: &Path) -> String {
-    let out = sys::capture(Command::new(exe).arg("--version"), Duration::from_secs(10));
-    let Some(error) = out.and_then(|o| Some(o.stderr.lines().next()?.trim().to_owned())) else { return String::new() };
+/// 启动不了最常见的原因是精简系统缺库：Node 25 起要 libatomic，musl 版要 libstdc++。
+fn missing_library(stderr: &str) -> Option<String> {
+    let error = stderr.lines().next()?.trim();
     let lib = error.split([' ', ':']).find_map(|w| w.split_once(".so."));
     let Some((name, major)) = lib.filter(|(name, _)| ["libatomic", "libstdc++"].contains(name)) else {
-        return format!("\n  {error}");
+        // musl 缺一个库会报出一长串，只有第一行说得清。
+        return error.contains("shared librar").then(|| error.to_owned());
     };
     // Debian 和 openSUSE 的包名带着库的版本号，Arch 把这些库放在同一个包里。
     let numbered = format!("{name}{major}");
@@ -330,18 +377,44 @@ fn complaint(exe: &Path) -> String {
     ];
     let exists = |tool: &str| ["/usr/bin", "/sbin"].iter().any(|d| Path::new(d).join(tool).exists());
     let how = ways.iter().find(|(tool, ..)| exists(tool)).map_or(String::new(), |(tool, verb, pkg)| {
-        let sudo = if sys::euid() == 0 { "" } else { "sudo " };
+        let sudo = sys::sudo();
         let verb = if verb.is_empty() { String::new() } else { format!("{verb} ") };
         format!("\n  先装上它，再重新运行刚才的命令：{sudo}{tool} {verb}{pkg}")
     });
-    format!("\n  缺少系统库 {name}.so.{major}{how}")
+    Some(format!("缺少系统库 {name}.so.{major}{how}"))
 }
 
-fn fetch(rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
-    let parent = dest.parent().context("目标目录无效")?;
-    fs::create_dir_all(parent)?;
-    // 半成品放在同一文件系统的隐藏目录里，全部就绪后再改名，中途失败不留残骸。
-    let work = parent.join(format!(".partial-{}", std::process::id()));
+/// 删掉一整个目录。先改名再删：删到一半被打断，剩下的才不会被当成还能用的。
+pub fn remove(ctx: &Ctx, root: &Path) -> Result<()> {
+    let gone = ctx.layout.partial().join(format!("{}-gone", std::process::id()));
+    let moved = fs::create_dir_all(ctx.layout.partial()).and_then(|()| fs::rename(root, &gone)).is_ok();
+    // 不在同一块磁盘上，只好直接删。
+    let place = if moved { &gone } else { root };
+    match fs::remove_dir_all(place) {
+        Err(e) if place.exists() => Err(e).with_context(|| format!("有些文件删不掉，剩下的在 {}", ctx.show(place))),
+        _ => Ok(()),
+    }
+}
+
+/// 清掉装到一半、删到一半就停了的，例如下载时按了 Ctrl-C。
+pub fn sweep(ctx: &Ctx) {
+    // 0.1.0 放在每种运行时自己的目录里。
+    let old = Runtime::ALL.iter().filter_map(|rt| fs::read_dir(ctx.layout.installs().join(rt.id())).ok());
+    let old = old.flatten().flatten().map(|e| e.path());
+    let old = old.filter(|p| p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".partial-")));
+    let left: Vec<_> = old.chain([ctx.layout.partial()]).filter(|p| p.is_dir()).collect();
+    if left.is_empty() {
+        return;
+    }
+    // 拿得到下载用的锁，说明没有谁正在下载。
+    let Some(_alone) = sys::lock_now(&ctx.layout.root.join("install.lock")) else { return };
+    left.iter().for_each(|dir| _ = fs::remove_dir_all(dir));
+}
+
+fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest.parent().context("目标目录无效")?)?;
+    // 全部就绪后再改名放过去，中途失败不留残骸。
+    let work = ctx.layout.partial().join(std::process::id().to_string());
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
     let result = (|| {
@@ -396,27 +469,49 @@ fn download(url: &str, file: &Path, label: &str) -> Result<String> {
 }
 
 /// 只删除自己下载的；别人装的给出对应的卸载命令。
-pub fn uninstall(ctx: &mut Ctx, rt: Runtime, req: &Req) -> Result<Install> {
-    let _lock = ctx.begin()?;
+///
+/// 谁在用它，和 `clean` 用同一套判断。要全盘查找、逐个启动 shell，需要几秒钟，查完才加锁。
+pub fn uninstall(ctx: &mut Ctx, rt: Runtime, req: &Req) -> Result<(Install, BTreeSet<String>)> {
     let mut fit = ctx.installs_of(rt).filter(|i| req.matches(rt, &i.version, true)).cloned().collect::<Vec<_>>();
     fit.sort_by_key(|i| i.owner.kind != OwnerKind::Managed);
     let install = fit.into_iter().next().context("没有登记过这个版本")?;
-    if install.owner.kind != OwnerKind::Managed {
-        let how =
-            install.owner.remove.as_deref().map_or("请用原来的方式卸载".into(), |c| format!("请运行：{c}"));
-        bail!("{} 由 {} 管理，{how}", install.spec(), install.owner.name);
+    let (spec, name) = (install.spec(), &install.owner.name);
+    let managed = install.owner.kind == OwnerKind::Managed;
+    let command = install.uninstaller(&ctx.state.installs);
+    if !managed && command.is_none() {
+        bail!("{spec} 由 {name} 管理，请用原来的方式卸载");
     }
-    if ctx.default_of(rt).is_some_and(|d| d.exe == install.exe) {
-        bail!("{} 正是当前默认版本，先切换再卸载：codamend use {}@<其他版本>", install.spec(), rt.id());
+    if doctor::defaults(ctx).get(&rt) == Some(&install.exe) {
+        bail!("{spec} 正是当前默认版本，先切换再卸载：codamend use {}@<其他版本>", rt.id());
     }
-    if crate::clean::in_use(&install.root) {
-        bail!("{} 正在运行，先结束使用它的程序", install.spec());
+    let facts = doctor::gather(ctx, &doctor::Gather { full: true, ..Default::default() });
+    let used = clean::Used::gather(ctx, &facts);
+    let users: Vec<String> = used.all(&install).iter().cloned().chain(clean::projects(ctx, &facts, &install)).collect();
+    if !users.is_empty() {
+        let list = users.iter().map(|who| format!("\n  {who}")).collect::<String>();
+        bail!("还有别处在用 {spec}，卸载后它们就坏了。确认不要了，先处理掉它们：{list}");
     }
-    fs::remove_dir_all(&install.root)?;
+    if let Some(first) = used.blind.first() {
+        bail!("看不到 {first} 用的是哪个版本，不能确定 {spec} 没人用。先处理它：codamend doctor");
+    }
+    if clean::in_use(&install.root) {
+        bail!("{spec} 正在运行，先结束使用它的程序");
+    }
+    if let Some(command) = command.filter(|_| !managed) {
+        let was = if used.was(&install) {
+            "接管之前终端用的就是它，撤销接管之后又要靠它。"
+        } else {
+            ""
+        };
+        bail!("{spec} 由 {name} 管理。{was}确认不要了就运行：{command}");
+    }
+    let _lock = ctx.begin()?;
+    let inside = clean::packages(&install);
+    remove(ctx, &install.root)?;
     ctx.adopt([]);
     ctx.save()?;
     shim::refresh(ctx)?;
-    Ok(install)
+    Ok((install, inside))
 }
 
 #[cfg(test)]
