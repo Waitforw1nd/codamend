@@ -65,7 +65,8 @@ if [ -d .codamend/installs/go ]; then
   has "用最新的 go 编译并运行" built "$(as "cd p && go run main.go")"
 fi
 
-[ "$(as "$CM ls --json" | grep -c '"exe"')" = "$(ls -d .codamend/installs/*/*/ | wc -l)" ] && ok "登记的数量与装的一致" ||
+# 系统里原来就有的不算。
+[ "$(as "$CM ls --json" | grep -c '"exe": ".*/\.codamend/installs/')" = "$(ls -d .codamend/installs/*/*/ | wc -l)" ] && ok "登记的数量与装的一致" ||
   bad "登记的数量与装的不一致：$(as "$CM ls")"
 echo; echo "$(. /etc/os-release; echo "$ID")：$([ $fails = 0 ] && echo 各版本全部通过 || echo "失败 $fails 项")"
 [ $fails = 0 ]
