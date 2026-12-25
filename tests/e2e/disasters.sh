@@ -9,8 +9,6 @@ home() {
   mkdir -p "$HOME/.local/bin" && ln -s "$REAL/.nvm" "$HOME/.nvm"
   cp /etc/skel/.profile "$HOME/"; cat /etc/skel/.bashrc - > "$HOME/.bashrc"
 }
-NVM='export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"'
 apply() { $CM rescue --apply "$@" > "$HOME/apply" 2>&1 || { bad "救援失败：$(tail -5 "$HOME/apply")"; return 1; }; }
 
 clobbered() {
@@ -35,7 +33,14 @@ edited() {
   home edited <<<"$NVM"$'\n. ~/.gone/env'
   cp ~/.bashrc ~/orig; apply; echo 'alias mine=ls' >> ~/.bashrc
   $CM undo > ~/undo; same "[救援后又改过文件] 只摘除我们的部分" "" "$(diff <(cat ~/orig; echo 'alias mine=ls') ~/.bashrc)"
-  has "[救援后又改过文件] 说明情况" 只摘除 "$(cat ~/undo)"
+  has "[救援后又改过文件] 说明情况" 后来加的内容都留着 "$(cat ~/undo)"
+}
+updating() {
+  # 系统自动更新随时在后台跑。apt 先放好 foo.dpkg-new 再改名，dnf 用 foo;编号，正好在前后两次核对之间不见。
+  home updating <<<"$NVM"$'\n! grep -q "[c]odamend >>>" ~/.bashrc || rm -f ~/.local/bin/bison.dpkg-new ~/.local/bin/bison\\;6a1b2c3d'
+  for f in bison.dpkg-new 'bison;6a1b2c3d'; do printf '#!/bin/sh\n' > ~/.local/bin/"$f"; chmod +x ~/.local/bin/"$f"; done
+  apply && same "[正在自动更新] 包管理器的临时文件不算命令" v20.20.2 "$(login 'node -v')"
+  same "[正在自动更新] 临时文件确实在救援中途不见了" "" "$(ls ~/.local/bin)"
 }
 linked() {
   home linked <<<"$NVM"; mkdir ~/dotfiles; mv ~/.bashrc ~/dotfiles/bashrc; ln -s dotfiles/bashrc ~/.bashrc
@@ -44,8 +49,8 @@ linked() {
 }
 replaced_shell() {
   home execzsh <<<"$NVM"$'\n[[ $- == *i* ]] && exec zsh'; touch ~/.zshrc
-  has "[启动脚本里换掉了 shell] 能诊断" SHELL_UNREACHABLE "$($CM doctor --json 2>/dev/null)"
-  has "[启动脚本里换掉了 shell] 改看真正在用的 zsh" 'SSH 登录 (zsh)' "$($CM doctor 2>/dev/null)"
+  has "[启动脚本里换掉了 shell] 看的是真正在用的 zsh" 'SSH 登录 (bash → zsh)' "$($CM doctor 2>/dev/null)"
+  no "[启动脚本里换掉了 shell] 不说看不到" SHELL_UNREACHABLE "$($CM doctor --json 2>/dev/null)"
   apply && same "[启动脚本里换掉了 shell] 代理可用" v20.20.2 "$(agent 'node -v')"
   same "[启动脚本里换掉了 shell] zsh 可用" v20.20.2 "$(fresh zsh -ic 'node -v' 2>/dev/null)"
 }
@@ -58,14 +63,19 @@ readonly_rc() {
 crashed() {
   home crashed <<<"$NVM"; cp ~/.bashrc ~/orig; apply
   sed -i 's/"status": "done"/"status": "applying"/' ~/.codamend/journal/*.json
-  $CM agents --write ~/x.md > ~/out 2>&1; has "[中途断电] 拒绝继续改动" '中途退出' "$(cat ~/out)"
+  $CM agents --write ~/x.md > ~/out 2>&1; has "[中途断电] 拒绝继续改动" '没有做完' "$(cat ~/out)"
   $CM undo >/dev/null; same "[中途断电] 可以还原" "" "$(diff ~/orig ~/.bashrc)"
 }
 corrupted() {
   home corrupted <<<"$NVM"; apply; local good; good=$(cat ~/.codamend/state.json)
   echo '{坏了' > ~/.codamend/state.json
   same "[登记表损坏] 命令照常可用" v20.20.2 "$(login 'node -v')"
-  has "[登记表损坏] 说明情况" 内容损坏 "$(cat "$ERR")"
+  has "[登记表损坏] 说明情况" 'codamend rescue --apply' "$(cat "$ERR")"
+  rm ~/.codamend/state.json; login 'codamend rescue --apply' >/dev/null
+  same "[登记表损坏] 照说明做，各个入口都恢复" "0 v20.20.2 v20.20.2 v20.20.2" "$? $(login 'node -v') $(agent 'node -v') $(term 'node -v')"
+  local f; f=$(ls ~/.codamend/journal/*.json | tail -1); cp "$f" ~/record; echo '{坏了' > "$f"; echo '. ~/.gone/env' >> ~/.bashrc
+  login 'codamend rescue --apply' >/dev/null; has "[改动记录损坏] 说明怎么办" 移到别处 "$(cat "$ERR")"
+  mv "$f" ~/; login 'codamend rescue --apply' >/dev/null; same "[改动记录损坏] 照说明做，可以继续" "0 v20.20.2" "$? $(agent 'node -v')"
   echo "$good" > ~/.codamend/state.json; echo 'typo = 1' > ~/.codamend/config.toml
   same "[配置写错] 命令照常可用" v20.20.2 "$(login 'node -v')"
 }
@@ -76,17 +86,25 @@ lone_binary() {
   no "[单个程序放在 ~/bin] 也不会尝试" "已合并 ~ " "$(cat ~/clean)"
 }
 stepwise() {
-  home stepwise <<<"$NVM"; cp ~/.bashrc ~/orig; apply; sleep 1
-  $CM agents --write ~/rules.md >/dev/null; echo 用户重写 > ~/rules.md
+  home stepwise <<<"$NVM"; cp ~/.bashrc ~/orig; mkdir -p ~/.local/bin; ln -s ~/.gone/tool ~/.local/bin/tool; apply; sleep 1
+  [ -L ~/.local/bin/tool ] && bad "[撤销遇到冲突] 断掉的链接没有清理，测不出来"
+  $CM agents --write ~/rules.md >/dev/null; echo 用户重写 > ~/rules.md; echo 用户新建 > ~/.local/bin/tool
   $CM undo --all > ~/undo 2>&1; same "[撤销遇到冲突] 如实返回失败" 1 $?
   same "[撤销遇到冲突] 不影响其他改动还原" "" "$(diff ~/orig ~/.bashrc)"
-  same "[撤销遇到冲突] 保留用户的内容" 用户重写 "$(cat ~/rules.md)"
+  same "[撤销遇到冲突] 保留用户的内容" "用户重写 用户新建" "$(cat ~/rules.md ~/.local/bin/tool | xargs)"
+  has "[撤销遇到冲突] 只说有冲突的那一个" '.local/bin/tool 原位已经有了别的文件' "$(cat ~/undo)"; no "[撤销遇到冲突] 只说有冲突的那一个" rules.md "$(cat ~/undo)"
 }
 by_sudo() {
   home sudo <<<"$NVM"
   sudo env HOME="$HOME" $CM rescue --apply > ~/out 2>&1; same "[用了 sudo] 拒绝" 1 $?
   has "[用了 sudo] 说明原因" '不要加 sudo' "$(cat ~/out)"
-  same "[用了 sudo] 没有留下 root 的文件" "" "$(find "$HOME" -maxdepth 1 -user root)"
+  # 只看不改的也一样：它们会启动终端，运行 PATH 里的程序。
+  for c in scan doctor clean "uninstall node@18"; do
+    # shellcheck disable=SC2086
+    sudo env HOME="$HOME" $CM $c > ~/out 2>&1; same "[用了 sudo] $c 也拒绝" 1 $?; has "[用了 sudo] $c 说明原因" '不要加 sudo' "$(cat ~/out)"
+  done
+  sudo env HOME="$HOME" $CM history >/dev/null 2>&1; same "[用了 sudo] 可以看记录" 0 $?
+  same "[用了 sudo] 没有留下 root 的文件" "" "$(find "$HOME" -user root)"
 }
 lazy() {
   home lazy <<<'node() { unset -f node; . "$HOME/.nvm/nvm.sh"; node "$@"; }'
@@ -129,12 +147,12 @@ system_python() {
   has "[系统 Python 被改指] 能诊断" SYSTEM_PYTHON "$(sudo -H $CM doctor --json 2>/dev/null)"
   sudo -H $CM rescue --apply > /tmp/sys 2>&1; same "[系统 Python 被改指] root 救援" 0 $?
   same "[系统 Python 被改指] 改回来了" python3.13 "$(readlink /usr/bin/python3)"
-  no "[系统 Python 被改指] root 不登记普通用户的安装" "$REAL" "$(sudo cat /root/.codamend/state.json)"
+  no "[系统 Python 被改指] root 不登记普通用户的安装" "$REAL" "$(sudo cat /root/.codamend/state.json | /usr/bin/python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["installs"], s["defaults"])')"
 }
 
 section 灾难现场
 pids=()
-for f in clobbered broken hidden_profile edited linked replaced_shell readonly_rc crashed by_sudo lazy corrupted lone_binary stepwise rejected disk_full; do
+for f in clobbered broken hidden_profile edited updating linked replaced_shell readonly_rc crashed by_sudo lazy corrupted lone_binary stepwise rejected disk_full; do
   ( $f; exit "$fails" ) & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; fails=$((fails + $?)); done

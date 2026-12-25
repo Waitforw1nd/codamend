@@ -2,8 +2,6 @@
 # 不同的登录 shell、不同的进入方式，以及什么都没装的新机器。
 . "$(dirname "$0")/lib.sh"
 REAL=$HOME
-NVM='export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"'
 
 home() {
   export HOME=$REAL/case-$1; ERR=$HOME/err
@@ -14,7 +12,7 @@ as() { local sh=$1; shift; env -i HOME="$HOME" USER="$USER" SHELL="$sh" TERM=xte
 rescue_as() { as "$1" $CM rescue --apply > "$HOME/apply" || bad "$1 救援失败：$(tail -5 "$HOME/apply" "$ERR")"; }
 
 zsh_user() {
-  home zsh; echo "$NVM" > ~/.zshrc; cp ~/.zshrc ~/orig; rescue_as /bin/zsh
+  home zsh; echo "$NVM" > ~/.zshrc; cp ~/.zshrc ~/orig; has "[zsh] 诊断里有 ssh 远程命令这个入口" 'SSH 远程命令 (zsh)' "$(as /bin/zsh $CM doctor)"; rescue_as /bin/zsh
   for f in -lic -ic -lc -c; do same "[zsh $f]" v20.20.2 "$(as /bin/zsh zsh $f 'node -v')"; done
   same "[zsh] nvm use 仍有效" v18 "$(as /bin/zsh zsh -lic 'nvm use 18 >/dev/null; node -v' | cut -d. -f1)"
   same "[zsh] 切换后的子 shell 一致" v18 "$(as /bin/zsh zsh -lic 'nvm use 18 >/dev/null; zsh -c "node -v"' | cut -d. -f1)"
@@ -28,14 +26,12 @@ fish_user() {
   same "[fish] 激活虚拟环境" "$HOME/v" "$(python3 -m venv --without-pip ~/v; as /usr/bin/fish fish -lic 'source ~/v/bin/activate.fish; python -c "import sys;print(sys.prefix)"')"
 }
 sh_user() {
-  home sh; rescue_as /bin/sh
+  home sh; no "[sh 登录] ssh 远程命令不读启动脚本，不单独列" 'SSH 远程命令' "$(as /bin/sh $CM doctor)"; rescue_as /bin/sh
   same "[sh 登录]" v20.20.2 "$(as /bin/sh sh -lc 'node -v')"
   same "[sh 登录] AI 代理" v20.20.2 "$(as /bin/sh bash -lc 'node -v')"
 }
 ssh_command() {
-  home ssh; echo "$NVM" >> ~/.bashrc; rescue_as /bin/bash
-  # Debian 的 bash 发现自己由 sshd 启动时，即使非交互也会读 .bashrc。
-  same "[ssh 主机 命令]" v20.20.2 "$(env -i HOME="$HOME" SSH_CLIENT='1.1.1.1 1 22' PATH=/usr/bin:/bin bash -c 'node -v' 2>"$ERR")"
+  home ssh; echo "$NVM" >> ~/.bashrc; rescue_as /bin/bash; same "[ssh 主机 命令]" v20.20.2 "$(remote 'node -v')"
 }
 twice() {
   home twice; echo "$NVM" >> ~/.bashrc; cp ~/.bashrc ~/orig; rescue_as /bin/bash
