@@ -1,0 +1,276 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - windows
+      - main
+  pull_request:
+    branches:
+      - windows
+      - main
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+
+jobs:
+  windows:
+    name: Windows Build, Unit & E2E Tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate PowerShell E2E scripts AST syntax (PS 5.1 & PS 7)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path "tests\e2e\windows\*.ps1" -File
+          if ($files.Count -lt 4) {
+            throw "Expected at least 4 PowerShell scripts under tests\e2e\windows\, found $($files.Count)"
+          }
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { $_.ToString() }) -join "`n"
+              throw "PowerShell 5.1 AST parse failed for $($f.Name):`n$msg"
+            }
+            Write-Host "PS 5.1 AST OK: $($f.Name) ($($tokens.Count) tokens, 0 errors)"
+          }
+
+      - name: Validate PowerShell E2E scripts AST syntax in pwsh 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in (Get-ChildItem -Path "tests/e2e/windows/*.ps1" -File)) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { $_.ToString() }) -join "`n"
+              throw "PowerShell 7 AST parse failed for $($f.Name):`n$msg"
+            }
+            Write-Host "PS 7 AST OK: $($f.Name) ($($tokens.Count) tokens, 0 errors)"
+          }
+
+      - name: Verify safety gate blocks destructive scripts outside disposable sentinel
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          foreach ($scriptName in @('overview.ps1', 'needs.ps1')) {
+            $scriptPath = (Resolve-Path "tests\e2e\windows\$scriptName").Path
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $psExe
+            $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables.Remove('GITHUB_ACTIONS')
+            $psi.EnvironmentVariables.Remove('CODAMEND_DISPOSABLE_VM')
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $out = $proc.StandardOutput.ReadToEnd()
+            $err = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 1) {
+              throw "Safety gate failed for ${scriptName}: expected ExitCode 1, got $($proc.ExitCode). STDOUT=$out STDERR=$err"
+            }
+            Write-Host "Safety gate verified for ${scriptName}: ExitCode=1"
+          }
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint all targets (cargo clippy)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests (cargo test)
+        run: cargo test
+
+      - name: Build static-CRT release binary (codamend.exe)
+        shell: powershell
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          $built = "target\x86_64-pc-windows-msvc\release\codamend.exe"
+          if (-not (Test-Path -LiteralPath $built)) {
+            throw "Release binary not found at $built"
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $outExe = "dist\codamend-windows-x64.exe"
+          Copy-Item -LiteralPath $built -Destination $outExe -Force
+          $hash = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$outExe.sha256" -Value "$hash  codamend-windows-x64.exe" -Encoding ASCII
+
+          # 校验静态链接 CRT：产物不得动态依赖 VCRUNTIME140*.dll / MSVCP140*.dll
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+          if ($null -eq $dumpbin) {
+            $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path -LiteralPath $vsWhere) {
+              $vsPath = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsPath) {
+                $found = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+                if ($found) { $dumpbin = $found.FullName }
+              }
+            }
+          }
+          if ($dumpbin) {
+            $deps = & $dumpbin /dependents $outExe | Out-String
+            Write-Host $deps
+            if ($deps -match '(?i)VCRUNTIME140|MSVCP140|ucrtbased') {
+              throw "Static CRT check failed: codamend.exe still links dynamically to VC runtime!`n$deps"
+            }
+          }
+          Get-Item -LiteralPath $outExe | Select-Object FullName, Length
+
+      - name: Run read-only host audit (Windows PowerShell 5.1)
+        shell: powershell
+        env:
+          BIN: ${{ github.workspace }}\dist\codamend-windows-x64.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "e2e-logs" | Out-Null
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "tests\e2e\windows\readonly-host-audit.ps1" 2>&1 |
+            Tee-Object -FilePath "e2e-logs\readonly-host-audit.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows E2E overview.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        env:
+          BIN: ${{ github.workspace }}\dist\codamend-windows-x64.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "tests\e2e\windows\overview.ps1" 2>&1 |
+            Tee-Object -FilePath "e2e-logs\overview.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows E2E needs.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        env:
+          BIN: ${{ github.workspace }}\dist\codamend-windows-x64.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "tests\e2e\windows\needs.ps1" 2>&1 |
+            Tee-Object -FilePath "e2e-logs\needs.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run standard non-admin user regression
+        shell: powershell
+        env:
+          BIN: ${{ github.workspace }}\dist\codamend-windows-x64.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stdUser = 'codamend_std'
+          $stdPass = 'C0damend!E2e#2026'
+
+          # 准备公开可读目录存放待测二进制与测试脚本，确保标准非管理员账户可读取执行
+          $pubRoot = 'C:\Users\Public\codamend-e2e'
+          if (Test-Path -LiteralPath $pubRoot) { Remove-Item -LiteralPath $pubRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $pubRoot | Out-Null
+          Copy-Item -LiteralPath $env:BIN -Destination (Join-Path $pubRoot 'codamend.exe') -Force
+          Copy-Item -Path 'tests' -Destination (Join-Path $pubRoot 'tests') -Recurse -Force
+
+          if (-not (Get-LocalUser -Name $stdUser -ErrorAction SilentlyContinue)) {
+            net user $stdUser $stdPass /add
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create standard local user $stdUser" }
+          }
+
+          $secSvc = Get-Service -Name seclogon
+          if ($secSvc.Status -ne 'Running') {
+            Set-Service -Name seclogon -StartupType Manual
+            Start-Service -Name seclogon
+          }
+
+          $runnerScript = Join-Path $pubRoot 'run-std.ps1'
+          $runnerLines = @(
+            '$ErrorActionPreference = "Stop"',
+            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+            '$id = [Security.Principal.WindowsIdentity]::GetCurrent()',
+            '$p = New-Object Security.Principal.WindowsPrincipal($id)',
+            'if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {',
+            '  throw "Standard user regression unexpectedly has Administrator privileges!"',
+            '}',
+            'Write-Host "Running as unprivileged user: $(whoami) (SID=$($id.User.Value))"',
+            '$env:GITHUB_ACTIONS = "true"',
+            '$env:CODAMEND_DISPOSABLE_VM = "1"',
+            '$env:BIN = "C:\Users\Public\codamend-e2e\codamend.exe"',
+            '& C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Public\codamend-e2e\tests\e2e\windows\readonly-host-audit.ps1"',
+            'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+            '& C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Public\codamend-e2e\tests\e2e\windows\overview.ps1"',
+            'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+            '& C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Public\codamend-e2e\tests\e2e\windows\needs.ps1"',
+            'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+          )
+          [System.IO.File]::WriteAllLines($runnerScript, $runnerLines, [System.Text.UTF8Encoding]::new($true))
+
+          try {
+            $secPass = ConvertTo-SecureString $stdPass -AsPlainText -Force
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runnerScript`""
+            $psi.UserName = $stdUser
+            $psi.Password = $secPass
+            $psi.Domain = $env:COMPUTERNAME
+            $psi.UseShellExecute = $false
+            $psi.LoadUserProfile = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(1200000)) {
+              try { $proc.Kill() } catch {}
+              throw "Standard user E2E regression timed out"
+            }
+            $proc.WaitForExit()
+            $stdOut = $outTask.GetAwaiter().GetResult()
+            $stdErr = $errTask.GetAwaiter().GetResult()
+            Set-Content -LiteralPath "e2e-logs\standard-user.log" -Value ($stdOut + "`n" + $stdErr) -Encoding UTF8
+            Write-Host $stdOut
+            if ($stdErr) { Write-Host $stdErr }
+            if ($proc.ExitCode -ne 0) {
+              throw "Standard user regression failed with ExitCode=$($proc.ExitCode)"
+            }
+          } finally {
+            net user $stdUser /delete *> $null
+            if (Test-Path -LiteralPath $pubRoot) {
+              Remove-Item -LiteralPath $pubRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload Windows E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-e2e-logs
+          path: e2e-logs/**
+
+      - name: Upload static-CRT release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: codamend-windows-x64
+          path: dist/codamend-windows-x64.exe*
