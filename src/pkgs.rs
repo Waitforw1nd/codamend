@@ -1481,12 +1481,19 @@ mod win_fs {
     /// 老旧 FAT32 等不支持该信息类的卷自动回退 `FindFirstFileExW`。
     fn read_dir_batch(
         dir: &Path,
+        at_root: bool,
         skip_subdir: &dyn Fn(&OsStr) -> bool,
         subdirs: &mut Vec<PathBuf>,
         files: &mut Vec<RawFileItem>,
         dir_alloc: &mut u64,
     ) {
         let wdir = to_long_wide(dir);
+        // 顶层被测目录本身可能是用户挪到大盘留下的联接，允许打开其目标；所有子目录严禁跟随重解析点。
+        let open_flags = if at_root {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        };
         let hd = unsafe {
             CreateFileW(
                 wdir.as_ptr(),
@@ -1494,7 +1501,7 @@ mod win_fs {
                 FILE_SHARE_ALL,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                open_flags,
                 0,
             )
         };
@@ -1661,7 +1668,7 @@ mod win_fs {
                                     && at_root
                                     && (name.eq_ignore_ascii_case("envs") || name.eq_ignore_ascii_case("pkgs"))
                             };
-                            read_dir_batch(&dir, &skip, &mut subdirs, &mut raw_files, &mut dir_alloc);
+                            read_dir_batch(&dir, at_root, &skip, &mut subdirs, &mut raw_files, &mut dir_alloc);
                             next_dirs.append(&mut subdirs);
 
                             let mut weights = Vec::with_capacity(raw_files.len() + 1);

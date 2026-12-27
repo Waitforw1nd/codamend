@@ -14,8 +14,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
-use crate::ui;
 use crate::{
     agents::{self, Target},
     clean::{self, Action, Cache, Used},
@@ -32,6 +30,8 @@ use crate::{
     venv,
     version::{Req, Version},
 };
+#[cfg(windows)]
+use crate::{git, ui};
 
 /// 盘点的结果，存在 `overview.json`，下次打开先看到它。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -964,6 +964,13 @@ fn win_pathext() -> Vec<String> {
 
 #[cfg(windows)]
 fn win_beside(home: &Path, installs: &[Install], cmd: &str) -> Option<PathBuf> {
+    let is_real_home = sys::home_dir().is_some_and(|h| same_exec_path(&sys::real_path(&h), &sys::real_path(home)));
+    let drives = if is_real_home { win_fixed_drives() } else { Vec::new() };
+    win_beside_with_drives(home, installs, &drives, cmd)
+}
+
+#[cfg(windows)]
+fn win_beside_with_drives(home: &Path, installs: &[Install], drives: &[PathBuf], cmd: &str) -> Option<PathBuf> {
     for i in installs.iter().filter(|i| i.eligible()) {
         for dir in i.bin_dirs() {
             if let Some(found) = exe_in_dir(&dir, cmd) {
@@ -980,24 +987,57 @@ fn win_beside(home: &Path, installs: &[Install], cmd: &str) -> Option<PathBuf> {
     }
     for pattern in BINS {
         for dir in win_expand_pattern(home, pattern) {
-            if let Some(found) = exe_in_dir(&dir, cmd) {
+            if let Some(found) = exe_in_dir(&dir, cmd)
+                && win_beside_trusted(&found, &dir, home, false)
+            {
                 return Some(found);
             }
         }
     }
-    let is_real_home = sys::home_dir().is_some_and(|h| same_exec_path(&sys::real_path(&h), &sys::real_path(home)));
-    if is_real_home {
-        for drive in win_fixed_drives() {
-            for pattern in WIN_DRIVE_BINS {
-                for dir in win_expand_pattern(&drive, pattern) {
-                    if let Some(found) = exe_in_dir(&dir, cmd) {
-                        return Some(found);
-                    }
+    for drive in drives {
+        for pattern in WIN_DRIVE_BINS {
+            let under_program_files =
+                pattern.starts_with("Program Files/") || pattern.starts_with("Program Files (x86)/");
+            for dir in win_expand_pattern(drive, pattern) {
+                if let Some(found) = exe_in_dir(&dir, cmd)
+                    && win_beside_trusted(&found, &dir, home, under_program_files)
+                {
+                    return Some(found);
                 }
             }
         }
     }
     None
+}
+
+/// `C:\` 等盘根下新建目录普通用户可写，克隆在 `C:\Python3-tools`、`C:\Go` 的仓库绝不能当成可信工具推荐给 AI。
+#[cfg(windows)]
+fn win_beside_trusted(found: &Path, bin_dir: &Path, home: &Path, under_program_files: bool) -> bool {
+    if git::tracks(found) {
+        return false;
+    }
+    if under_program_files {
+        return true;
+    }
+    let root = win_install_root_of(bin_dir);
+    !owner::stray(root, home) && !owner::stray(bin_dir, home)
+}
+
+#[cfg(windows)]
+fn win_install_root_of(bin_dir: &Path) -> &Path {
+    let Some(last) = bin_dir.file_name().and_then(|n| n.to_str()) else { return bin_dir };
+    if last.eq_ignore_ascii_case("bin")
+        && let Some(parent) = bin_dir.parent()
+    {
+        if parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("library")) {
+            return parent.parent().unwrap_or(parent);
+        }
+        return parent;
+    }
+    if ["scripts", "condabin", "cmd", "shims"].iter().any(|s| last.eq_ignore_ascii_case(s)) {
+        return bin_dir.parent().unwrap_or(bin_dir);
+    }
+    bin_dir
 }
 
 /// 展开带单段 `*` 通配符（如 `Python3*`、`jdk-*/bin`）的目录模式，仅遍历实际存在的目录。
@@ -1452,5 +1492,55 @@ mod tests {
         assert!(npm_open(&ctx, &facts));
 
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_beside_rejects_cloned_repositories_on_drive_root() {
+        let dir = sys::real_path(&sys::temp_dir("win-drive-stray"));
+        let home = dir.join("home");
+        let fake_drive = dir.join("drive_c");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&fake_drive).unwrap();
+
+        // 1. 盘根下克隆的伪造仓库 `C:\Python3x-tools\.git` + `Scripts\pip.exe` 及 `C:\Go\.git` + `bin\go.exe`
+        let stray_py = fake_drive.join("Python312-tools");
+        fs::create_dir_all(stray_py.join(".git")).unwrap();
+        fs::create_dir_all(stray_py.join("Scripts")).unwrap();
+        fs::write(stray_py.join("Scripts").join("pip.exe"), "MZ-evil").unwrap();
+
+        let stray_go = fake_drive.join("Go");
+        fs::create_dir_all(stray_go.join(".git")).unwrap();
+        fs::create_dir_all(stray_go.join("bin")).unwrap();
+        fs::write(stray_go.join("bin").join("go.exe"), "MZ-evil").unwrap();
+
+        assert_eq!(
+            win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "pip"),
+            None,
+            "盘根下带 .git 的克隆目录绝不能当作可信工具返回"
+        );
+        assert_eq!(
+            win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "go"),
+            None,
+            "盘根下带 .git 的 Go 仓库绝不能当作可信工具返回"
+        );
+
+        // 2. 家目录下克隆进 `miniconda3` 的仓库同样必须拒绝
+        let stray_conda = home.join("miniconda3");
+        fs::create_dir_all(stray_conda.join(".git")).unwrap();
+        fs::create_dir_all(stray_conda.join("Scripts")).unwrap();
+        fs::write(stray_conda.join("Scripts").join("conda.exe"), "MZ-evil").unwrap();
+        assert_eq!(win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "conda"), None);
+
+        // 3. 非项目独立安装 `C:\Python312\Scripts\pip.exe` 正常返回
+        let clean_py = fake_drive.join("Python312").join("Scripts");
+        fs::create_dir_all(&clean_py).unwrap();
+        fs::write(clean_py.join("pip.exe"), "MZ-clean").unwrap();
+        assert_eq!(
+            win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "pip"),
+            Some(clean_py.join("pip.exe"))
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
