@@ -11,6 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -92,7 +93,22 @@ impl Role {
     }
 }
 
+#[cfg(windows)]
+fn clean_cmd(cmd: &str) -> String {
+    let lower = cmd.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(ext).filter(|s| !s.is_empty()) {
+            return stem.to_owned();
+        }
+    }
+    lower
+}
+
 fn role(cmd: &str) -> Role {
+    #[cfg(windows)]
+    let cleaned = clean_cmd(cmd);
+    #[cfg(windows)]
+    let cmd = cleaned.as_str();
     let versioned = |rest: &str| match rest {
         "" | "3" => Some(None),
         // 只认纯版本号：python3.12-config 是另一个程序。
@@ -280,6 +296,10 @@ fn is_self(program: &Path) -> bool {
 }
 
 fn adds_commands(cmd: &str, args: &[OsString]) -> bool {
+    #[cfg(windows)]
+    let cleaned = clean_cmd(cmd);
+    #[cfg(windows)]
+    let cmd = cleaned.as_str();
     let has = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n));
     match role(cmd) {
         Role::Tool(_) if cmd == "npm" => has(&["-g", "--global", "--location=global"]),
@@ -872,20 +892,100 @@ fn java_home(ctx: &Ctx) -> Result<()> {
 /// 把程序本体放进自己的目录：下载来的那份之后被移动或删除，垫片也照常工作。
 pub fn install_self(ctx: &Ctx) -> Result<()> {
     let me = std::env::current_exe().context("无法定位程序自身")?;
-    let home = ctx.layout.program();
-    if fs::canonicalize(&home).ok() == fs::canonicalize(&me).ok() {
+    install_binary(&me, &ctx.layout.program())
+}
+
+fn same_real_path(a: &Path, b: &Path) -> bool {
+    let (ra, rb) = (sys::real_path(a), sys::real_path(b));
+    #[cfg(windows)]
+    {
+        ra == rb || ra.as_os_str().eq_ignore_ascii_case(rb.as_os_str())
+    }
+    #[cfg(not(windows))]
+    {
+        ra == rb
+    }
+}
+
+fn next_stamp() -> u128 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    ms.saturating_mul(1000) + u128::from(SEQ.fetch_add(1, Ordering::Relaxed) % 1000)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_os_string();
+    out.push(".");
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+#[cfg(windows)]
+fn cleanup_old_binaries(home: &Path) {
+    let (Some(dir), Some(name)) = (home.parent(), home.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}.old-");
+    let p = prefix.as_bytes();
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let matches = file_name.to_str().is_some_and(|n| {
+            let bytes = n.as_bytes();
+            bytes.len() > p.len() && bytes[..p.len()].eq_ignore_ascii_case(p)
+        });
+        if matches {
+            // 删不掉说明旧进程还在退出中，静默留到下次清理。
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn install_binary(me: &Path, home: &Path) -> Result<()> {
+    #[cfg(windows)]
+    cleanup_old_binaries(home);
+
+    if home.exists() && same_real_path(home, me) {
         return Ok(());
     }
-    let new = fs::read(&me)?;
-    if fs::read(&home).is_ok_and(|old| old == new) {
+    let new = fs::read(me)?;
+    if fs::read(home).is_ok_and(|old| old == new) {
         return Ok(());
     }
-    fs::create_dir_all(home.parent().unwrap_or(&ctx.layout.root))?;
+    if let Some(dir) = home.parent() {
+        fs::create_dir_all(dir)?;
+    }
     // 正在运行的程序不能原地覆盖，写到旁边再改名。
-    let tmp = home.with_extension(format!("new-{}", std::process::id()));
+    let pid = std::process::id();
+    let stamp = next_stamp();
+    let tmp = with_suffix(home, &format!("new-{pid}-{stamp}"));
     fs::write(&tmp, new)?;
-    sys::make_executable(&tmp)?;
-    fs::rename(&tmp, &home).context("无法更新 codamend 本体")
+    if let Err(e) = sys::make_executable(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).context("无法更新 codamend 本体");
+    }
+    match fs::rename(&tmp, home) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if home.exists() => {
+            // Windows 禁止直接覆盖正在运行的 .exe，但允许先把运行中的旧文件改名，再放入新文件。
+            let old = with_suffix(home, &format!("old-{pid}-{stamp}"));
+            if let Err(e) = fs::rename(home, &old) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).context("无法更新 codamend 本体");
+            }
+            if let Err(e) = fs::rename(&tmp, home) {
+                let _ = fs::rename(&old, home);
+                let _ = fs::remove_file(&tmp);
+                return Err(e).context("无法更新 codamend 本体");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e).context("无法更新 codamend 本体")
+        }
+    }
 }
 
 /// 各个切换变量当时的值，`read` 是那种 shell 里取变量的写法。
@@ -1116,6 +1216,7 @@ mod tests {
     use super::*;
 
     /// 在各种 shell 里真正执行 env.sh，确认顺序、去重与虚拟环境优先。
+    #[cfg(unix)]
     #[test]
     fn env_script_orders_path_in_every_shell() {
         let dir = sys::temp_dir("env sh");
@@ -1295,5 +1396,121 @@ mod tests {
         assert!(hit("npm", &["i", "-g", "x"]) && hit("pip3.12", &["install", "x"]) && hit("corepack", &["enable"]));
         assert!(hit("python3", &["-m", "pip", "install", "x"]));
         assert!(!hit("npm", &["install"]) && !hit("python3", &["x.py", "install"]) && !hit("node", &["-g"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tool_names_accept_extensions_and_uppercase() {
+        for tool in [
+            "NODE.EXE",
+            "node.exe",
+            "npm.cmd",
+            "NPX.BAT",
+            "corepack.cmd",
+            "go.com",
+            "GOFMT.EXE",
+            "PYTHON.EXE",
+            "PYTHON3.12.EXE",
+            "pip.exe",
+            "PIP3.12.EXE",
+            "JAVAC.EXE",
+        ] {
+            assert!(is_tool(tool), "{tool}");
+        }
+        for extra in ["tsc.cmd", "CODAMEND.EXE", "python3.12-config.exe", "pip-compile.exe", ".exe", ""] {
+            assert!(!is_tool(extra), "{extra}");
+        }
+        let hit = |cmd: &str, args: &[&str]| adds_commands(cmd, &args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(hit("NPM.CMD", &["i", "-g", "x"]) && hit("PYTHON.EXE", &["-m", "pip", "install", "x"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_self_replaces_running_locked_exe_and_cleans_old_copies() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Child, Stdio},
+        };
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        struct Cleanup {
+            child: Option<Child>,
+            dir: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = sys::temp_dir("run");
+        let mut guard = Cleanup { child: None, dir: dir.clone() };
+        let ctx = Ctx::at(&dir);
+        let program = ctx.layout.program();
+        let bin_dir = program.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // 复制一份不依赖 .mui 的系统小型可执行文件充当旧版 codamend.exe，并真实启动它以持有内核映像锁。
+        let system_root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+        let seed_exe = system_root.join(r"System32\ping.exe");
+        let old_bytes = fs::read(&seed_exe).unwrap();
+        fs::write(&program, &old_bytes).unwrap();
+
+        let mut child = Command::new(&program)
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "子进程应保持运行并持有 .exe 映像锁");
+        guard.child = Some(child);
+
+        // 确认 Windows 内核确实锁住了正在运行的 .exe，直接原地覆写和普通替换都会被拒绝。
+        assert!(fs::write(&program, b"blocked").is_err(), "正在运行的 .exe 不应允许直接覆写");
+        let probe_tmp = bin_dir.join("probe-replace.tmp");
+        fs::write(&probe_tmp, b"blocked").unwrap();
+        assert!(fs::rename(&probe_tmp, &program).is_err(), "正在运行的 .exe 不应允许直接 rename 覆盖");
+        let _ = fs::remove_file(&probe_tmp);
+
+        // 调用真实的 install_self(&ctx)：应先把运行中的旧程序改名为 codamend.exe.old-*，再放入当前程序本体。
+        install_self(&ctx).unwrap();
+
+        let me_bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(fs::read(&program).unwrap(), me_bytes);
+        assert_ne!(me_bytes, old_bytes);
+
+        let list_olds = || -> Vec<String> {
+            fs::read_dir(&bin_dir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("codamend.exe.old-"))
+                .collect()
+        };
+        let olds_while_running = list_olds();
+        assert_eq!(olds_while_running.len(), 1, "运行中的旧版应被改名为 .old-*：{olds_while_running:?}");
+        assert!(
+            !fs::read_dir(&bin_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".new-")),
+            "不应残留 .new-* 临时文件"
+        );
+
+        // 大小写不同的同一真实路径比较应直接短路返回。
+        let upper = bin_dir.join("CODAMEND.EXE");
+        install_binary(&upper, &program).unwrap();
+
+        // 结束旧子进程释放文件锁后，再次调用 install_self 应顺手清掉遗留的 codamend.exe.old-*。
+        if let Some(mut running) = guard.child.take() {
+            let _ = running.kill();
+            let _ = running.wait();
+        }
+        install_self(&ctx).unwrap();
+        assert!(list_olds().is_empty(), "旧进程退出后再次 install_self 应清理完 .old-*：{:?}", list_olds());
     }
 }
