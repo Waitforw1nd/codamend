@@ -216,7 +216,7 @@ unsafe extern "system" {
         name: *const u16,
         access: u32,
         share: u32,
-        sa: *const SecurityAttributes,
+        sa: *const c_void,
         disposition: u32,
         flags: u32,
         template: RawHandle,
@@ -224,7 +224,7 @@ unsafe extern "system" {
     fn GetFileType(file: RawHandle) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
-    fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> i32;
+    fn CreateDirectoryW(path: *const u16, sa: *const c_void) -> i32;
     fn RemoveDirectoryW(path: *const u16) -> i32;
     fn DeleteFileW(path: *const u16) -> i32;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -243,8 +243,8 @@ unsafe extern "system" {
     fn GetFileInformationByHandleEx(file: RawHandle, class: u32, buf: *mut c_void, size: u32) -> i32;
     fn LockFileEx(file: RawHandle, flags: u32, reserved: u32, low: u32, high: u32, overlapped: *mut Overlapped) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> RawHandle;
-    fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
-    fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32FirstW(snapshot: RawHandle, entry: *mut c_void) -> i32;
+    fn Process32NextW(snapshot: RawHandle, entry: *mut c_void) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
     fn GetProcessTimes(
         process: RawHandle,
@@ -1020,10 +1020,13 @@ fn delete_file_raw(path: &Path) -> io::Result<()> {
     if unsafe { DeleteFileW(wide.as_ptr()) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// 递归删除文件或目录树：剥除只读属性，遇到目录联接或目录符号链接只删链接本身，绝不跟随删除目标。
+/// 递归删除文件或目录树：剥除只读属性，优先摘除重解析点再删实体目录，绝不跟随目录联接或符号链接。
 fn remove_tree(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(long_path(path))?;
-    let attrs = meta.file_attributes();
+    let Some(attrs) = file_attrs(path) else { return Ok(()) };
+    remove_tree_with_attrs(path, attrs)
+}
+
+fn remove_tree_with_attrs(path: &Path, attrs: u32) -> io::Result<()> {
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     if is_dir && is_reparse {
@@ -1032,9 +1035,19 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     if !is_dir {
         return delete_file_raw(path);
     }
+    let mut children = Vec::new();
     for entry in fs::read_dir(long_path(path))? {
         let entry = entry?;
-        remove_tree(&path.join(entry.file_name()))?;
+        let child_path = path.join(entry.file_name());
+        let child_attrs = entry.metadata().map(|m| m.file_attributes()).ok().or_else(|| file_attrs(&child_path));
+        if let Some(a) = child_attrs {
+            children.push((child_path, a));
+        }
+    }
+    // 先删重解析点再删普通文件与实体子目录，防止先删目标目录后过滤驱动拦截悬空联接的删除。
+    children.sort_by_key(|(_, a)| (*a & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+    for (child_path, child_attrs) in children {
+        remove_tree_with_attrs(&child_path, child_attrs)?;
     }
     remove_dir_raw(path)
 }
@@ -1343,8 +1356,17 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let sa = sec.attrs();
     let wide = to_wide(path);
     // SAFETY: `CREATE_NEW` + 显式受保护 DACL 在文件诞生瞬间即锁定为仅当前用户 SID `GENERIC_ALL`。
-    let raw =
-        unsafe { CreateFileW(wide.as_ptr(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null_mut()) };
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            (&raw const sa).cast(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -1401,7 +1423,7 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     }
     let tmp_w = to_wide(&tmp);
     let sa = kept_dacl.as_mut().map(ExistingDacl::attrs);
-    let sa_ptr = sa.as_ref().map_or(null(), |a| a as *const SecurityAttributes);
+    let sa_ptr = sa.as_ref().map_or(null(), |a| (&raw const *a).cast::<c_void>());
     // SAFETY: `tmp_w` 以 NUL 结尾，`sa_ptr` 及其引用的 `kept_dacl` 在 `CreateFileW` 返回前始终存活。
     let raw =
         unsafe { CreateFileW(tmp_w.as_ptr(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null_mut()) };
@@ -1587,7 +1609,7 @@ pub fn temp_dir(tag: &str) -> PathBuf {
         let dir = base.join(format!("codamend-{tag}-{}-{n}", std::process::id()));
         let wide = to_wide(&dir);
         let sa = sec.as_mut().map(PrivateSecurity::attrs);
-        let sa_ptr = sa.as_ref().map_or(null(), |a| a as *const SecurityAttributes);
+        let sa_ptr = sa.as_ref().map_or(null(), |a| (&raw const *a).cast::<c_void>());
         // SAFETY: `wide` 以 NUL 结尾，`sa_ptr` 在调用期间有效；已存在时绝不复用。
         if unsafe { CreateDirectoryW(wide.as_ptr(), sa_ptr) } != 0 {
             return dir;
@@ -1761,11 +1783,11 @@ fn is_self_or_ancestor(holder_pid: u32) -> bool {
         exe_file: [0u16; 260],
     };
     // SAFETY: `entry.size` 已按 API 要求设为 `sizeof(PROCESSENTRY32W)`。
-    if unsafe { Process32FirstW(snap.0, &mut entry) } != 0 {
+    if unsafe { Process32FirstW(snap.0, (&raw mut entry).cast()) } != 0 {
         loop {
             parents.insert(entry.process_id, entry.parent_process_id);
             // SAFETY: 继续枚举同一个进程快照。
-            if unsafe { Process32NextW(snap.0, &mut entry) } == 0 {
+            if unsafe { Process32NextW(snap.0, (&raw mut entry).cast()) } == 0 {
                 break;
             }
         }
@@ -1881,7 +1903,7 @@ mod tests {
             out_buf: u32,
             in_buf: u32,
             timeout: u32,
-            sa: *const SecurityAttributes,
+            sa: *const c_void,
         ) -> RawHandle;
     }
 
@@ -2210,7 +2232,7 @@ mod tests {
         let mut ro_sec = PrivateSecurity::new_with_mask(false, FILE_GENERIC_READ | DELETE).unwrap();
         let ro_sa = ro_sec.attrs();
         let ro_w = to_wide(&ro_dir);
-        assert_ne!(unsafe { CreateDirectoryW(ro_w.as_ptr(), &ro_sa) }, 0);
+        assert_ne!(unsafe { CreateDirectoryW(ro_w.as_ptr(), (&raw const ro_sa).cast()) }, 0);
         assert!(!can_write(&ro_dir), "DACL 禁止新建文件的目录必须返回 false");
 
         // move_dir 同卷移动、跨卷复制切换辅助函数与文件被独占锁定时的零半删保护。
