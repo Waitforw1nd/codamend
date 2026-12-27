@@ -143,7 +143,7 @@ pub fn shells(ctx: &Ctx) -> Vec<(ShellKind, PathBuf)> {
 /// 不能用 `chsh` 的机器上大家都这样写。多半带着“有终端才换”的条件，普通的试跑看不出来，所以先从文本里认。
 fn handover(ctx: &Ctx, kind: ShellKind, scene: Scene) -> Option<Handover> {
     let vars = Vars::from([("HOME".to_owned(), ctx.home.display().to_string())]);
-    let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+    let read = |path: &Path| sys::read_text(path).unwrap_or_default();
     let texts: Vec<(PathBuf, String)> =
         rc::paths(kind, &ctx.home, &vars).into_iter().map(|p| (p.clone(), read(&p))).collect();
     let rc = |path: &Path| path.ends_with(".bashrc");
@@ -155,6 +155,22 @@ fn handover(ctx: &Ctx, kind: ShellKind, scene: Scene) -> Option<Handover> {
         let inner = rc::sourced(text, &vars).into_iter().map(|p| read(&p)).filter(|t| t.len() < 64 << 10);
         std::iter::once(text.clone()).chain(inner).find_map(|t| rc::handover(&t)).filter(|h| h.shell != Some(kind))
     })
+}
+
+/// 写在配置里、打开终端却看不到的变量。懒加载的 nvm 用到时才设，也有人忘了 `export`；
+/// `environment.d` 只有桌面会话才读，`go env -w` 记在 Go 自己的文件里。
+pub fn written(ctx: &Ctx, vars: &Vars) -> Vars {
+    let read = |path: &Path| sys::read_text(path).unwrap_or_default();
+    let config = vars.get("XDG_CONFIG_HOME").map_or_else(|| ctx.home.join(".config"), PathBuf::from);
+    let scripts = shells(ctx).into_iter().flat_map(|(kind, _)| rc::paths(kind, &ctx.home, vars));
+    let mut texts: Vec<String> = scripts.map(|path| read(&path)).collect();
+    // 很多人把配置拆到别的文件里，再往下看一层。很大的是 nvm.sh 这类程序，不是配置。
+    let inner: Vec<PathBuf> = texts.iter().flat_map(|text| rc::sourced(text, vars)).collect();
+    texts.extend(inner.iter().map(|path| read(path)).filter(|text| text.len() < 64 << 10));
+    let drops = fs::read_dir(config.join("environment.d")).into_iter().flatten().flatten().map(|e| e.path());
+    let drops = drops.filter(|path| path.extension().is_some_and(|ext| ext == "conf"));
+    texts.extend(drops.chain([config.join("go/env")]).map(|path| read(&path)));
+    texts.iter().flat_map(|text| rc::assigned(text, vars)).collect()
 }
 
 /// 一次全新会话的初始环境，不沿用当前进程里可能已经弄脏的变量。`given` 是容器和 WSL 从外面给的那些。

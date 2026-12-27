@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     ffi::{CStr, CString, OsStr, OsString},
     fs, io,
+    net::SocketAddr,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
@@ -28,6 +29,18 @@ pub fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
+/// PATH 里的目录，写成相对路径的不要：`./bin` 在哪个目录里就指哪里，不能让碰巧所在的那个仓库说了算。
+pub fn path_dirs<T: AsRef<OsStr> + ?Sized>(path: &T) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path).filter(|dir| dir.is_absolute())
+}
+
+/// 运行系统自带的一个小工具。没有的话，启动时会报错。
+pub fn tool(name: &str) -> Command {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = path_dirs(&path).chain(path_dirs(BASE_PATH)).map(|dir| dir.join(name)).find(|exe| is_executable(exe));
+    Command::new(found.unwrap_or_else(|| Path::new("/usr/bin").join(name)))
+}
+
 /// Rust 默认忽略 SIGPIPE，`codamend scan | head` 会因此报错退出，恢复成系统默认行为。
 pub fn restore_sigpipe() {
     // SAFETY: 只在进程启动时、尚未创建线程前调用。
@@ -43,6 +56,23 @@ pub fn uid_of(path: &Path) -> Option<u32> {
     fs::symlink_metadata(path).ok().map(|m| m.uid())
 }
 
+/// 只有 root 改得了的目录。
+pub fn only_root_writes(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// 归某个服务账户所有，例如 `www-data`、`postgres`。压缩包里也会带着奇怪的编号，机器上没有这个账户就不算。
+pub fn is_of_service(dir: &Path) -> bool {
+    let Some(uid) = uid_of(dir).filter(|uid| (1..1000).contains(uid)) else { return false };
+    let own = |line: &str| line.split(':').nth(2).and_then(|text| text.parse().ok()) == Some(uid);
+    fs::read_to_string("/etc/passwd").is_ok_and(|text| text.lines().any(own))
+}
+
+/// 自己或 root 的目录，而且不是谁都能往里写。同组的人可写是很多系统的默认权限，不算。
+pub fn is_ours(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| [0, euid()].contains(&m.uid()) && m.mode() & 0o002 == 0)
+}
+
 /// 移动目录。容器的 overlay 文件系统不允许给底层目录改名，这时改为复制后删除。
 pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(dir) = to.parent() {
@@ -54,7 +84,7 @@ pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
     }
     // 复制完整之后才换成正式名字，中途断电时原目录仍是唯一有效的一份。
     let tmp = sibling(to, "tmp");
-    let copied = Command::new("cp").arg("-a").arg(from).arg(&tmp).stdin(Stdio::null()).stderr(Stdio::null()).status();
+    let copied = tool("cp").arg("-a").arg(from).arg(&tmp).stdin(Stdio::null()).stderr(Stdio::null()).status();
     if !copied.is_ok_and(|s| s.success()) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(io::Error::other(format!("无法复制到 {}", to.display())));
@@ -72,6 +102,62 @@ pub fn mtime(path: &Path) -> Option<i64> {
 pub fn set_mtime(path: &Path, secs: u64) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+}
+
+/// 写一个只有自己能读的文件，从建出来那一刻起就是。
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    io::Write::write_all(&mut file, text.as_bytes())
+}
+
+/// 猜不出来的一串字符，32 个十六进制数字。
+pub fn random() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 本机这条连接的另一头是哪个用户。查不到时返回 None。
+pub fn peer_uid(server: SocketAddr, client: SocketAddr) -> Option<u32> {
+    // 内核把地址写成十六进制，IPv4 的字节是倒着的；双栈程序的连接记在 tcp6 里，只有末尾这一段一样。
+    let shown = |a: SocketAddr| match a {
+        SocketAddr::V4(a) => format!("{:08X}:{:04X}", u32::from_le_bytes(a.ip().octets()), a.port()),
+        SocketAddr::V6(a) => format!("?:{:04X}", a.port()),
+    };
+    let (server, client) = (shown(server), shown(client));
+    let tables = ["/proc/net/tcp", "/proc/net/tcp6"].map(|p| fs::read_to_string(p).unwrap_or_default());
+    tables.iter().flat_map(|t| t.lines()).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        (f.get(1)?.ends_with(&client) && f.get(2)?.ends_with(&server)).then(|| f.get(7)?.parse().ok())?
+    })
+}
+
+/// 用户眼前有没有桌面，能直接弹出浏览器。
+pub fn has_desktop() -> bool {
+    in_wsl() || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| env(v).is_some())
+}
+
+/// 用浏览器打开网址。VS Code 的远程终端会设好 `BROWSER`，页面开在用户自己的电脑上。
+pub fn browse(url: &str) -> bool {
+    let set = env("BROWSER").map(|b| b.to_string_lossy().into_owned());
+    let named = set.iter().flat_map(|b| b.split(':')).map(|b| vec![b.to_owned()]);
+    let desktop: &[&[&str]] = if in_wsl() {
+        &[&["wslview"], &["explorer.exe"]]
+    } else if has_desktop() {
+        &[&["xdg-open"], &["gio", "open"]]
+    } else {
+        &[]
+    };
+    let desktop = desktop.iter().map(|cmd| cmd.iter().map(|s| (*s).to_owned()).collect());
+    named.chain(desktop).any(|cmd| {
+        let exe = if cmd[0].starts_with('/') { Command::new(&cmd[0]) } else { tool(&cmd[0]) };
+        let mut cmd =
+            { exe }.args(&cmd[1..]).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        // 有的会一直跟着浏览器运行，不等它结束；启动就失败的，换下一个。
+        std::thread::sleep(Duration::from_millis(300));
+        cmd.as_mut().is_ok_and(|child| child.try_wait().is_ok_and(|done| done.is_none_or(|s| s.success())))
+    })
 }
 
 /// 用目标程序替换当前进程；只有失败时才会返回。
@@ -402,6 +488,9 @@ pub fn scratch() -> Option<&'static Path> {
     BASE.get_or_init(|| places().into_iter().find(writable)).as_deref()
 }
 
+/// 临时目录的用途，写在名字里。`sweep` 只认这几个。
+const TAGS: &[&str] = &["probe", "ssh", "relay", "syntax", "run"];
+
 /// 新建一个只有自己能读的临时目录：里面会放环境变量，可能含有令牌。
 ///
 /// 目录已存在就换个名字，绝不复用，防止别人抢先建好同名目录。
@@ -419,16 +508,21 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     }
 }
 
-/// 清掉以前被强制结束时留下的临时目录，里面有环境变量的副本。
+/// 是不是 `temp_dir` 起的名字：`codamend-用途-进程号-序号`。
+fn is_scratch(name: &OsStr) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let parts = name.to_str().map(|name| name.split('-').collect::<Vec<_>>()).unwrap_or_default();
+    matches!(parts[..], ["codamend", tag, pid, n] if TAGS.contains(&tag) && number(pid) && number(n))
+}
+
+/// 清掉以前被强制结束时留下的临时目录，里面有环境变量的副本。用户自己放在这里的，名字再像也不能碰。
 pub fn sweep() {
     let Some(base) = scratch() else { return };
     for entry in fs::read_dir(base).into_iter().flatten().flatten() {
         // 别的容器可能共用这个目录，那里的进程在这边看不到，所以只清旧的。
         let old = |m: fs::Metadata| m.modified().ok()?.elapsed().ok().map(|age| age > Duration::from_secs(3600));
         let ours = |m: &fs::Metadata| m.is_dir() && m.uid() == euid();
-        if entry.file_name().as_bytes().starts_with(b"codamend-")
-            && entry.metadata().ok().filter(ours).and_then(old) == Some(true)
-        {
+        if is_scratch(&entry.file_name()) && entry.metadata().ok().filter(ours).and_then(old) == Some(true) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -551,10 +645,36 @@ pub fn home_dir() -> Option<PathBuf> {
     from_env.or_else(|| account().map(|(home, _)| home).filter(|p| p.is_absolute()))
 }
 
+/// 现在的时间，1970 年以来的秒数。
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// 读别人写的小文件：锁文件、包的说明。磁盘上什么都可能有，管道会让人永远等下去，几个 GB 的会占满内存。
+pub fn read_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 64 << 20 { None } else { fs::read(path).ok() }
+}
+
+/// 同上，不是 UTF-8 的不要，开头的 BOM 去掉。
+pub fn read_text(path: &Path) -> Option<String> {
+    let text = String::from_utf8(read_file(path)?).ok()?;
+    Some(text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text))
+}
+
 /// 解开路径里的符号链接；还不存在的部分原样保留。
 pub fn real_path(path: &Path) -> PathBuf {
     let base = path.ancestors().find_map(|dir| Some((fs::canonicalize(dir).ok()?, path.strip_prefix(dir).ok()?)));
     base.map_or_else(|| path.to_owned(), |(real, rest)| real.components().chain(rest.components()).collect())
+}
+
+/// 别人写在文件里的一个位置，已经解开链接。不是完整写法的不要：`/proc/self/cwd` 谁来读就是谁所在的目录，
+/// 压缩包里这样写，解压到哪里都对得上。
+pub fn noted_path(text: &str) -> Option<PathBuf> {
+    let path = Path::new(text.trim());
+    let whole = path.is_absolute() && !path.components().any(|part| part == std::path::Component::ParentDir);
+    let fixed = !["/proc", "/dev"].iter().any(|dir| path.starts_with(dir));
+    (whole && fixed).then(|| real_path(path))
 }
 
 /// 路径属于本机哪个其他用户；`home_only` 时只看是否位于他的家目录里。
@@ -707,7 +827,7 @@ pub fn is_musl() -> bool {
 
 /// glibc 的版本，如 (2, 17)。musl 系统没有。
 pub fn glibc() -> Option<(u64, u64)> {
-    let out = capture(Command::new("getconf").arg("GNU_LIBC_VERSION")).ok()?;
+    let out = capture(tool("getconf").arg("GNU_LIBC_VERSION")).ok()?;
     let (major, minor) = out.stdout.trim().strip_prefix("glibc ")?.split_once('.')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
@@ -715,6 +835,8 @@ pub fn glibc() -> Option<(u64, u64)> {
 /// 读 ELF 头判断架构；不是 ELF 说明只是脚本垫片，不算真正的运行时。
 pub fn binary_arch(path: &Path) -> Option<String> {
     let mut head = [0u8; 20];
+    // 打开一个管道会永远等下去。
+    fs::metadata(path).ok().filter(|m| m.is_file())?;
     io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
     if &head[..4] != b"\x7fELF" {
         return None;
@@ -732,6 +854,33 @@ pub fn binary_arch(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_noted_path_must_mean_the_same_place_for_everyone() {
+        let dir = fs::canonicalize(temp_dir("noted")).unwrap();
+        fs::create_dir_all(dir.join("real")).unwrap();
+        symlink(dir.join("real"), dir.join("link")).unwrap();
+        let text = |name: &str| format!("  {}/{name}\n", dir.display());
+        assert_eq!(noted_path(&text("link/.venv")), Some(dir.join("real/.venv")));
+        // 压缩包里的，解压到哪里都对得上的写法。
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(fs::canonicalize("/proc/self/cwd").unwrap(), fs::canonicalize(&cwd).unwrap());
+        for bad in
+            ["/proc/self/cwd", "//proc/self/cwd/x", "/usr/../proc/self/cwd", "/dev/fd/0", "real", "./x", "~/x", ""]
+        {
+            assert_eq!(noted_path(bad), None, "{bad}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_are_opened_to_look_at_their_kind() {
+        let dir = temp_dir("arch");
+        assert!(binary_arch(&std::env::current_exe().unwrap()).is_some());
+        assert!(Command::new("mkfifo").arg(dir.join("node")).status().unwrap().success());
+        assert_eq!(binary_arch(&dir.join("node")), None, "打开一个管道会永远等下去");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn write_file_follows_links_and_keeps_mode() {
@@ -792,6 +941,27 @@ mod tests {
     }
 
     #[test]
+    fn only_its_own_leftovers_are_swept_away() {
+        for tag in TAGS {
+            let dir = temp_dir(tag);
+            assert!(is_scratch(dir.file_name().unwrap()), "{tag}");
+            fs::remove_dir(dir).unwrap();
+        }
+        for name in ["codamend-src", "codamend-0.2.0", "codamend-run", "codamend-run-1", "codamend-run-1-2-3"] {
+            assert!(!is_scratch(OsStr::new(name)), "{name}");
+        }
+        assert!(!is_scratch(OsStr::new("codamend-demo-12-3")) && !is_scratch(OsStr::new("codamend-run-a-3")));
+    }
+
+    #[test]
+    fn helpers_never_come_from_the_current_directory() {
+        let dirs: Vec<PathBuf> = path_dirs("./bin:/usr/bin::bin:/opt/x").collect();
+        assert_eq!(dirs, [PathBuf::from("/usr/bin"), "/opt/x".into()]);
+        assert!(Path::new(tool("sh").get_program()).is_absolute());
+        assert!(capture(&mut tool("no-such-tool")).is_err());
+    }
+
+    #[test]
     fn locks_wait_for_others_but_never_for_an_ancestor() {
         let dir = temp_dir("lock");
         let path = dir.join("lock");
@@ -809,6 +979,17 @@ mod tests {
         });
         assert!(waiting);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_local_connection_tells_whose_it_is() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (accepted, peer) = server.accept().unwrap();
+        assert_eq!(peer_uid(accepted.local_addr().unwrap(), peer), Some(euid()));
+        assert_eq!(peer_uid(accepted.local_addr().unwrap(), "127.0.0.1:1".parse().unwrap()), None);
+        drop(client);
+        assert_ne!(random().unwrap(), random().unwrap());
     }
 
     #[test]

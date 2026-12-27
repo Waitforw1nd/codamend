@@ -10,12 +10,15 @@ use std::{
 };
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     doctor::{self, Facts},
     journal::{Journal, Record, Status, Step},
     model::{Install, OwnerKind, Runtime},
-    owner, project,
+    owner, pkgs,
+    probe::Vars,
+    project,
     refs::{self, Refs},
     resolve,
     state::Ctx,
@@ -103,7 +106,9 @@ impl Used {
 }
 
 /// 同一运行时、版本、架构和发行方的多份安装，保留最稳定的一份。
-pub fn duplicates(ctx: &Ctx, installs: &[Install], used: &Used) -> Vec<Duplicate> {
+///
+/// `deep` 时逐个文件比内容，动手合并之前必须这样；只是列出来给人看时不必，机械硬盘上要读几分钟。
+pub fn duplicates(ctx: &Ctx, installs: &[Install], used: &Used, deep: bool) -> Vec<Duplicate> {
     let mut groups: BTreeMap<String, Vec<&Install>> = BTreeMap::new();
     for i in installs.iter().filter(|i| i.exclusive() && i.version.nums != [0]) {
         let flavor = i.flavor.as_deref().unwrap_or_default();
@@ -128,21 +133,22 @@ pub fn duplicates(ctx: &Ctx, installs: &[Install], used: &Used) -> Vec<Duplicate
         ];
         // 临时位置的副本用得再多也不可靠，不能因为它在用就留它。
         let busy = i.owner.adoptable() && used.who(i).is_some();
-        (!default, !busy, order.iter().position(|k| *k == i.owner.kind))
+        // 没有运行过的，说不准能不能用。
+        (!i.health.usable(), !default, !busy, order.iter().position(|k| *k == i.owner.kind))
     };
     let mut out = Vec::new();
     for mut group in groups.into_values().filter(|g| g.len() > 1) {
         group.sort_by_key(|i| rank(i));
         let keep = group[0];
         for i in &group[1..] {
-            let action = judge(ctx, i, keep, installs, used);
+            let action = judge(ctx, i, keep, installs, used, deep);
             out.push(Duplicate { install: (*i).clone(), keep: keep.clone(), action });
         }
     }
     out
 }
 
-fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Used) -> Action {
+fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Used, deep: bool) -> Action {
     let name = &i.owner.name;
     match i.owner.kind {
         OwnerKind::Bundled => return Action::Keep(format!("{name}，删掉会弄坏那个应用")),
@@ -174,7 +180,7 @@ fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Us
         let place = ctx.show(&keep.root);
         return Action::Keep(format!("别的账户和系统服务也可能在用它，而它们进不去保留的那份（{place}）"));
     }
-    if let Some(why) = difference(i, keep) {
+    if let Some(why) = difference(i, keep, deep) {
         return Action::Keep(why);
     }
     if in_use(&i.root) {
@@ -237,35 +243,7 @@ pub fn projects(ctx: &Ctx, facts: &Facts, gone: &Install) -> Vec<String> {
 
 /// 用户装进这份运行时里的包，形如 `cowsay@1.6.0`，不含自带的。
 pub fn packages(i: &Install) -> BTreeSet<String> {
-    let names = |dir: &Path| -> Vec<String> {
-        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.filter_map(|e| e.file_name().into_string().ok()).filter(|n| !n.starts_with('.')).collect()
-    };
-    match i.runtime {
-        Runtime::Node => {
-            let dir = i.root.join("lib/node_modules");
-            // `@scope` 下面还有一层才是包。
-            let scoped = |n: String| match n.starts_with('@') {
-                true => names(&dir.join(&n)).into_iter().map(|p| format!("{n}/{p}")).collect(),
-                false => vec![n],
-            };
-            let list = names(&dir).into_iter().flat_map(scoped).filter(|n| n != "npm" && n != "corepack");
-            list.map(|n| {
-                let text = fs::read_to_string(dir.join(&n).join("package.json")).unwrap_or_default();
-                let doc: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                doc["version"].as_str().map_or(n.clone(), |v| format!("{n}@{v}"))
-            })
-            .collect()
-        }
-        Runtime::Python => {
-            let site = format!("lib/python{}/site-packages", i.version.line_text(Runtime::Python));
-            let info =
-                |n: String| Some(n.strip_suffix(".dist-info").or(n.strip_suffix(".egg-info"))?.replacen('-', "@", 1));
-            let own = |n: &String| ["pip", "setuptools", "wheel"].contains(&n.split('@').next().unwrap_or_default());
-            names(&i.root.join(site)).into_iter().filter_map(info).filter(|n| !own(n)).collect()
-        }
-        _ => BTreeSet::new(),
-    }
+    pkgs::global(i).into_iter().map(|p| format!("{}@{}", p.name, p.version)).collect()
 }
 
 /// 目录里的全部文件：相对路径和属性。有一处读不了就报错，看不全就不能断定两份相同。
@@ -291,7 +269,7 @@ fn files(root: &Path) -> io::Result<BTreeMap<PathBuf, fs::Metadata>> {
 /// 合并之后会丢掉的东西：副本里有、而保留的那份没有或不一样的。
 ///
 /// 除了装进去的包，还可能有内网证书、改过的配置，甚至是解压到同一个目录的其他程序。
-fn difference(i: &Install, keep: &Install) -> Option<String> {
+fn difference(i: &Install, keep: &Install, deep: bool) -> Option<String> {
     let extra: Vec<String> = packages(i).difference(&packages(keep)).cloned().collect();
     if !extra.is_empty() {
         return Some(format!("里面有另一份没有的内容：{}", extra.join("、")));
@@ -304,20 +282,25 @@ fn difference(i: &Install, keep: &Install) -> Option<String> {
     if !extra.is_empty() {
         return Some(format!("里面有另一份没有的内容：{}", list(extra)));
     }
-    let changed =
-        |(p, meta): &(&PathBuf, &fs::Metadata)| !same_file(&i.root.join(p), meta, &keep.root.join(p), &theirs[*p]);
-    let changed: Vec<_> = ours.iter().filter(changed).map(|(p, _)| p).take(3).collect();
+    let same = |p: &Path, meta| same_file(&i.root.join(p), meta, &keep.root.join(p), &theirs[p], deep);
+    let changed: Vec<_> = ours.iter().filter(|(p, meta)| !same(p, meta)).map(|(p, _)| p).take(3).collect();
     (!changed.is_empty()).then(|| format!("有些文件和另一份不一样，可能是改过的配置：{}", list(changed)))
 }
 
-/// 两个文件是否相同。大小和修改时间都一样就不必读内容：解压同一个压缩包得到的就是这样。
-fn same_file(a: &Path, a_meta: &fs::Metadata, b: &Path, b_meta: &fs::Metadata) -> bool {
+/// 两个文件是否相同。
+///
+/// 大小和修改时间都一样的，多半是解压同一个压缩包得到的，但不能就此认定：有的压缩包把所有文件的时间写成同一天，
+/// 改过一个字的配置也看不出来。`deep` 时一律读内容。
+fn same_file(a: &Path, a_meta: &fs::Metadata, b: &Path, b_meta: &fs::Metadata, deep: bool) -> bool {
     if a_meta.is_symlink() || b_meta.is_symlink() {
         return fs::read_link(a).ok() == fs::read_link(b).ok();
     }
     let brief = |path: &Path, m: &fs::Metadata| (m.is_file(), sys::is_executable(path), m.len());
+    let one = || sys::file_id(a).is_some_and(|id| sys::file_id(b) == Some(id));
     let same_time = a_meta.modified().is_ok_and(|t| b_meta.modified().is_ok_and(|other| other == t));
-    a_meta.is_file() && brief(a, a_meta) == brief(b, b_meta) && (same_time || same_bytes(a, b).unwrap_or(false))
+    a_meta.is_file()
+        && brief(a, a_meta) == brief(b, b_meta)
+        && (one() || same_time && !deep || same_bytes(a, b).unwrap_or(false))
 }
 
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
@@ -395,39 +378,108 @@ pub fn quarantined(ctx: &Ctx) -> Result<Vec<(PathBuf, u64)>> {
     Ok(dirs.filter(|d| d.is_dir()).map(|d| (d.clone(), walk::size(&d))).collect())
 }
 
-/// (相对家目录的路径, 用途, 清理办法)。只报告不代劳。
-const CACHES: &[(&str, &str, &str)] = &[
-    (".npm/_cacache", "npm 下载缓存", "npm cache clean --force"),
-    (".cache/pip", "pip 下载缓存", "pip cache purge"),
-    (".cache/uv", "uv 缓存", "uv cache prune"),
-    (".cache/yarn", "Yarn 缓存", "yarn cache clean"),
-    (".local/share/pnpm/store", "pnpm 仓库", "pnpm store prune"),
-    (".cache/go-build", "Go 编译缓存", "go clean -cache"),
-    ("go/pkg/mod", "Go 模块缓存", "go clean -modcache"),
-    (".gradle/caches", "Gradle 缓存", "rm -rf ~/.gradle/caches"),
-    // 里面混着 mvn install 装进去的本地包，那些下载不回来，不能建议整个删掉。
-    (".m2/repository", "Maven 本地仓库", "其中自己 mvn install 的包无法重新下载，只删确定不要的"),
-    (".nvm/.cache", "nvm 下载缓存", "nvm cache clear"),
-    (".cache/node-gyp", "node-gyp 头文件", "rm -rf ~/.cache/node-gyp"),
-    ("miniforge3/pkgs", "conda 包缓存", "conda clean --all"),
-    ("miniconda3/pkgs", "conda 包缓存", "conda clean --all"),
-    ("anaconda3/pkgs", "conda 包缓存", "conda clean --all"),
+/// 一块缓存怎么清。
+enum Purge {
+    /// 都能重新下载或编译出来，直接删掉就行。工具自己的清理命令清的是它现在的设置指着的地方，
+    /// 有时还要看在哪个目录里运行，不一定是列出来的这一块。
+    Remove,
+    /// 里面的文件设成了只读，要先放开。
+    Unlock,
+    /// 要由那个工具来判断哪些还有用。后面是把缓存换到别处的变量：换走之后，留在这里的就没人用了。
+    Tool(&'static str, &'static str),
+    /// 环境里的文件可能是链接到这里的，那个工具不在了，也不能直接删。
+    Linked(&'static str),
+    /// 说不准，由人来判断。
+    Ask(&'static str),
+}
+
+/// (相对家目录的路径, 用途, 怎么清)。
+const CACHES: &[(&str, &str, Purge)] = &[
+    (".npm/_cacache", "npm 下载缓存", Purge::Remove),
+    (".cache/pip", "pip 下载缓存", Purge::Remove),
+    (".cache/uv", "uv 缓存", Purge::Tool("uv cache prune", "UV_CACHE_DIR")),
+    (".cache/yarn", "Yarn 缓存", Purge::Remove),
+    (".bun/install/cache", "Bun 下载缓存", Purge::Remove),
+    (".local/share/pnpm/store", "pnpm 仓库", Purge::Linked("pnpm store prune")),
+    (".cache/go-build", "Go 编译缓存", Purge::Remove),
+    ("go/pkg/mod", "Go 模块缓存", Purge::Unlock),
+    (".gradle/caches", "Gradle 缓存", Purge::Remove),
+    (
+        ".m2/repository",
+        "Maven 本地仓库",
+        // 里面混着 mvn install 装进去的本地包，那些下载不回来。
+        Purge::Ask("其中自己 mvn install 的包无法重新下载，只删确定不要的"),
+    ),
+    (".nvm/.cache", "nvm 下载缓存", Purge::Remove),
+    (".cache/node-gyp", "node-gyp 头文件", Purge::Remove),
+    ("miniforge3/pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+    ("miniconda3/pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+    ("anaconda3/pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
 ];
 
-pub fn caches(ctx: &Ctx, used: &Used) -> Vec<(PathBuf, &'static str, String, u64)> {
-    // Go 会把自动下载的工具链放进模块缓存，它可能正是用户在用的那份。
-    let how = |dir: &Path, cmd: &str| match used.by.iter().find(|(exe, _)| exe.starts_with(dir)) {
-        Some((_, who)) => format!("先别清空：{} 正在用里面的程序", who.join("、")),
-        None => cmd.to_owned(),
+/// 清理一块缓存的命令，照抄就能用；不能放心照抄的，返回该怎么办。
+///
+/// `call` 告诉我们一个工具现在怎么运行，`link` 是这个目录本身是个链接：删掉链接腾不出地方。
+fn purge(
+    dir: &str,
+    how: &Purge,
+    link: bool,
+    env: &Vars,
+    call: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let (inner, all) = if link { ("/.", "/*") } else { ("", "") };
+    let remove = format!("rm -rf ~/{dir}{all}");
+    let by = |cmd: &str| {
+        let (tool, rest) = cmd.split_once(' ')?;
+        Some(format!("{} {rest}", call(tool)?))
     };
-    let mut out: Vec<_> = CACHES
-        .iter()
-        .map(|(dir, name, cmd)| (ctx.home.join(dir), *name, *cmd))
-        .filter(|(dir, ..)| dir.is_dir())
-        .map(|(dir, name, cmd)| (dir.clone(), name, how(&dir, cmd), walk::size(&dir)))
-        .filter(|(.., size)| *size > 50 << 20)
-        .collect();
-    out.sort_by_key(|(.., size)| std::cmp::Reverse(*size));
+    match how {
+        Purge::Remove => Ok(remove),
+        Purge::Unlock => Ok(format!("chmod -R u+w ~/{dir}{inner} && {remove}")),
+        Purge::Tool(cmd, moved) => Ok(by(cmd).filter(|_| !env.contains_key(*moved)).unwrap_or(remove)),
+        Purge::Linked(cmd) => by(cmd).ok_or_else(|| {
+            let tool = cmd.split(' ').next().unwrap_or_default();
+            format!("找不到 {tool} 了。已经装好的包可能还链接着这里的文件，先确认没有人在用")
+        }),
+        Purge::Ask(why) => Err((*why).to_owned()),
+    }
+}
+
+/// 一块可以清掉的缓存。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Cache {
+    pub dir: PathBuf,
+    pub name: String,
+    pub fix: String,
+    /// `fix` 是可以照抄的命令，不是一句说明。
+    pub safe: bool,
+    pub size: u64,
+}
+
+/// 清理这个目录的命令。
+pub fn command(ctx: &Ctx, dir: &Path, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let (place, _, how) = CACHES.iter().find(|(place, ..)| ctx.home.join(place) == dir)?;
+    purge(place, how, dir.is_symlink(), env, call).ok()
+}
+
+/// 家目录里的大块缓存。`env` 是用户终端里的环境变量。
+pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> Vec<Cache> {
+    let cache = |(place, name, how): &(&str, &str, Purge)| {
+        let dir = ctx.home.join(place);
+        // 家目录里的一段常常是链接，链到更大的盘上。
+        let real = fs::canonicalize(&dir).ok().filter(|real| real.is_dir())?;
+        // Go 会把自动下载的工具链放进模块缓存，它可能正是用户在用的那份。
+        let user = used.by.iter().find(|(exe, _)| exe.starts_with(&dir) || exe.starts_with(&real));
+        let (fix, safe) = match (user, purge(place, how, dir.is_symlink(), env, call)) {
+            (Some((_, who)), _) => (format!("先别清空：{} 正在用里面的程序", who.join("、")), false),
+            (None, Ok(cmd)) => (cmd, true),
+            (None, Err(why)) => (why, false),
+        };
+        // 项目里还链接着的文件，清掉缓存也腾不出地方。
+        Some(Cache { name: (*name).into(), fix, safe, size: pkgs::weigh(&real).own, dir })
+    };
+    let mut out: Vec<Cache> = CACHES.iter().filter_map(cache).filter(|c| c.size > 50 << 20).collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.size));
     out
 }
 
@@ -452,12 +504,13 @@ mod tests {
     fn only_copies_without_anything_extra_can_be_merged() {
         let dir = sys::temp_dir("dup");
         let (copy, keep) = (node(dir.join("copy")), node(dir.join("keep")));
-        assert_eq!(difference(&copy, &keep), None);
-        let says = |part: &str| assert!(difference(&copy, &keep).is_some_and(|d| d.ends_with(part)), "应当提到 {part}");
+        assert_eq!(difference(&copy, &keep, true), None);
+        let says =
+            |part: &str| assert!(difference(&copy, &keep, true).is_some_and(|d| d.ends_with(part)), "应当提到 {part}");
         // 同一个 @scope 下的不同包、同一个包的不同版本，都算另有内容。
         put(&keep.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.0.0"}"#);
         put(&copy.root, "lib/node_modules/@a/x/package.json", r#"{"version":"1.0.0"}"#);
-        assert_eq!(difference(&copy, &keep), None);
+        assert_eq!(difference(&copy, &keep, true), None);
         put(&copy.root, "lib/node_modules/@a/y/package.json", r#"{"version":"2.0.0"}"#);
         says("@a/y@2.0.0");
         fs::remove_dir_all(copy.root.join("lib/node_modules/@a/y")).unwrap();
@@ -475,8 +528,57 @@ mod tests {
         says("etc/npmrc");
         put(&keep.root, "etc/npmrc", "registry=a");
         sys::set_mtime(&keep.root.join("etc/npmrc"), 1);
-        assert_eq!(difference(&copy, &keep), None, "内容相同，只是时间不同");
+        assert_eq!(difference(&copy, &keep, true), None, "内容相同，只是时间不同");
+        // 时间、长度都一样，内容不一样：压缩包里的时间常常统一写成同一天。
+        put(&copy.root, "etc/npmrc", "registry=c");
+        sys::set_mtime(&copy.root.join("etc/npmrc"), 1);
+        assert_eq!(difference(&copy, &keep, false), None, "只是列出来看，不读内容");
+        says("etc/npmrc");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cache_commands_clean_exactly_what_is_listed() {
+        let here = |tool: &str| Some(if tool == "uv" { "~/.local/bin/uv".to_owned() } else { tool.to_owned() });
+        let gone = |_: &str| None;
+        let (plain, moved) = (Vars::new(), Vars::from([("UV_CACHE_DIR".to_owned(), "/data/uv".to_owned())]));
+        for (dir, _, how) in CACHES {
+            for (link, end) in [(false, ""), (true, "/*")] {
+                for text in [purge(dir, how, link, &plain, &here), purge(dir, how, link, &moved, &gone)] {
+                    let Ok(text) = text else { continue };
+                    // 直接删的只能是这块缓存自己；它是个链接时，删的是里面的东西。
+                    let whole = text.ends_with(&format!("rm -rf ~/{dir}{end}"));
+                    assert!(text.is_ascii() && (!text.contains("rm -rf") || whole), "{text}");
+                }
+            }
+        }
+        let by = |dir: &str, env: &Vars, call: &dyn Fn(&str) -> Option<String>| {
+            let (_, _, how) = CACHES.iter().find(|(place, ..)| *place == dir).unwrap();
+            purge(dir, how, false, env, call)
+        };
+        assert_eq!(by(".cache/uv", &plain, &here).unwrap(), "~/.local/bin/uv cache prune");
+        assert_eq!(by(".cache/uv", &moved, &here).unwrap(), "rm -rf ~/.cache/uv", "它现在清的是别处");
+        assert!(by("go/pkg/mod", &plain, &here).unwrap().starts_with("chmod -R u+w ~/go/pkg/mod && "));
+        for dir in ["miniconda3/pkgs", ".local/share/pnpm/store"] {
+            assert!(by(dir, &plain, &here).is_ok() && by(dir, &plain, &gone).unwrap_err().contains("找不到"));
+        }
+        assert!(by(".m2/repository", &plain, &here).is_err());
+    }
+
+    #[test]
+    fn a_toolchain_in_use_protects_the_cache_it_lives_in() {
+        let home = fs::canonicalize(sys::temp_dir("cache")).unwrap();
+        let ctx = Ctx::at(&home);
+        fs::create_dir_all(home.join("disk/pkg/mod/toolchain")).unwrap();
+        fs::write(home.join("disk/pkg/mod/big"), vec![0; 51 << 20]).unwrap();
+        // ~/go 是个链接，记着的是真实路径。
+        std::os::unix::fs::symlink(home.join("disk"), home.join("go")).unwrap();
+        let look = |used: &Used| caches(&ctx, used, &Vars::new(), &|_| None).remove(0);
+        assert!(look(&Used::default()).safe);
+        let exe = home.join("disk/pkg/mod/toolchain/go");
+        let used = Used { by: BTreeMap::from([(exe, vec!["终端".into()])]), ..Used::default() };
+        assert!(look(&used).fix.contains("先别清空：终端"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -493,10 +595,12 @@ mod tests {
         put(&mine.root, "lib/node_modules/cowsay/package.json", r#"{"version":"1.6.0"}"#);
         let two = [keep.clone(), mine.clone()];
         let nobody = Used::default();
-        let Action::Owner(command, lost) = judge(&ctx, &mine, &keep, &two, &nobody) else { panic!("应当能卸载") };
+        let Action::Owner(command, lost) = judge(&ctx, &mine, &keep, &two, &nobody, true) else {
+            panic!("应当能卸载")
+        };
         assert!(command.ends_with("nvm uninstall 20.1.0'"), "{command}");
         assert_eq!(lost, ["cowsay@1.6.0"]);
-        let kept = |i: &Install, all: &[Install], used: &Used| match judge(&ctx, i, &keep, all, used) {
+        let kept = |i: &Install, all: &[Install], used: &Used| match judge(&ctx, i, &keep, all, used, true) {
             Action::Keep(why) => why,
             _ => panic!("应当保留"),
         };

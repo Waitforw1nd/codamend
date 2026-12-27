@@ -396,6 +396,21 @@ pub fn sourced(text: &str, vars: &BTreeMap<String, String>) -> Vec<PathBuf> {
     files.filter_map(|words| Some(PathBuf::from(expand(words[1], vars)?))).collect()
 }
 
+/// 文本里给各个变量写的值，不管那一句会不会执行。算不出来的跳过。
+pub fn assigned(text: &str, vars: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+    let parts = lines.flat_map(|l| l.split([';', '&', '|', '{', '(']));
+    let pairs = parts.flat_map(|part| {
+        let words: Vec<&str> = part.split_whitespace().take_while(|w| !w.starts_with('#')).collect();
+        // fish 写成 `set -gx NAME 值`。
+        let mut rest = words.iter().skip(1).skip_while(|w| w.starts_with('-'));
+        let fish = (words.first() == Some(&"set")).then(|| Some((*rest.next()?, *rest.next()?))).flatten();
+        words.into_iter().filter_map(|w| w.split_once('=')).chain(fish).collect::<Vec<_>>()
+    });
+    let value = |text: &str| expand(text.trim_matches(['"', '\'']), vars);
+    pairs.filter_map(|(name, text)| Some((name.to_owned(), value(text)?))).collect()
+}
+
 /// 展开 `~`、`$VAR`、`${VAR}`；遇到未知变量或复杂写法返回 None，表示无法判断。
 fn expand(text: &str, vars: &BTreeMap<String, String>) -> Option<String> {
     let mut out = String::new();
@@ -809,6 +824,30 @@ mod tests {
         let vars = BTreeMap::from([("HOME".to_owned(), "/h".to_owned())]);
         let text = "[ -f ~/.a ] && . ~/.a\nif true; then source \"$HOME/.b\"; fi\n. $UNKNOWN/c";
         assert_eq!(sourced(text, &vars), [PathBuf::from("/h/.a"), PathBuf::from("/h/.b")]);
+    }
+
+    #[test]
+    fn finds_what_startup_files_assign_even_if_it_never_runs() {
+        let vars = BTreeMap::from([("HOME".to_owned(), "/h".to_owned())]);
+        let text = "export NVM_DIR=\"$HOME/tools/nvm\"  # nvm
+# export A=/no
+nvm() { unset -f nvm; export B=/data/nvm; . \"$B/nvm.sh\"; nvm \"$@\"; }
+[ -z \"$C\" ] && C='~/c' . ~/x
+set -gx D /fish/d
+set -x E ~/e; set F
+G=$(brew --prefix nvm) H=\"$UNKNOWN/h\"
+GOPATH=/go";
+        let found = assigned(text, &vars);
+        let found: Vec<(&str, &str)> = found.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let want = [
+            ("NVM_DIR", "/h/tools/nvm"),
+            ("B", "/data/nvm"),
+            ("C", "/h/c"),
+            ("D", "/fish/d"),
+            ("E", "/h/e"),
+            ("GOPATH", "/go"),
+        ];
+        assert_eq!(found, want);
     }
 
     #[test]

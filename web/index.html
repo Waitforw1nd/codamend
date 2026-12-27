@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>codamend</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="app.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside class="side">
+      <a class="brand" href="#/" aria-label="codamend，回到总览">
+        <img src="icon.svg" width="28" height="28" alt="" />
+        <span>codamend</span>
+      </a>
+      <nav id="nav" aria-label="主要内容"></nav>
+      <div id="stage" class="stage"></div>
+    </aside>
+    <main>
+      <div class="top">
+        <label class="search">
+          <span id="searchIcon"></span>
+          <input
+            id="search"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="查一个包或命令，看本机有没有"
+            aria-label="查一个包或命令，看本机有没有"
+          />
+          <kbd aria-hidden="true">/</kbd>
+        </label>
+        <div id="tools"></div>
+      </div>
+      <div id="view"></div>
+    </main>
+    <dialog id="dialog"></dialog>
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+    <div id="tip" class="tip" role="tooltip" hidden></div>
+    <noscript>这个页面需要打开 JavaScript。它只和本机的 codamend 通信，不联网。</noscript>
+  </body>
+</html>

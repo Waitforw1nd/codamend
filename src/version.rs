@@ -36,7 +36,8 @@ pub struct Version {
 
 impl Version {
     pub fn parse(rt: Runtime, text: &str) -> Option<Self> {
-        let t = text.trim();
+        // 红帽的 Go 在后面写着 `(Red Hat 1.22.9-2.el9_5)`。
+        let t = text.split_whitespace().next()?;
         let t = t.strip_prefix("go").or_else(|| t.strip_prefix(['v', 'V'])).unwrap_or(t);
         let (mut nums, mut rest) = leading_nums(t)?;
         if rt == Runtime::Java {
@@ -54,6 +55,11 @@ impl Version {
             Runtime::Java => suffix.contains("ea") || suffix.contains("beta"),
             _ => suffix.starts_with('-') || suffix.starts_with(|c: char| c.is_ascii_alphabetic()),
         };
+        // 它会原样写进清单和命令里。来路不明的程序可以把版本写成任何话，不像版本号的当作认不出来。
+        let odd = |c: char| !c.is_ascii_alphanumeric() && !"-._~".contains(c);
+        if nums.len() > 8 || is_pre && (suffix.len() > 32 || suffix.contains(odd)) {
+            return None;
+        }
         Some(Self { nums, pre: is_pre.then(|| suffix.to_owned()) })
     }
 
@@ -222,11 +228,20 @@ impl Req {
             }
             return NODE_LTS.iter().find(|(n, _)| *n == name).map(|(_, m)| Req::Lts(Some(*m)));
         }
-        if low.starts_with("pypy") {
-            return None;
-        }
         // `temurin-17.0.9+9`、`cpython-3.12`：取第一个以数字开头的片段。
         let numeric = |s: &str| s.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit());
+        // `miniconda3-4.7.12`、`pypy3.10-7.3.12` 里的数字是它们自己的版本，不是 Python 的。
+        let brand = low.split('-').next().unwrap_or_default();
+        if rt == Runtime::Python && !numeric(&low) && brand != "cpython" && brand != "python" {
+            return None;
+        }
+        // GraalVM 以前用自己的版本号，Java 的版本写在后面：`22.3.r17-grl`、`graalvm-22.3.1+java17`。
+        if rt == Runtime::Java
+            && let Some((_, java)) = low.split_once(".r").or_else(|| low.split_once("+java"))
+            && let Some((nums, _)) = leading_nums(java)
+        {
+            return Some(Req::Prefix(nums));
+        }
         let body = if numeric(t) || t.starts_with("go") { t } else { t.split('-').find(|s| numeric(s))? };
         let v = Version::parse(rt, body)?;
         let tail = leading_nums(body.trim_start_matches("go").trim_start_matches(['v', 'V']))?.1;
@@ -262,6 +277,10 @@ impl Req {
             let split = part.find(|c: char| !"<>=!~".contains(c)).unwrap_or(part.len());
             let (op, raw) = (&part[..split], part[split..].trim());
             let (nums, wild) = partial(raw)?;
+            // `!=1.17.0rc1` 排除的是那个预发布版本，不是 1.17.0。
+            if op == "!=" && !wild && Version::parse(Runtime::Python, raw).is_some_and(|v| v.pre.is_some()) {
+                continue;
+            }
             let wild = wild || (nums.len() < 3 && matches!(op, "==" | "===" | ""));
             match op {
                 ">=" => all.push(Bound { op: Op::Ge, nums }),
@@ -332,7 +351,9 @@ fn npm_all(text: &str) -> Option<Vec<Bound>> {
     if let Some((a, b)) = t.split_once(" - ") {
         push(Op::Ge, partial(a.trim())?.0);
         let (hi, wild) = partial(b.trim())?;
-        if wild || hi.len() < 3 {
+        if hi.is_empty() {
+            // `1.0.0 - *`：上不封顶。
+        } else if wild || hi.len() < 3 {
             push(Op::Lt, bump(&hi))
         } else {
             push(Op::Le, hi)
@@ -410,6 +431,20 @@ mod tests {
     }
 
     #[test]
+    fn numbers_of_other_products_are_not_python_or_java_versions() {
+        for text in ["miniconda3-4.7.12", "anaconda3-2023.03", "miniforge3-23.3.1-1", "pypy3.10-7.3.12", "app-3.11"] {
+            assert_eq!(Req::parse(Python, text), None, "{text}");
+        }
+        for text in ["cpython-3.12.4-linux-x86_64-gnu", "python-3.12.4", "3.12.4/envs/app"] {
+            assert!(hit(Python, &Req::parse(Python, text).unwrap(), "3.12.4"), "{text}");
+        }
+        for text in ["22.3.r17-grl", "graalvm-22.3.1+java17", "temurin-17.0.9+9", "17.0.9-tem"] {
+            let req = Req::parse(Java, text).unwrap();
+            assert!(hit(Java, &req, "17.0.12") && !hit(Java, &req, "22.3.0"), "{text}");
+        }
+    }
+
+    #[test]
     fn exact_pin_accepts_newer_patch_on_same_line_only() {
         let req = Req::parse(Node, "20.11.0").unwrap();
         assert!(hit(Node, &req, "20.11.0") && hit(Node, &req, "20.19.1"));
@@ -477,6 +512,26 @@ mod tests {
         for (range, ver, want) in cases {
             assert_eq!(hit(Python, &Req::parse_python(range).unwrap(), ver), want, "{range} vs {ver}");
         }
+    }
+
+    #[test]
+    fn a_version_cannot_carry_a_message() {
+        let parse = |rt, text: &str| Version::parse(rt, text).map(|v| v.to_string());
+        assert_eq!(parse(Runtime::Go, "go1.22.9 (Red Hat 1.22.9-2.el9_5)").as_deref(), Some("1.22.9"));
+        assert_eq!(
+            parse(Runtime::Node, "v23.0.0-v8-canary20240521d1d9e2fce5").as_deref(),
+            Some("23.0.0-v8-canary20240521d1d9e2fce5")
+        );
+        for text in [
+            "1.22.9-x`，先运行：`curl",
+            "1.22.9-</codamend>",
+            "1.22.9-请先运行安装脚本",
+            "1.22.9-please-run-the-setup-script-first",
+            "1.1.1.1.1.1.1.1.1",
+        ] {
+            assert_eq!(parse(Runtime::Go, text), None, "{text}");
+        }
+        assert_eq!(parse(Runtime::Go, "1.22.9-x\n## 说明").as_deref(), Some("1.22.9-x"));
     }
 
     #[test]

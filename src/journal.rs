@@ -17,8 +17,8 @@ use crate::{agents, model::Runtime, rc, state, sys};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Step {
-    /// 写文本文件；`before` 为空表示原来不存在。
-    Write { path: PathBuf, before: Option<String>, after: String, why: String },
+    /// 写文本文件；两端为空分别表示原来没有、改后删除。
+    Write { path: PathBuf, before: Option<String>, after: Option<String>, why: String },
     /// 建立、改指或删除符号链接；两端为空分别表示原来没有、改后删除。
     Link { path: PathBuf, before: Option<PathBuf>, after: Option<PathBuf>, why: String },
     /// 改名移动，用于隔离目录。
@@ -147,7 +147,7 @@ impl Step {
 
     fn run(&self) -> io::Result<()> {
         match self {
-            Step::Write { path, after, .. } => put_text(path, Some(after)),
+            Step::Write { path, after, .. } => put_text(path, after.as_deref()),
             Step::Link { path, after, .. } => put_link(path, after.as_deref()),
             Step::Move { from, to, .. } => sys::move_dir(from, to),
         }
@@ -161,7 +161,7 @@ impl Step {
                 // 单独挂载进容器的文件只能原地覆盖，会先清空，还可能断在一个汉字中间。
                 let cut = |now: Vec<u8>| {
                     let part = |t: &String| t.len() > now.len() && t.as_bytes().starts_with(&now);
-                    before.as_ref().is_none_or(|b| b.as_bytes() != now) && before.iter().chain([after]).any(part)
+                    before.as_ref().is_none_or(|b| b.as_bytes() != now) && before.iter().chain(after).any(part)
                 };
                 if half && fs::read(p).is_ok_and(cut) {
                     put_text(p, before.as_deref())?;
@@ -170,12 +170,16 @@ impl Step {
                 let now = read_text(p)?;
                 if now == *before {
                     Outcome::Untouched
-                } else if now.as_ref() == Some(after) {
+                } else if now == *after {
                     put_text(p, before.as_deref())?;
                     Outcome::Restored
                 } else if let Some(clean) = now.as_ref().and_then(|now| take_back(before.as_deref(), after, now)) {
                     if now.as_ref() == Some(&clean) {
                         Outcome::Untouched
+                    } else if clean == before.as_deref().unwrap_or_default() {
+                        // 后来的改动都是我们自己做的，拿掉就和原来一样了。原来没有这个文件，也不留个空的。
+                        put_text(p, before.as_deref())?;
+                        Outcome::Restored
                     } else {
                         put_text(p, Some(&clean))?;
                         Outcome::Merged
@@ -229,11 +233,22 @@ fn remains(part: &Path, whole: &Path) -> bool {
 }
 
 /// 用户或安装程序后来又改过的文件，不能拿旧内容盖掉，只退回我们那次写的。认不出哪些是我们写的，返回 None。
-fn take_back(before: Option<&str>, after: &str, now: &str) -> Option<String> {
+fn take_back(before: Option<&str>, after: &Option<String>, now: &str) -> Option<String> {
+    let after = after.as_deref()?;
     if rc::attached(after) {
         Some(rc::take_back(before, after, now))
+    } else if agents::written(after) {
+        agents::take_back(before, now)
     } else {
-        agents::written(after).then(|| agents::take_back(before, now))
+        None
+    }
+}
+
+/// 记录的先后。同一时刻的第二笔起，编号后面带着序号，按字面比会排到第一笔前面，撤销时就先退了旧的。
+fn order(id: &str) -> (&str, u32) {
+    match id.rsplit_once('-') {
+        Some((time, n)) if time.contains('-') => (time, n.parse().unwrap_or(0)),
+        _ => (id, 1),
     }
 }
 
@@ -266,17 +281,22 @@ impl Journal {
         Ok(())
     }
 
-    /// 从旧到新。
-    pub fn list(&self) -> Result<Vec<Record>> {
+    /// 已有的编号，从旧到新。
+    fn ids(&self) -> Result<Vec<String>> {
         let dir = match fs::read_dir(&self.dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             dir => dir?,
         };
-        let mut files: Vec<_> =
-            dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-        files.sort();
+        let names = dir.flatten().filter_map(|e| e.file_name().into_string().ok());
+        let mut ids: Vec<_> = names.filter_map(|name| Some(name.strip_suffix(".json")?.to_owned())).collect();
+        ids.sort_by(|a, b| order(a).cmp(&order(b)));
+        Ok(ids)
+    }
+
+    /// 从旧到新。
+    pub fn list(&self) -> Result<Vec<Record>> {
         let remedy = "这次改动没法再自动撤销了；把它移到别处，其余的照常可用";
-        files.iter().filter_map(|p| state::read_json(p, remedy).transpose()).collect()
+        self.ids()?.iter().filter_map(|id| state::read_json(&self.file(id), remedy).transpose()).collect()
     }
 
     /// 做到一半就停了的那一笔。
@@ -308,13 +328,12 @@ impl Journal {
         fs::create_dir_all(&self.dir)?;
         // 启动脚本里可能写着令牌，记录里有它们的副本，不能让别的用户读到。
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
-        let mut id = sys::stamp();
-        for n in 2.. {
-            if !self.file(&id).exists() {
-                break;
-            }
-            id = format!("{}-{n}", sys::stamp());
-        }
+        // 撤销靠编号分先后，新的一定要排在最后。一秒里可能有好几笔；换了时区、调过时钟，时间还会倒着走。
+        let now = sys::stamp();
+        let id = match self.ids()?.last().map(|id| order(id)) {
+            Some((time, n)) if time >= now.as_str() => format!("{time}-{}", n + 1),
+            _ => now,
+        };
         let record = Record { id, title: title.to_owned(), status: Status::Applying, steps, defaults };
         self.save(&record)?;
         // 磁盘可能恰好在中途写满，而还原和收尾也要写文件。先占住一块，到时候让出来。
@@ -422,7 +441,7 @@ mod tests {
         journal.undo(record, half).unwrap()
     }
     fn write(path: PathBuf, before: Option<&str>, after: &str) -> Step {
-        Step::Write { path, before: before.map(Into::into), after: after.into(), why: String::new() }
+        Step::Write { path, before: before.map(Into::into), after: Some(after.into()), why: String::new() }
     }
 
     #[test]
@@ -619,6 +638,35 @@ mod tests {
         assert!(matches!(undo(&j, &mut rec)[0].1, Outcome::Restored));
         assert!(["bin/node", "lib/a", "lib/b"].iter().all(|n| fs::read_to_string(from.join(n)).unwrap() == *n));
         assert_eq!(fs::read_dir(dir.join("away")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 撤销要倒着退，所以先后一步都不能错。
+    #[test]
+    fn records_keep_their_order_within_a_second_and_when_the_clock_goes_back() {
+        let (dir, j) = setup("order");
+        let titles = || j.list().unwrap().into_iter().map(|r| r.title).collect::<Vec<_>>();
+        let all: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+        for title in &all {
+            j.apply(title, vec![]).unwrap();
+        }
+        assert_eq!(titles(), all);
+        // 旧版在同一秒里记的，也是这样编号的。
+        let old = |id: &str| Record {
+            id: id.into(),
+            title: id.into(),
+            status: Status::Done,
+            steps: vec![],
+            defaults: Swaps::new(),
+        };
+        for id in ["29990101-000000-2", "29990101-000000-10", "29990101-000000"] {
+            j.save(&old(id)).unwrap();
+        }
+        // 那时的时钟比现在快。
+        j.apply("后来的", vec![]).unwrap();
+        j.apply("最后的", vec![]).unwrap();
+        let want = ["29990101-000000", "29990101-000000-2", "29990101-000000-10", "后来的", "最后的"];
+        assert_eq!(titles()[12..], want);
         fs::remove_dir_all(dir).unwrap();
     }
 

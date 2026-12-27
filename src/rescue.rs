@@ -105,6 +105,10 @@ pub struct Plan {
     pub edits: Vec<Edit>,
     pub venvs: Vec<(Venv, Install)>,
     pub links: Vec<Step>,
+    /// 以前登记过、照现在的规则不该登记，但本机只剩它能用的。
+    pub kept: Vec<Install>,
+    /// 以前登记过、照现在的规则不该登记的，见 `Ctx::doubts`。
+    pub dropped: Vec<Install>,
     /// 用户自己解压、但没放进 PATH 的安装。没运行过，要由用户确认来源。
     pub unknown: Vec<Install>,
     /// 首次接管后，会按自己的声明换用非默认版本的项目：(声明文件, 将用的安装)。
@@ -125,7 +129,9 @@ impl Plan {
 }
 
 pub fn plan(ctx: &Ctx, facts: &Facts, opts: &Options) -> Result<Plan> {
-    let adopt: Vec<Install> = facts.scan.installs.iter().filter(|i| i.eligible()).cloned().collect();
+    let mut adopt: Vec<Install> = facts.scan.installs.iter().filter(|i| i.eligible()).cloned().collect();
+    let mut dropped: Vec<Install> = ctx.doubts(&facts.scan.installs).into_iter().cloned().collect();
+    let mut kept = Vec::new();
     let mut defaults = Vec::new();
     let mut left = Vec::new();
     for rt in Runtime::ALL {
@@ -137,6 +143,15 @@ pub fn plan(ctx: &Ctx, facts: &Facts, opts: &Options) -> Result<Plan> {
                 faced(facts).any(|(_, i)| facts.hits[i].get(&rt).is_some_and(|h| h.exe.as_ref() == Some(&install.exe)));
             let twin = adopt.iter().find(|i| !busy && i.exe != install.exe && i.spec() == install.spec());
             defaults.push(Chosen { runtime: rt, twin: twin.map(|i| i.root.clone()), install, why });
+        } else if let Some(at) =
+            dropped.iter().position(|i| facts.attached && ctx.default_of(rt).is_some_and(|d| d.exe == i.exe))
+        {
+            // 只剩它了。不接着用，命令就没了；方案里写明，执行就算点过头。
+            let install = dropped.remove(at);
+            adopt.push(install.clone());
+            kept.push(install.clone());
+            let why = "在一个项目里，但本机没有别的能用，先照旧".into();
+            defaults.push(Chosen { runtime: rt, install, why, twin: None });
         }
     }
     if defaults.is_empty() {
@@ -174,7 +189,7 @@ pub fn plan(ctx: &Ctx, facts: &Facts, opts: &Options) -> Result<Plan> {
                 step: Step::Write {
                     path: file.path.clone(),
                     before: file.text.clone(),
-                    after,
+                    after: Some(after),
                     why: "接入垫片并停用失效的行".into(),
                 },
             });
@@ -210,7 +225,22 @@ pub fn plan(ctx: &Ctx, facts: &Facts, opts: &Options) -> Result<Plan> {
     let changes = defaults.iter().flat_map(|d| changes(&after, facts, &d.install, &python)).collect();
     let inside = faced(facts).filter_map(|(p, _)| Some((p.label(), p.activated()?.to_owned()))).collect();
     let blind = facts.probes.blind.clone();
-    Ok(Plan { adopt, defaults, left, changes, edits, venvs, links, unknown, follows, python, inside, blind })
+    Ok(Plan {
+        adopt,
+        kept,
+        dropped,
+        defaults,
+        left,
+        changes,
+        edits,
+        venvs,
+        links,
+        unknown,
+        follows,
+        python,
+        inside,
+        blind,
+    })
 }
 
 /// 用户面对的各个入口。cron 和系统服务不读启动脚本，改动影响不到它们。
@@ -580,7 +610,9 @@ fn swaps(old: &BTreeMap<Runtime, PathBuf>, new: &BTreeMap<Runtime, PathBuf>) -> 
 fn prepare(ctx: &mut Ctx, facts: &Facts, plan: &Plan) -> Result<()> {
     ctx.state.defaults = defaults(plan);
     ctx.state.chosen.clear();
+    ctx.pick(plan.kept.clone());
     ctx.adopt(plan.adopt.iter().cloned());
+    plan.dropped.iter().for_each(|i| ctx.disown(&i.exe));
     ctx.state.split_python =
         Kept::These(plan.python.iter().map(|k| (sys::real_path(&k.path), k.run.clone())).collect());
     if !facts.attached {
@@ -616,8 +648,7 @@ fn carry_out(
     if let Some(record) = record.as_deref_mut() {
         journal.run(record)?;
     }
-    let venvs = plan.venvs.into_iter().map(|(v, _)| v).collect();
-    let done = unless_stopped(accept(ctx, facts, &plan.changes, journal, record.as_deref_mut(), venvs))?;
+    let done = unless_stopped(accept(ctx, facts, &plan.changes, journal, record.as_deref_mut(), plan.venvs))?;
     if let Some(record) = record {
         journal.finish(record)?;
     }
@@ -631,12 +662,12 @@ fn accept(
     declared: &[Change],
     journal: &Journal,
     mut record: Option<&mut Record>,
-    venvs: Vec<Venv>,
+    venvs: Vec<(Venv, Install)>,
 ) -> Result<Done> {
     // 虚拟环境各自独立，个别接不回去不影响其余部分。
-    let (revived, withdrawn): (Vec<_>, Vec<_>) = venvs.into_iter().partition(Venv::works);
+    let (revived, withdrawn): (Vec<_>, Vec<_>) = venvs.into_iter().partition(|(venv, base)| venv.works(base));
     if let Some(record) = record.as_mut() {
-        for v in &withdrawn {
+        for (v, _) in &withdrawn {
             journal.withdraw(record, |s| s.path().starts_with(&v.root))?;
         }
     }
@@ -648,8 +679,8 @@ fn accept(
         record: record.map(|r| r.id.clone()),
         after,
         gained,
-        revived: revived.into_iter().map(|v| v.root).collect(),
-        withdrawn: withdrawn.into_iter().map(|v| v.root).collect(),
+        revived: revived.into_iter().map(|(v, _)| v.root).collect(),
+        withdrawn: withdrawn.into_iter().map(|(v, _)| v.root).collect(),
     })
 }
 
@@ -820,7 +851,8 @@ pub fn undo(ctx: &mut Ctx, id: &str) -> Result<Undone> {
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let joined = |s: &Step| match s {
         Step::Write { path, before, after, .. } => {
-            (rc::attached(after) && !before.as_deref().is_some_and(rc::attached)).then(|| real(path))
+            let on = |text: &Option<String>| text.as_deref().is_some_and(rc::attached);
+            (on(after) && !on(before)).then(|| real(path))
         }
         _ => None,
     };

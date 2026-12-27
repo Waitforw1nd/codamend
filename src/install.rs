@@ -3,8 +3,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{IsTerminal, Read, Write},
+    io::{IsTerminal, Read, Seek, Write},
     path::Path,
+    thread,
     time::Duration,
 };
 
@@ -77,12 +78,42 @@ impl Target {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .user_agent(concat!("codamend/", env!("CARGO_PKG_VERSION")))
         .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .build()
-        .into()
+        .timeout_per_read(Some(Duration::from_secs(60)));
+    // 测试连的是本机，不能走环境变量里的代理。
+    let config = if cfg!(test) { config.proxy(None) } else { config };
+    config.build().into()
+}
+
+/// 接连失败几次就不再试了。
+const TRIES: u32 = 4;
+
+/// 断线、服务器一时忙不过来，等一等再试多半就好。连不上网、没有这个文件，再试也一样，早点告诉用户。
+fn passing(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    match e {
+        ureq::Error::StatusCode(code) => *code == 429 || *code >= 500,
+        ureq::Error::Io(e) => {
+            matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof)
+        }
+        _ => false,
+    }
+}
+
+/// 为什么没有下完，给人看的。
+fn cause(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(code) => format!("源站返回 {code}"),
+        ureq::Error::Timeout(_) => "太久没有收到数据".into(),
+        e if passing(&e) => "断线了".into(),
+        e => e.to_string(),
+    }
+}
+
+fn pause(failed: u32) {
+    thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1000 }) * failed);
 }
 
 fn text(url: &str) -> Result<String> {
@@ -92,8 +123,15 @@ fn text(url: &str) -> Result<String> {
     } else {
         "连不上时可以换国内镜像：codamend mirror cn"
     };
-    let mut res = agent().get(url).call().map_err(|e| anyhow!("无法访问 {url}（{e}）\n  {hint}"))?;
-    res.body_mut().with_config().limit(64 << 20).read_to_string().with_context(|| format!("读取 {url} 失败"))
+    let get = || agent().get(url).call()?.body_mut().with_config().limit(64 << 20).read_to_string();
+    let mut failed = 0;
+    loop {
+        failed += 1;
+        match get() {
+            Err(e) if failed < TRIES && passing(&e) => pause(failed),
+            got => return got.map_err(|e| anyhow!("无法访问 {url}（{e}）\n  {hint}")),
+        }
+    }
 }
 
 fn json(url: &str) -> Result<Value> {
@@ -283,8 +321,8 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
     let known = |ctx: &mut Ctx| -> Result<_> {
         let lock = ctx.begin()?;
         // 刚用 nvm、uv 等装好的可能还没登记。
-        ctx.adopt(scan::known(ctx, rt));
-        Ok((lock, present(ctx, rt, req, strict).cloned()))
+        ctx.adopt(scan::known(ctx, rt, scan::around(ctx)));
+        Ok((lock, present(&ctx.sure(), rt, req, strict).cloned()))
     };
     let (mut lock, mut had) = known(ctx)?;
     let install = match &had {
@@ -420,7 +458,11 @@ fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
     let result = (|| {
         let archive = work.join("archive.tar.gz");
         let label = format!("{} {}", rt.label(), package.version);
-        let actual = download(&package.url, &archive, &label)?;
+        let actual = download(&package.url, &archive, &label).map_err(|e| match e.downcast::<Cut>() {
+            Ok(cut) if ctx.config.mirror.contains_key(&rt) => anyhow!("{cut}，请稍后再试"),
+            Ok(cut) => anyhow!("{cut}，请稍后再试，或者换国内镜像：codamend mirror cn"),
+            Err(e) => e,
+        })?;
         if !actual.eq_ignore_ascii_case(&package.sha256) {
             bail!("{label} 校验和不符，已丢弃\n  应为 {}\n  实际 {actual}", package.sha256);
         }
@@ -438,34 +480,105 @@ fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
     result
 }
 
-/// 边下载边计算 SHA-256。
+/// 下载时一再断线。
+#[derive(Debug)]
+struct Cut(String);
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Cut {}
+
+/// 下载，返回 SHA-256。
 fn download(url: &str, file: &Path, label: &str) -> Result<String> {
-    let response = agent().get(url).call().with_context(|| format!("无法下载 {url}"))?;
-    let total = response.body().content_length();
-    let mut reader = response.into_body().into_reader();
-    let mut out = fs::File::create(file)?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 256 << 10];
-    let (mut done, mut shown) = (0u64, 0u64);
-    let live = std::io::stderr().is_terminal();
-    loop {
-        let n = reader.read(&mut buf).with_context(|| format!("下载 {label} 时连接中断"))?;
-        if n == 0 {
-            break;
+    let mut part = Partial { label, out: fs::File::create(file)?, hash: Sha256::new(), done: 0 };
+    let (mut failed, mut best) = (0, 0);
+    while let Some(why) = part.pull(url)? {
+        // 又下来一大截才断的，说明这条路走得通，重新数。
+        if part.done > best + (8 << 20) {
+            (failed, best) = (0, part.done);
         }
-        hash.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
-        done += n as u64;
-        if live && done - shown > 1 << 20 {
-            shown = done;
-            let percent = total.map_or(String::new(), |t| format!("  {}%", done * 100 / t.max(1)));
-            eprint!("\r下载 {label}  {}{percent}   ", ui::human(done));
+        failed += 1;
+        if failed == TRIES {
+            bail!(Cut(format!("下载 {label} 一再中断（{why}）")));
         }
+        eprintln!("下载 {label}：{why}，已有 {}，接着下", ui::human(part.done));
+        pause(failed);
     }
-    if live {
-        eprint!("\r\x1b[K");
+    Ok(part.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 下到一半的文件。断了从断的地方接着下：一份 JDK 有两百兆，每次从头来，网络不好的地方永远下不完。
+struct Partial<'a> {
+    label: &'a str,
+    out: fs::File,
+    hash: Sha256,
+    done: u64,
+}
+
+impl Partial<'_> {
+    fn restart(&mut self) -> Result<()> {
+        self.out.set_len(0)?;
+        self.out.rewind()?;
+        (self.hash, self.done) = (Sha256::new(), 0);
+        Ok(())
     }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+
+    /// 下完返回 None，断了返回原因。
+    fn pull(&mut self, url: &str) -> Result<Option<String>> {
+        let from = self.done;
+        let mut ask = agent().get(url);
+        if from > 0 {
+            ask = ask.header("range", format!("bytes={from}-"));
+        }
+        let response = match ask.call() {
+            Ok(response) => response,
+            Err(e) if passing(&e) => return Ok(Some(cause(e))),
+            // 刚才还能下。不肯从中间给的，从头来；别的多半是网络断了，还没有恢复。
+            Err(e) if from > 0 => {
+                if matches!(e, ureq::Error::StatusCode(_)) {
+                    self.restart()?;
+                }
+                return Ok(Some(cause(e)));
+            }
+            Err(e) => return Err(e).with_context(|| format!("无法下载 {url}")),
+        };
+        let range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if from > 0 && !range.starts_with(&format!("bytes {from}-")) {
+            self.restart()?;
+            // 200 给的是整个文件，照收；206 给的不是要的那一段，不能要。
+            if response.status() == 206 {
+                return Ok(Some("源站给错了位置".into()));
+            }
+        }
+        let total = response.body().content_length().map(|n| n + self.done);
+        let mut reader = response.into_body().into_reader();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut shown = self.done;
+        let live = std::io::stderr().is_terminal();
+        let why = loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break total.filter(|t| self.done < *t).map(|_| "断线了".into()),
+                Ok(n) => n,
+                Err(e) => break Some(cause(e.into())),
+            };
+            self.hash.update(&buf[..n]);
+            self.out.write_all(&buf[..n])?;
+            self.done += n as u64;
+            if live && self.done - shown > 1 << 20 {
+                shown = self.done;
+                let percent = total.map_or(String::new(), |t| format!("  {}%", shown * 100 / t.max(1)));
+                eprint!("\r下载 {}  {}{percent}   ", self.label, ui::human(shown));
+            }
+        };
+        if live {
+            eprint!("\r\x1b[K");
+        }
+        Ok(why)
+    }
 }
 
 /// 只删除自己下载的；别人装的给出对应的卸载命令。
@@ -516,6 +629,8 @@ pub fn uninstall(ctx: &mut Ctx, rt: Runtime, req: &Req) -> Result<(Install, BTre
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -524,5 +639,75 @@ mod tests {
         assert_eq!(checksum(list, "node-v1.tar.gz").unwrap(), "aa11");
         assert_eq!(checksum(list, "node-v1.zip").unwrap(), "bb22");
         assert!(checksum(list, "node-v1").is_err());
+    }
+
+    /// 依次用这些回答应付每一次连接，返回网址和收到的各个请求。
+    fn serve(answers: &[&str]) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.tar.gz", listener.local_addr().unwrap());
+        let answers: Vec<String> = answers.iter().map(|a| a.replace('\n', "\r\n")).collect();
+        let work = move || {
+            let answer = |text: String| {
+                let (mut client, _) = listener.accept().unwrap();
+                let (mut asked, mut buf) = (String::new(), [0u8; 4096]);
+                while !asked.contains("\r\n\r\n") {
+                    let n = client.read(&mut buf).unwrap();
+                    asked += &String::from_utf8_lossy(&buf[..n]);
+                }
+                client.write_all(text.as_bytes()).unwrap();
+                asked.to_lowercase()
+            };
+            answers.into_iter().map(answer).collect()
+        };
+        (url, thread::spawn(work))
+    }
+
+    const HALF: &str = "HTTP/1.1 200 OK\nContent-Length: 10\n\nhello";
+    const WHOLE: &str = "HTTP/1.1 200 OK\nContent-Length: 10\n\nhelloworld";
+    const BUSY: &str = "HTTP/1.1 503 Busy\nContent-Length: 0\n\n";
+
+    #[test]
+    fn a_broken_download_goes_on_from_where_it_stopped() {
+        let dir = sys::temp_dir("download");
+        let file = dir.join("a");
+        let want: String = Sha256::digest("helloworld").iter().map(|b| format!("{b:02x}")).collect();
+        let rest = "HTTP/1.1 206 Partial\nContent-Range: bytes 5-9/10\nContent-Length: 5\n\nworld";
+        let wrong = "HTTP/1.1 206 Partial\nContent-Range: bytes 0-9/10\nContent-Length: 10\n\nhelloworld";
+        let refused = "HTTP/1.1 403 No\nContent-Length: 0\n\n";
+        // (每次的回答，每次要的是不是中间那段)
+        let cases: [(&[&str], &[bool]); 5] = [
+            (&[HALF, rest], &[false, true]),
+            (&[HALF, BUSY, rest], &[false, true, true]),
+            // 不会从中间给的源。
+            (&[HALF, WHOLE], &[false, true]),
+            (&[HALF, refused, WHOLE], &[false, true, false]),
+            (&[HALF, wrong, WHOLE], &[false, true, false]),
+        ];
+        for (answers, ranged) in cases {
+            let (url, server) = serve(answers);
+            assert_eq!(download(&url, &file, "测试").unwrap(), want, "{answers:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "helloworld", "{answers:?}");
+            let asked: Vec<bool> = server.join().unwrap().iter().map(|a| a.contains("range: bytes=5-")).collect();
+            assert_eq!(asked, ranged, "{answers:?}");
+        }
+        // 一直断，试几次就停；没有这个文件，马上就说。
+        let (url, server) = serve(&[HALF, BUSY, BUSY, BUSY]);
+        let why = download(&url, &file, "测试").unwrap_err();
+        assert!(why.to_string().contains("一再中断（源站返回 503）") && why.is::<Cut>(), "{why}");
+        assert_eq!(server.join().unwrap().len(), TRIES as usize);
+        let (url, server) = serve(&["HTTP/1.1 404 Gone\nContent-Length: 0\n\n"]);
+        assert!(format!("{:#}", download(&url, &file, "测试").unwrap_err()).contains("404"));
+        assert_eq!(server.join().unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_is_asked_for_again_when_the_server_is_busy() {
+        let (url, server) = serve(&[BUSY, HALF, WHOLE]);
+        assert_eq!(text(&url).unwrap(), "helloworld");
+        assert_eq!(server.join().unwrap().len(), 3);
+        let (url, server) = serve(&["HTTP/1.1 404 Gone\nContent-Length: 0\n\n"]);
+        assert!(text(&url).unwrap_err().to_string().contains("404"));
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }

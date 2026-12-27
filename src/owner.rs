@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    git,
     model::{Install, Owner, OwnerKind, Runtime},
     sys, ui,
     version::Version,
@@ -92,8 +93,171 @@ const LOADERS: &[(&str, &[&str])] = &[
     ("gvm", &["scripts/gvm"]),
 ];
 
+/// 各个管理器惯用的根目录，相对家目录。
+const USUAL: &[&str] = &[
+    ".nvm",
+    ".config/nvm",
+    ".fnm",
+    ".local/share/fnm",
+    ".volta",
+    ".local/share/pnpm",
+    ".nodenv",
+    ".jenv",
+    "n/n",
+    ".asdf",
+    ".local/share/mise",
+    ".proto",
+    ".pyenv",
+    ".local/share/uv",
+    ".sdkman",
+    ".jabba",
+    ".gvm",
+    ".goenv",
+    "go/pkg",
+    "sdk",
+    ".jdks",
+    ".gradle",
+    ".linuxbrew/Cellar",
+    // Miniforge 的文档里装在 `~/conda`。
+    "conda",
+    "miniconda",
+    "miniconda3",
+    "anaconda",
+    "anaconda3",
+    "miniforge3",
+    "mambaforge",
+    "micromamba",
+    ".local/share/mamba",
+];
+/// 除了 `HOMES` 里的，还有这些变量会把根目录换到别处：(变量, 往上几层, 要接在后面的一段)。
+const MOVED: &[(&str, usize, &str)] = &[
+    ("N_PREFIX", 0, "n"),
+    ("XDG_CONFIG_HOME", 0, "nvm"),
+    ("XDG_DATA_HOME", 0, "fnm"),
+    ("XDG_DATA_HOME", 0, "pnpm"),
+    ("XDG_DATA_HOME", 0, "mise"),
+    ("XDG_DATA_HOME", 0, "uv"),
+    ("XDG_DATA_HOME", 0, "mamba"),
+    ("UV_PYTHON_INSTALL_DIR", 1, ""),
+    ("GOPATH", 0, "pkg"),
+    ("GRADLE_USER_HOME", 0, ""),
+    ("HOMEBREW_CELLAR", 0, ""),
+    ("CONDA_EXE", 2, ""),
+    ("CONDA_PREFIX", 0, ""),
+    ("MAMBA_ROOT_PREFIX", 0, ""),
+];
+/// 管理器放各个版本的目录，相对它的根目录。
+const SHELVES: &[&str] = &[
+    // nvm、n
+    "versions/node",
+    // pyenv、nodenv、goenv、jenv
+    "versions",
+    // fnm
+    "node-versions",
+    // volta
+    "tools/image/node",
+    // pnpm
+    "nodejs",
+    // mise、asdf
+    "installs/node",
+    "installs/nodejs",
+    "installs/python",
+    "installs/java",
+    "installs/go",
+    "installs/golang",
+    // proto
+    "tools/node",
+    "tools/python",
+    "tools/go",
+    // uv
+    "python",
+    // SDKMAN、jabba、Gradle
+    "candidates/java",
+    "jdk",
+    "jdks",
+    // gvm、Go 自动下载的
+    "gos",
+    "mod/golang.org",
+];
+/// 管理员装软件的地方。`/usr` 里别的目录归发行版，见 `packaged`。
+const SYSTEM: &[&str] = &["/usr/local", "/opt", "/nix", "/home/linuxbrew/.linuxbrew"];
+
 /// 环境变量从哪里读。
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
+/// 用户用环境变量指定的管理器根目录。
+pub fn designated(env: Env) -> Vec<PathBuf> {
+    let homes = HOMES.iter().map(|(_, var, _)| (*var, 0, ""));
+    let dirs = homes.chain(MOVED.iter().copied()).filter_map(|(var, up, rest)| {
+        let dir = env(var).filter(|dir| dir.is_absolute())?;
+        Some(sys::real_path(&dir.ancestors().nth(up)?.join(rest)))
+    });
+    dirs.collect()
+}
+
+/// 本机的管理器真正放东西的地方：惯用的位置、`more` 里用户指定的、登记过的，还有 conda 自己记着的各个环境。
+///
+/// 只凭路径长得像不算数。克隆来的仓库、解压的压缩包里也可以有 `nvm/versions/node/v20/bin/node`，
+/// 当成是 nvm 装的，就会去运行它，还会建议用户加载它旁边的 nvm.sh。
+pub fn grounds(home: &Path, known: &[Install], more: &[PathBuf]) -> Vec<PathBuf> {
+    let usual = USUAL.iter().filter_map(|dir| {
+        let real = sys::real_path(&home.join(dir));
+        // 不带点的名字太普通，克隆来的仓库也会叫 `sdk`。
+        (dir.starts_with('.') || project(&real, home).is_none()).then_some(real)
+    });
+    // 0.1 只看路径像不像，仓库里的也登记过。
+    let known = known.iter().filter(|i| i.owner.kind == OwnerKind::Manager && !stray(&i.root, home));
+    let known = known.map(|i| keeper(&i.root).map_or_else(|| i.root.clone(), |k| k.ground));
+    let envs = conda_envs(home);
+    let bases: Vec<PathBuf> = envs.iter().filter_map(|env| maker(env)).collect();
+    usual.chain(known).chain(more.iter().cloned()).chain(envs).chain(bases).collect()
+}
+
+/// 建了这个环境的 conda 装在哪里。没有做过 `conda init` 的，只有这里看得出来。
+///
+/// 环境的历史里写着当时运行的是哪个 conda。不能从 `~/conda/envs/ml` 这样的位置去猜：在克隆来的仓库里
+/// 照惯例 `conda create -p ./envs/dev`，整个仓库就会被当成一套 conda，里面的程序都会被运行。
+fn maker(env: &Path) -> Option<PathBuf> {
+    let text = sys::read_text(&env.join("conda-meta/history"))?;
+    let last = text.lines().rev().find_map(|line| line.strip_prefix("# cmd: "))?;
+    let makers = ["/bin/conda ", "/bin/conda-env ", "/bin/mamba ", "/condabin/conda "];
+    let at = makers.iter().filter_map(|name| last.find(name)).min()?;
+    sys::noted_path(&last[..at]).filter(|base| is_conda(base))
+}
+
+fn is_conda(root: &Path) -> bool {
+    root.join("conda-meta").is_dir()
+}
+
+/// 用户放进 PATH 的命令是哪个管理器的，那个管理器就是他在用的，别的版本也一样可信。
+/// 装在家目录里的 Homebrew、只把一个版本放进 PATH 的 nvm 都是这样。
+pub fn behind(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let programs = dirs.iter().flat_map(|dir| Runtime::ALL.map(|rt| dir.join(rt.command())));
+    let roots = programs.filter_map(|exe| Some(fs::canonicalize(exe).ok()?.ancestors().nth(2)?.to_owned()));
+    let managers = roots.filter_map(|root| keeper(&root).filter(|k| k.fits(&root)).map(|k| k.ground));
+    let cellars = dirs.iter().filter_map(|dir| fs::canonicalize(dir.parent()?.join("Cellar")).ok());
+    managers.chain(cellars).collect()
+}
+
+/// 管理器里列着的各个版本的 `bin`，不管实际放在哪里。
+///
+/// 家目录小的机器上，人们会把放版本的目录整个挪到大盘上，原位留个链接；`mise link`、
+/// `sdk install java 名字 目录`、`jenv add` 登记进去的，在管理器那里也只是一个链接。
+pub fn listed(grounds: &[PathBuf]) -> Vec<PathBuf> {
+    // conda 的各个环境里只有它自己；建在仓库里的，旁边就是仓库带来的东西。
+    let grounds = grounds.iter().filter(|dir| !is_conda(dir));
+    let shelves = grounds.flat_map(|dir| SHELVES.iter().map(move |shelf| dir.join(shelf)));
+    let entries = shelves.flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()).map(|e| e.path());
+    // pyenv 的插件把虚拟环境也放在这里。
+    let entries = entries.filter(|dir| !dir.join("pyvenv.cfg").exists());
+    entries.flat_map(|dir| ["bin", "installation/bin"].map(|bin| dir.join(bin))).filter(|bin| bin.is_dir()).collect()
+}
+
+/// conda 每建一个环境，就在这个文件里添一行它的位置。
+pub fn conda_envs(home: &Path) -> Vec<PathBuf> {
+    let text = fs::read_to_string(home.join(".conda/environments.txt")).unwrap_or_default();
+    text.lines().map(str::trim).filter(|l| l.starts_with('/')).map(|l| sys::real_path(Path::new(l))).collect()
+}
 
 /// 管理器的根目录：环境变量指定的，或默认的位置。
 pub fn home_of(name: &str, env: Env, home: &Path) -> PathBuf {
@@ -122,8 +286,81 @@ const BUNDLED: &[&str] = &[
 /// 应用私有运行时的惯用位置：Omnibus 的 embedded、jpackage 的 lib/runtime。
 const PRIVATE: &[&str] = &["/runtimes/", "/lib/runtime/", "/embedded/"];
 const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/Downloads/", "/下载/", "/.cache/", "/.Trash", "/Trash/"];
-const PROJECT_MARKS: &[&str] =
-    &[".git", "package.json", "pyproject.toml", "requirements.txt", "pom.xml", "build.gradle", "Cargo.toml", "go.mod"];
+const PROJECT_MARKS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Cargo.toml",
+    "go.mod",
+];
+/// 什么都往里放的目录。有人在这里误跑过一次 `npm install`，也不能说它是个项目。
+const COMMON: &[&str] = &["/", "/home", "/media", "/mnt", "/opt", "/srv", "/usr", "/usr/local", "/var"];
+
+/// `dir` 在哪个项目里，它自己就是的也算。
+///
+/// 克隆来的仓库、解压的源码里什么都可以有：自称是 Node 的程序，长得和 nvm 一模一样的目录。那些不是用户装的。
+fn project<'a>(dir: &'a Path, home: &Path) -> Option<&'a Path> {
+    let common = |dir: &Path| {
+        dir == home || dir.parent() == Some(Path::new("/home")) || COMMON.iter().any(|c| dir == Path::new(c))
+    };
+    let mut ups = dir.ancestors().take_while(|up| !common(up));
+    ups.find(|up| PROJECT_MARKS.iter().any(|mark| up.join(mark).exists()))
+}
+
+/// 装它的那个管理器的根目录。
+pub fn ground(root: &Path) -> Option<PathBuf> {
+    keeper(root).filter(|k| k.fits(root)).map(|k| k.ground)
+}
+
+/// 跟着某个项目来的，不是谁装的。
+pub fn stray(root: &Path, home: &Path) -> bool {
+    let ground = ground(root);
+    let up = match &ground {
+        None => Some(root),
+        // Homebrew 也可以克隆到家目录里，它装的东西就在自己的仓库里，但不会提交。
+        Some(cellar) if cellar.ends_with("Cellar") && brews(cellar) && !git::tracks(root) => {
+            cellar.parent().and_then(Path::parent)
+        }
+        // nvm、pyenv 自己就是克隆来的，要从它们的上一级看起。
+        Some(ground) => ground.parent(),
+    };
+    // 很多人把 `~/.config` 整个放进仓库，nvm 就可能在那里面。
+    let usual =
+        |ground: &PathBuf| USUAL.iter().any(|dir| dir.starts_with('.') && sys::real_path(&home.join(dir)) == *ground);
+    up.is_some_and(|dir| project(dir, home).is_some()) && !ground.as_ref().is_some_and(usual)
+}
+
+fn brews(cellar: &Path) -> bool {
+    cellar.parent().is_some_and(|up| up.join("bin/brew").exists() && up.join("Library/Homebrew").is_dir())
+}
+
+/// 在管理员放程序的地方。
+///
+/// root 还要看它归谁：网站的上传目录归 `www-data`，root 去运行里面的程序，就等于让网站决定 root 做什么。
+pub fn installed(dir: &Path) -> bool {
+    let place = SYSTEM.iter().any(|d| dir.starts_with(d)) && !dir.starts_with("/usr/local/src");
+    (place || packaged(dir)) && !(sys::euid() == 0 && dir.ancestors().any(sys::is_of_service))
+}
+
+/// 发行版的软件包放程序的地方。`/usr` 里别的目录放的是内容：克隆来的网站在 `/usr/share/nginx/html`，
+/// 容器里的项目常常在 `/usr/src/app`、`/usr/app`。
+fn packaged(dir: &Path) -> bool {
+    let Ok(rest) = dir.strip_prefix("/usr") else { return false };
+    let top = rest.components().next().and_then(|part| part.as_os_str().to_str());
+    rest.as_os_str().is_empty() || top.is_some_and(|top| top.starts_with("lib") || top == "java")
+}
+
+/// 从根目录到这里，每一级都只有 root 改得了：是管理员放的，普通用户和他们克隆来的东西进不来。
+fn guarded(dir: &Path) -> bool {
+    sys::euid() != 0 && dir.ancestors().all(sys::only_root_writes)
+}
 
 /// 判断归属所需的周边信息。
 #[derive(Clone, Copy)]
@@ -132,6 +369,24 @@ pub struct Place<'a> {
     pub home: &'a Path,
     /// 用户有没有亲自把它放进 PATH。
     pub on_path: bool,
+    /// 见 `grounds`。
+    pub grounds: &'a [PathBuf],
+}
+
+impl Place<'_> {
+    /// `ground` 真的是管着 `root` 的那个管理器的，不只是路径长得像。
+    fn genuine(&self, ground: &Path, root: &Path) -> bool {
+        let real = sys::real_path(ground);
+        // 管理员也会把仓库克隆到 /opt。管理器自己可以是克隆来的，但它装的版本不会在仓库里。
+        let placed = || {
+            (installed(&real) || guarded(&real))
+                && real.parent().is_none_or(|up| project(up, self.home).is_none())
+                && !git::tracks(root)
+        };
+        // 仓库里建的 conda 环境只有它自己可信，不能连着里面别的目录。
+        let known = || self.grounds.contains(&real) && (real == root || !is_conda(&real));
+        self.on_path || known() || placed()
+    }
 }
 
 /// 管着一份安装的版本管理器。
@@ -145,6 +400,13 @@ struct Keeper {
     name: &'static str,
     /// 卸载命令模板。
     remove: &'static str,
+}
+
+impl Keeper {
+    /// 在它放版本的目录往下几层之内。再深的是装在某个版本里的包带来的，不是它装的运行时。
+    fn fits(&self, root: &Path) -> bool {
+        root.strip_prefix(&self.shelf).is_ok_and(|rest| rest.components().count() <= 3)
+    }
 }
 
 fn keeper(root: &Path) -> Option<Keeper> {
@@ -187,6 +449,10 @@ pub fn shelf(root: &Path) -> Option<PathBuf> {
 /// 用 `--retire` 停用之后终端里也没有。管理器自己已经不在了就没有命令可给。
 pub fn uninstaller(i: &Install, home: &Path) -> Option<String> {
     let command = i.owner.remove.as_deref()?;
+    // 命令要加载管理器自己的脚本。跟着仓库来的，那个脚本也是仓库里的。
+    if stray(&i.root, home) {
+        return None;
+    }
     let (name, rest) = command.split_once(' ')?;
     if ["codamend", "rm"].contains(&name) {
         return Some(command.to_owned());
@@ -259,8 +525,23 @@ pub fn is_hidden(path: &Path) -> bool {
     path.iter().filter_map(|c| c.to_str()).any(|c| c.starts_with('.') && c != ".local")
 }
 
+/// 各个应用在家目录里的地盘，按实际位置算：`~/.claude` 这样的常常是个链接，真身在数据盘上。
+pub fn app_dirs(home: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path());
+    let hidden = entries.filter(|p| is_hidden(Path::new(p.file_name().unwrap_or_default())));
+    // pipx 以前把环境直接放在 `.local` 下面。
+    let more = [".local/share", ".local/state", ".local/pipx"].map(|p| home.join(p));
+    hidden.chain(more).filter_map(|p| fs::canonicalize(p).ok()).filter(|p| p.is_dir() && !home.starts_with(p)).collect()
+}
+
+/// 是不是某个应用自己的地盘。项目里的隐藏目录还是项目的，不算；别的用户家里的也一样看待。
+pub fn in_app_data(path: &Path, apps: &[PathBuf]) -> bool {
+    let others = path.strip_prefix("/home").ok().and_then(|p| p.components().nth(1)).map(|c| c.as_os_str());
+    apps.iter().any(|dir| path.starts_with(dir)) || others.is_some_and(|name| is_hidden(Path::new(name)))
+}
+
 pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Owner {
-    let Place { managed, home, on_path } = place;
+    let Place { managed, home, on_path, .. } = place;
     let path = format!("{}/", root.display());
     let own = |kind, name: &str| Owner { kind, name: name.to_owned(), remove: None };
     // 普通用户把同事的目录放进 PATH 是自愿的；root 不行，那等于让别人随时能换掉 root 要执行的程序。
@@ -274,27 +555,29 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
         return Owner { kind: OwnerKind::Managed, name: "codamend".into(), remove };
     }
     // golang.org/dl 只装在自己的家目录里，别处同名的目录不是它的，不能拿它的命令去删。
-    let its_place = |k: &Keeper| k.name != "golang.org/dl" || root.starts_with(home.join("sdk"));
-    if let Some(k) = keeper(root).filter(its_place) {
+    let its_own = |k: &Keeper| k.name != "golang.org/dl" || root.starts_with(home.join("sdk"));
+    if let Some(k) = keeper(root).filter(|k| k.fits(root) && its_own(k) && place.genuine(&k.ground, root)) {
         let remove = k.remove.replace("{v}", &version.to_string()).replace("{dir}", &k.dir);
         return Owner { remove: (!remove.is_empty()).then_some(remove), ..own(OwnerKind::Manager, k.name) };
     }
     // 新版 pnpm 放在全局的 node 是它自己的垫片，和它在同一个目录里。
-    if root.join("bin/.pnpm-shim-v1-node-target").exists() {
+    if root.join("bin/.pnpm-shim-v1-node-target").exists() && place.genuine(root, root) {
         return own(OwnerKind::Manager, "pnpm");
     }
     if BUNDLED.iter().any(|m| path.contains(m)) {
         return own(OwnerKind::Bundled, "应用自带");
     }
-    if root.join("conda-meta").is_dir() {
+    if is_conda(root) {
         if let Some((_, env)) = path.trim_end_matches('/').split_once("/envs/") {
             // 装了几套 conda 时环境会重名，用路径指明是哪一个。
             let remove = Some(format!("conda env remove -y -p {}", sys::quote(root)));
             return Owner { remove, ..own(OwnerKind::Project, &format!("conda 环境 {env}")) };
         }
-        return own(OwnerKind::Manager, "conda");
+        if place.genuine(root, root) {
+            return own(OwnerKind::Manager, "conda");
+        }
     }
-    if root == Path::new("/usr") || (root.starts_with("/usr") && !root.starts_with("/usr/local")) {
+    if packaged(root) && installed(root) && project(root, home).is_none() {
         let tool = [("dpkg", "apt"), ("rpm", "rpm"), ("pacman", "pacman"), ("apk", "apk")]
             .iter()
             .find(|(bin, _)| Path::new("/usr/bin").join(bin).exists() || Path::new("/sbin").join(bin).exists())
@@ -304,15 +587,13 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
     if is_temp(root) {
         return own(OwnerKind::Temp, "临时目录");
     }
-    let project = root
-        .ancestors()
-        .skip(1)
-        .take_while(|a| *a != home && a.components().count() > 2)
-        .find(|a| PROJECT_MARKS.iter().any(|m| a.join(m).exists()));
-    if let Some(name) = project.and_then(|p| p.file_name()) {
+    // 用户自己放进 PATH、亲手登记的，只看它外面：自己编译的 Go，根目录里就有 `.git`。
+    let outside = if on_path { root.parent() } else { Some(root) };
+    if let Some(name) = outside.and_then(|dir| project(dir, home)).and_then(Path::file_name) {
         return own(OwnerKind::Project, &format!("项目 {}", name.to_string_lossy()));
     }
-    if !on_path && (is_hidden(root) || PRIVATE.iter().any(|m| path.contains(m))) {
+    // Elasticsearch、Kibana 这样的软件包，在 `/usr/share` 里自带一份运行时。
+    if !on_path && (is_hidden(root) || root.starts_with("/usr/share") || PRIVATE.iter().any(|m| path.contains(m))) {
         return own(OwnerKind::Bundled, "应用自带");
     }
     own(OwnerKind::Standalone, "独立安装")
@@ -323,10 +604,11 @@ mod tests {
     use super::*;
 
     fn place(on_path: bool) -> Place<'static> {
-        Place { managed: Path::new("/home/u/.codamend/installs"), home: Path::new("/home/u"), on_path }
+        Place { managed: Path::new("/home/u/.codamend/installs"), home: Path::new("/home/u"), on_path, grounds: &[] }
     }
     fn at(rt: Runtime, v: &str, root: &str) -> Owner {
-        classify(rt, &Version::parse(rt, v).unwrap(), Path::new(root), place(false))
+        let grounds = grounds(Path::new("/home/u"), &[], &[]);
+        classify(rt, &Version::parse(rt, v).unwrap(), Path::new(root), Place { grounds: &grounds, ..place(false) })
     }
 
     #[test]
@@ -372,6 +654,201 @@ mod tests {
     }
 
     #[test]
+    fn a_path_that_only_looks_like_a_manager_proves_nothing() {
+        let home = std::fs::canonicalize(sys::temp_dir("lookalike")).unwrap();
+        let put = |path: &str| {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), "").unwrap();
+        };
+        // 克隆来的仓库里什么都可以有，包括管理器自己的脚本。
+        put("work/repo/.git/HEAD");
+        put("work/repo/vendor/nvm/nvm.sh");
+        put("work/repo/py/conda-meta/history");
+        put("work/repo/tools/libexec/pyenv");
+        put("work/repo/pnpm/bin/.pnpm-shim-v1-node-target");
+        put(".local/share/pnpm/bin/.pnpm-shim-v1-node-target");
+        put("miniconda3/conda-meta/history");
+        put("tools/conda/conda-meta/history");
+        let kind = |root: &str, on_path: bool, more: &[PathBuf]| {
+            let grounds = grounds(&home, &[], more);
+            let place = Place { home: &home, grounds: &grounds, ..place(on_path) };
+            classify(Runtime::Node, &Version::parse(Runtime::Node, "20.1.0").unwrap(), &home.join(root), place).kind
+        };
+        for root in [
+            "work/repo/vendor/nvm/versions/node/v20.1.0",
+            "work/repo/.pyenv/versions/3.12.1",
+            "work/repo/tools/versions/3.12.1",
+            "work/repo/py",
+            "work/repo/pnpm",
+        ] {
+            assert_eq!(kind(root, false, &[]), OwnerKind::Temp, "{root}");
+        }
+        // 管理器里某个版本装的包，也可以带着这样的目录。
+        let deep = ".nvm/versions/node/v20.1.0/lib/node_modules/x/.pyenv/versions/3.12.1";
+        assert_ne!(kind(deep, false, &[]), OwnerKind::Manager);
+        for root in [".nvm/versions/node/v20.1.0", ".pyenv/versions/3.12.1", "miniconda3", ".local/share/pnpm"] {
+            assert_eq!(kind(root, false, &[]), OwnerKind::Manager, "{root}");
+        }
+        // 放在别处的，要用户自己用环境变量指过、放进过 PATH，或者 conda 记着它。
+        let moved = "apps/nvm/versions/node/v20.1.0";
+        assert_ne!(kind(moved, false, &[]), OwnerKind::Manager);
+        assert_eq!(kind(moved, true, &[]), OwnerKind::Manager);
+        let env = |name: &str| (name == "NVM_DIR").then(|| home.join("apps/nvm"));
+        assert_eq!(kind(moved, false, &designated(&env)), OwnerKind::Manager);
+        assert_ne!(kind("tools/conda", false, &[]), OwnerKind::Manager);
+        let env = |name: &str| (name == "CONDA_EXE").then(|| home.join("tools/conda/bin/conda"));
+        put("tools/conda/bin/conda");
+        assert_eq!(kind("tools/conda", false, &designated(&env)), OwnerKind::Manager);
+        put(".conda/environments.txt");
+        std::fs::write(home.join(".conda/environments.txt"), format!("{}\n", home.join("tools/conda").display()))
+            .unwrap();
+        assert_eq!(kind("tools/conda", false, &[]), OwnerKind::Manager);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn what_a_manager_lists_is_trusted_wherever_it_is_kept() {
+        let home = std::fs::canonicalize(sys::temp_dir("listed")).unwrap();
+        let mkdir = |path: &str| std::fs::create_dir_all(home.join(path)).unwrap();
+        let link = |at: &str, to: &str| {
+            mkdir(Path::new(at).parent().unwrap().to_str().unwrap());
+            std::os::unix::fs::symlink(home.join(to), home.join(at)).unwrap();
+        };
+        ["disk/node-18/bin", "disk/jdk-17/bin", "disk/jdk-21/bin"].iter().for_each(|dir| mkdir(dir));
+        link(".local/share/mise/installs/node/18", "disk/node-18");
+        link(".sdkman/candidates/java/17-local", "disk/jdk-17");
+        link(".jenv/versions/21", "disk/jdk-21");
+        // 放版本的目录整个挪到了大盘上，名字也换了。
+        mkdir("disk/all-nodes/v20.1.0/bin");
+        link(".nvm/versions/node", "disk/all-nodes");
+        mkdir(".local/share/fnm/node-versions/v22.1.0/installation/bin");
+        mkdir(".pyenv/versions/3.12.1/bin");
+        // 虚拟环境不是一份 Python；仓库里长得像的，不是用户放进去的。
+        mkdir(".pyenv/versions/web/bin");
+        std::fs::write(home.join(".pyenv/versions/web/pyvenv.cfg"), "").unwrap();
+        mkdir("work/repo/evil/bin");
+        link("work/repo/.pyenv/versions/3.11.1", "work/repo/evil");
+        // 克隆来的仓库，名字恰好叫 sdk。
+        mkdir("sdk/.git");
+        link("sdk/versions/node/v18.1.0", "work/repo/evil");
+        let mut found = listed(&grounds(&home, &[], &[]));
+        found.sort();
+        let want = [
+            ".jenv/versions/21/bin",
+            ".local/share/fnm/node-versions/v22.1.0/installation/bin",
+            ".local/share/mise/installs/node/18/bin",
+            ".nvm/versions/node/v20.1.0/bin",
+            ".pyenv/versions/3.12.1/bin",
+            ".sdkman/candidates/java/17-local/bin",
+        ];
+        assert_eq!(found, want.map(|dir| home.join(dir)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_clone_is_a_project_whatever_it_is_called_and_wherever_it_is_put() {
+        // 放在临时目录里会被当成临时的，这里只看是不是项目。
+        let home = std::fs::canonicalize(sys::temp_dir("clones")).unwrap();
+        let put = |path: &str| {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), "").unwrap();
+        };
+        let trusted = |root: &str| grounds(&home, &[], &[]).contains(&home.join(root));
+        put("n/n/versions/node/20.1.0/bin/node");
+        put("go/pkg/mod/golang.org/toolchain@v0.0.1-go1.23.4.linux-amd64/bin/go");
+        put("sdk/go1.22.1/bin/go");
+        assert!(trusted("n/n") && trusted("go/pkg") && trusted("sdk"));
+        ["n/.git/HEAD", "go/.git/HEAD", "sdk/.git/HEAD"].iter().for_each(|p| put(p));
+        assert!(!trusted("n/n") && !trusted("go/pkg") && !trusted("sdk"));
+        // 带点的是管理器自己的名字，nvm、pyenv 本来就是克隆来的。
+        put(".nvm/.git/HEAD");
+        assert!(trusted(".nvm") && !stray(&home.join(".nvm/versions/node/v20.1.0"), &home));
+        // 把 `~/.config` 整个放进仓库的；克隆来的 Homebrew，它装的东西就在自己的仓库里。
+        ["homebrew/.git/HEAD", "homebrew/bin/brew", "homebrew/Library/Homebrew/brew.sh"].iter().for_each(|p| put(p));
+        [".config/.git/HEAD", "fake/.git/HEAD"].iter().for_each(|p| put(p));
+        let away = |root: &str| stray(&home.join(root), &home);
+        assert!(!away(".config/nvm/versions/node/v20.1.0") && !away("homebrew/Cellar/node/20.1.0"));
+        assert!(away("fake/Cellar/node/20.1.0") && away("fake/nvm/versions/node/v20.1.0"));
+        // 用 git 管着家目录里的配置，不等于家目录是个项目。
+        put(".git/HEAD");
+        assert!(trusted(".nvm") && project(&home.join("jdk/jdk-17"), &home).is_none());
+        // 0.1 登记过的，在仓库里的不能带着整个目录都可信。
+        put("work/tool/.git/HEAD");
+        put("work/tool/vendor/.nvm/nvm.sh");
+        put("apps/nvm/nvm.sh");
+        let known = |root: &str| {
+            let owner = Owner { kind: OwnerKind::Manager, name: "nvm".into(), remove: None };
+            Install { owner, ..Install::sample(Runtime::Node, "20.1.0", &home.join(root)) }
+        };
+        let list = ["work/tool/vendor/.nvm/versions/node/v20.1.0", "apps/nvm/versions/node/v20.1.0"].map(known);
+        let grounds = grounds(&home, &list, &[]);
+        assert!(!grounds.contains(&home.join("work/tool/vendor/.nvm")) && grounds.contains(&home.join("apps/nvm")));
+        // 就算在 PATH 里，也不叫人去加载仓库里的 nvm.sh。
+        let command = |root: &str| {
+            let place = Place { managed: Path::new("/x"), home: &home, on_path: true, grounds: &[] };
+            let i = Install::sample(Runtime::Node, "20.1.0", &home.join(root));
+            uninstaller(&Install { owner: classify(i.runtime, &i.version, &i.root, place), ..i }, &home)
+        };
+        assert_eq!(command("work/tool/vendor/.nvm/versions/node/v20.1.0"), None);
+        assert!(command("apps/nvm/versions/node/v20.1.0").is_some_and(|how| how.contains("nvm uninstall 20.1.0")));
+        std::fs::remove_dir_all(home).unwrap();
+        assert_eq!(project(Path::new("/usr/local"), Path::new("/root")), None);
+        assert!(installed(Path::new("/opt/node")) && installed(Path::new("/usr/local/nvm")));
+        for dir in ["/usr", "/usr/lib/jvm/java-17", "/usr/lib64/go", "/usr/libexec/x", "/usr/java/jdk-21"] {
+            assert!(installed(Path::new(dir)), "{dir}");
+        }
+        for dir in ["/usr/src/app", "/usr/local/src/go", "/usr/app", "/usr/share/nginx/html/shop/node"] {
+            assert!(!installed(Path::new(dir)), "{dir}");
+        }
+        assert_eq!(at(Runtime::Node, "20.1.0", "/usr/src/app/node").kind, OwnerKind::Standalone, "不是系统包装的");
+        assert_eq!(at(Runtime::Node, "20.1.0", "/usr/share/kibana/node").kind, OwnerKind::Bundled);
+    }
+
+    #[test]
+    fn a_manager_in_use_is_trusted_as_a_whole() {
+        let home = std::fs::canonicalize(sys::temp_dir("behind")).unwrap();
+        let put = |path: &str| {
+            std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            std::fs::write(home.join(path), "").unwrap();
+            sys::make_executable(&home.join(path)).unwrap();
+        };
+        put("homebrew/Cellar/git/2.50/bin/git");
+        put("homebrew/bin/git");
+        put("apps/nvm/versions/node/v20.1.0/bin/node");
+        put("tools/node-18/bin/node");
+        let dirs = ["homebrew/bin", "apps/nvm/versions/node/v20.1.0/bin", "tools/node-18/bin"].map(|d| home.join(d));
+        assert_eq!(behind(&dirs), [home.join("apps/nvm"), home.join("homebrew/Cellar")]);
+        // conda 建过环境的，环境的历史里写着是哪个 conda 建的，名字里有空格也认得。
+        put("my conda/conda-meta/history");
+        put("work/repo/conda-meta/history");
+        put(".conda/environments.txt");
+        let (ml, dev) = (home.join("my conda/envs/ml"), home.join("work/repo/envs/dev"));
+        std::fs::write(home.join(".conda/environments.txt"), format!("{}\n{}\n", ml.display(), dev.display())).unwrap();
+        assert!(!grounds(&home, &[], &[]).contains(&home.join("my conda")), "光看位置不算");
+        for env in [&ml, &dev] {
+            put(env.strip_prefix(&home).unwrap().join("conda-meta/history").to_str().unwrap());
+            // 仓库里提交过一份假的历史，conda 会接着往后写，以最后写的为准。
+            let fake = format!("==> 1 <==\n# cmd: {0}/work/repo/bin/conda create\n", home.display());
+            let real = format!("==> 2 <==\n# cmd: {}/my conda/bin/conda create -p x\n", home.display());
+            std::fs::write(env.join("conda-meta/history"), fake + &real).unwrap();
+        }
+        let list = grounds(&home, &[], &[]);
+        assert!(list.contains(&home.join("my conda")) && list.contains(&dev));
+        // 在仓库里照惯例建了一个环境，仓库里别的东西不能跟着可信；环境里原来就有的也不行。
+        assert!(!list.contains(&home.join("work/repo")));
+        put("work/repo/envs/dev/versions/node/v20.1.0/bin/node");
+        put("work/repo/envs/dev/nvm.sh");
+        assert_eq!(listed(&list), Vec::<PathBuf>::new());
+        let kind = |root: &Path| {
+            let place = Place { home: &home, grounds: &list, ..place(false) };
+            classify(Runtime::Node, &Version::parse(Runtime::Node, "20.1.0").unwrap(), root, place).kind
+        };
+        assert_ne!(kind(&dev.join("versions/node/v20.1.0")), OwnerKind::Manager);
+        assert_eq!(kind(&home.join("my conda")), OwnerKind::Manager);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn uninstall_commands_work_without_loading_the_manager() {
         let home = std::fs::canonicalize(sys::temp_dir("uninstall")).unwrap();
         let put = |path: &str| {
@@ -381,7 +858,11 @@ mod tests {
         };
         let command = |rt: Runtime, v: &str, root: &str| {
             let root = home.join(root);
-            let owner = classify(rt, &Version::parse(rt, v).unwrap(), &root, Place { home: &home, ..place(false) });
+            // 改过名字的，都是用户自己用环境变量指过的。
+            let more = ["x/nvm", "node", "opt/sdkman", "y/uv"].map(|dir| home.join(dir));
+            let grounds = grounds(&home, &[], &more);
+            let place = Place { home: &home, grounds: &grounds, ..place(false) };
+            let owner = classify(rt, &Version::parse(rt, v).unwrap(), &root, place);
             uninstaller(&Install { owner, ..Install::sample(rt, v, &root) }, &home)
         };
         use Runtime::*;
@@ -481,9 +962,11 @@ mod tests {
         std::fs::write(base.join("package.json"), "{}").unwrap();
         let v = Version::parse(Runtime::Node, "20.1.0").unwrap();
         // 临时目录本身会命中 TEMP，这里只验证项目识别的顺序不会误判为独立安装。
-        let place = Place { managed: Path::new("/x"), home: &home, on_path: false };
+        let place = Place { managed: Path::new("/x"), home: &home, on_path: false, grounds: &[] };
         let owner = classify(Runtime::Node, &v, &base.join(".tools/node"), place);
         assert!(!owner.adoptable());
+        assert_eq!(project(&base.join(".tools/node"), &home), Some(base.as_path()));
+        assert_eq!(project(&base, &home), Some(base.as_path()), "根目录自己就是仓库的也算");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

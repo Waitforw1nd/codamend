@@ -9,7 +9,6 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
     sync::Mutex,
 };
 
@@ -156,7 +155,7 @@ impl Refs {
         for file in dirs.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
             look(&file.path(), &read(&file.path(), LIMIT, true));
         }
-        if let Ok(out) = sys::capture(Command::new("crontab").arg("-l")) {
+        if let Ok(out) = sys::capture(sys::tool("crontab").arg("-l")) {
             look(Path::new("crontab"), &out.stdout);
         }
         Refs(found)
@@ -197,7 +196,7 @@ fn files_in(places: impl Iterator<Item = (PathBuf, u16)>) -> Vec<PathBuf> {
     let visit = |dir: &Path, entries: &[walk::Entry]| {
         let files = entries.iter().filter(|e| e.kind != walk::Kind::Dir).map(|e| dir.join(&e.name));
         out.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
-        true
+        walk::Next::All
     };
     let skip = |_: &Path, name: &OsStr| {
         SKIP_DIRS.iter().any(|s| name == *s)
@@ -219,8 +218,8 @@ fn is_noise(file: &Path) -> bool {
 /// 读不了、太大或不是文本的，都当作空的。
 fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
     let load = || {
+        let meta = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= limit)?;
         let mut file = fs::File::open(path).ok()?;
-        let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= limit)?;
         let mut head = [0; 2];
         if only_scripts && (meta.len() < 2 || file.read_exact(&mut head).is_err() || head != *b"#!") {
             return None;

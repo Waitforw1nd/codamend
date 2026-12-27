@@ -8,13 +8,13 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     clean,
     journal::{Journal, Record},
     model::{Health, Install, OwnerKind, Runtime},
-    owner,
+    needs, owner, pkgs,
     probe::{self, Probe, Probes, Scene},
     project::{self, Pin},
     rc::{self, Analysis, Evidence, Flaw, Rc},
@@ -60,6 +60,8 @@ pub struct Facts {
     /// 用户自己放命令的目录。
     pub bins: Vec<PathBuf>,
     pub attached: bool,
+    /// 全盘扫描的结果没能记下来的原因。
+    pub unsaved: Option<String>,
 }
 
 impl Facts {
@@ -84,15 +86,19 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
     let mut path_dirs: Vec<PathBuf> = probes.ok.iter().flat_map(|p| p.path.iter().cloned()).collect();
     path_dirs.sort();
     path_dirs.dedup();
-    path_dirs.retain(|d| !ctx.layout.owns(d));
+    // `./bin` 这样的在哪个目录里就指哪里，不能让碰巧所在的那个仓库说了算。
+    path_dirs.retain(|d| d.is_absolute() && !ctx.layout.owns(d));
     // JAVA_HOME 指着的 JDK 用户天天在用，和放进 PATH 的一样要看、一样可信。它可能在网络盘上，全盘扫描不会进去。
     let java = probes.ok.iter().filter_map(|p| p.env.get("JAVA_HOME")).map(|home| Path::new(home).join("bin"));
     let java = java.filter(|bin| bin.is_absolute() && !ctx.layout.owns(bin));
+    let written = probe::written(ctx, &probes.ok[0].env);
+    let vars = probes.ok.iter().map(|p| &p.env).chain([&written]);
     let options = scan::Options {
         roots: how.roots.clone(),
         quick: !how.full,
         sizes: how.sizes,
         path_dirs: path_dirs.iter().cloned().chain(java).collect(),
+        grounds: vars.flat_map(|vars| owner::designated(&|name| vars.get(name).map(PathBuf::from))).collect(),
         only: None,
     };
     let mut scan = scan::run(ctx, &options);
@@ -117,9 +123,8 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
         scan.installs.iter_mut().filter(|i| i.exe == sure.exe).for_each(|i| *i = sure.clone());
     }
     // 结果只是缓存，写不进去也不影响诊断。
-    if how.full && how.roots.is_empty() {
-        let _ = scan::save(ctx, &scan);
-    }
+    let save = how.full && how.roots.is_empty();
+    let unsaved = if save { scan::save(ctx, &scan).err().map(|e| format!("{e:#}")) } else { None };
 
     let mut errors: Vec<String> = probes.ok.iter().flat_map(|p| p.errors.iter().cloned()).collect();
     errors.sort();
@@ -138,11 +143,12 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
 
     // 临时目录里的本来就是一次性的；别人的不归我们管。
     let own = |v: &&PathBuf| !owner::is_temp(v) && sys::uid_of(v) == Some(sys::euid());
-    let venvs = scan.venvs.iter().filter(own).filter_map(|v| venv::inspect(v)).filter(|v| v.damage.is_some()).collect();
+    let venvs = scan.venvs.iter().filter(own).filter_map(|v| venv::inspect(v)).filter(|v| v.damage.is_some());
+    let venvs = venvs.filter(|v| pkgs::mendable(&ctx.home, &v.root)).collect();
     let bins = own_bins(&path_dirs, &ctx.home);
     let dangling = bins.iter().flat_map(|d| dangling_links(d)).collect();
     let orphans = bins.iter().flat_map(|d| orphans_in(d)).collect();
-    Facts { scan, probes, tables, hits, rcs, venvs, dangling, orphans, bins, attached }
+    Facts { scan, probes, tables, hits, rcs, venvs, dangling, orphans, bins, attached, unsaved }
 }
 
 /// 接入了没有：垫片已经在 PATH 里，或启动脚本里写着接入语句。不启动 shell，比 `gather` 快得多。
@@ -181,7 +187,9 @@ fn dangling_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .filter_map(|e| {
             let target = fs::read_link(e.path()).ok()?;
             let full = if target.is_absolute() { target.clone() } else { dir.join(&target) };
-            (!e.path().exists() && rc::gone(&full.display().to_string())).then(|| (e.path(), target))
+            // 名字不是 UTF-8 的没法记账，也就没法撤销，不碰。
+            let named = e.path().to_str().is_some() && target.to_str().is_some();
+            (named && !e.path().exists() && rc::gone(&full.display().to_string())).then(|| (e.path(), target))
         })
         .collect()
 }
@@ -216,7 +224,7 @@ pub fn ask(rt: Runtime, path: &Path, env: &probe::Vars) -> Option<(Option<Versio
     let args: &[&str] = match rt {
         Runtime::Node => &["-p", "process.version+'\\n'+process.execPath"],
         Runtime::Python => {
-            &["-c", "import sys,os;print(sys.version.split()[0]);print(os.path.realpath(sys.executable))"]
+            &["-B", "-c", "import sys,os;print(sys.version.split()[0]);print(os.path.realpath(sys.executable))"]
         }
         Runtime::Java => &["-XshowSettings:properties", "-version"],
         Runtime::Go => &["env", "GOVERSION", "GOROOT"],
@@ -239,7 +247,7 @@ pub fn ask(rt: Runtime, path: &Path, env: &probe::Vars) -> Option<(Option<Versio
     Some((Version::parse(rt, &version), fs::canonicalize(exe).ok()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Critical,
@@ -247,7 +255,7 @@ pub enum Level {
     Info,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "how", rename_all = "lowercase")]
 pub enum Fix {
     /// `codamend rescue --apply` 会处理。
@@ -259,13 +267,13 @@ pub enum Fix {
     Advice(String),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     /// 稳定的代号，供脚本和 AI 代理判断。
-    pub code: &'static str,
+    pub code: String,
     pub level: Level,
     pub title: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub detail: Vec<String>,
     pub fix: Fix,
 }
@@ -274,7 +282,7 @@ struct Report(Vec<Finding>);
 
 impl Report {
     fn add(&mut self, code: &'static str, level: Level, title: String, detail: Vec<String>, fix: Fix) {
-        self.0.push(Finding { code, level, title, detail, fix });
+        self.0.push(Finding { code: code.into(), level, title, detail, fix });
     }
 }
 
@@ -572,11 +580,16 @@ fn variables(ctx: &Ctx, facts: &Facts, r: &mut Report) {
         && let Some(used) = hit.exe.as_ref().and_then(|e| e.ancestors().nth(2))
         && fs::canonicalize(root).ok().as_deref() != Some(used)
     {
+        let (what, then) = if Path::new(root).is_dir() {
+            ("另一份 Go：", "编译时会报 compile: version does not match go tool version")
+        } else {
+            ("不存在的 ", "go 的大多数命令会直接失败")
+        };
         let detail = vec![
             format!("实际运行的 go 在 {}", ctx.show(used)),
-            "编译时会报 compile: version does not match go tool version；go 自己知道标准库在哪，不需要这个变量".into(),
+            format!("{then}；go 自己知道标准库在哪，不需要这个变量"),
         ];
-        r.add("GOROOT_SPLIT", Level::Warning, format!("GOROOT 指向另一份 Go：{root}"), detail, Fix::Rescue);
+        r.add("GOROOT_SPLIT", Level::Warning, format!("GOROOT 指向{what}{root}"), detail, Fix::Rescue);
     }
     if let Some(v) = get("PYTHONHOME") {
         // 写在启动脚本里的由救援停用；来自别处的只能指出来。
@@ -626,12 +639,15 @@ fn projects(ctx: &Ctx, facts: &Facts, r: &mut Report) {
         let mut usable = facts.scan.installs.iter().filter(|i| i.runtime == rt && i.eligible());
         usable.any(|i| pin.req.matches(rt, &i.version, strict))
     };
+    // 同一个仓库的几个工作树，声明的是同一件事。
+    let mut said = BTreeSet::new();
     let lines: Vec<String> = facts
         .scan
         .projects
         .iter()
         .flat_map(|dir| project::pins(dir))
         .filter(|(rt, pin)| pin.fallback.is_none() && !have(*rt, pin))
+        .filter(|(rt, pin)| said.insert((needs::in_repo(&pin.file), *rt, pin.raw.clone())))
         .map(|(rt, pin)| format!("{}  要求 {} {}", ctx.show(&pin.file), rt.label(), pin.raw))
         .collect();
     if !lines.is_empty() {
@@ -684,6 +700,10 @@ fn leftovers(ctx: &Ctx, facts: &Facts, r: &mut Report) {
         let mut detail = vec![why];
         let fix = match v.successor(&facts.scan.installs) {
             Some(_) => Fix::Rescue,
+            None if venv::carries(&v.root) => {
+                detail.push("它自带一份解释器（建的时候用了 --copies），接不到别的 Python 上".into());
+                Fix::Advice("重建它：在用它的项目目录里运行 codamend，会给出要照着运行的命令".into())
+            }
             None => {
                 detail.push(format!("需要一份 Python {minor} 才能接回；如果已经下载不到，只能重建这个环境"));
                 Fix::Command(format!("codamend install python@{minor} && codamend rescue"))
@@ -840,6 +860,14 @@ fn disposal(i: &Install, all: &[Install]) -> Fix {
 }
 
 fn installs(ctx: &Ctx, facts: &Facts, r: &mut Report) {
+    let doubts = if facts.attached { ctx.doubts(&facts.scan.installs) } else { Vec::new() };
+    if !doubts.is_empty() {
+        let title = format!("登记过的 {} 份运行时在别的项目里，多半是跟着仓库来的", doubts.len());
+        let row = |i: &&Install| format!("{} {}  {}", i.runtime.label(), i.version, ctx.show(&i.root));
+        let why = "旧版只看路径像不像，把它们当成了版本管理器装的。它们是什么程序由那个仓库说了算，不该拿来到处用";
+        let detail = doubts.iter().map(row).chain([why.to_owned()]).collect();
+        r.add("REGISTERED_IN_PROJECT", Level::Warning, title, detail, Fix::Rescue);
+    }
     for i in &facts.scan.installs {
         if let Health::Broken { reason } = &i.health {
             let version = if i.version.nums == [0] { String::new() } else { format!(" {}", i.version) };

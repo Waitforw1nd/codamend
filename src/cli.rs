@@ -18,22 +18,26 @@ use crate::{
     install,
     journal::{Journal, Status, Step},
     model::{Health, Install, OwnerKind, Runtime},
+    needs::{self, Gap, Miss},
+    overview::{self, Overview},
+    pkgs::{Env, Kind},
     probe, project,
     rc::Flaw,
     rescue::{self, Change, Done, Plan, Wish},
     resolve, scan, shim,
     state::{Ctx, Matching},
     sys,
-    ui::{self, bold, cyan, dim, green, human, red, table, tilde, yellow},
+    ui::{self, bold, cyan, dim, green, human, red, table, yellow},
     version::{Req, Version},
+    web,
 };
 
 #[derive(Parser)]
 #[command(
     name = "codamend",
     version,
-    about = "盘点、收编并修复本机开发工具链（Node.js / Python / Java / Go）",
-    help_template = "{about}\n\n用法：codamend [命令]\n\n{subcommands}\n\n不带命令时显示当前状态。每个命令都可以加 --help 查看详情。\n",
+    about = "看清本机有什么、缺什么，修好乱掉的开发环境（Node.js / Python / Java / Go）",
+    help_template = "{about}\n\n用法：codamend [命令]\n\n{subcommands}\n\n不带命令时显示全貌。每个命令都可以加 --help 查看详情。\n",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -43,6 +47,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 打开网页版：有什么、缺什么、占了多少地方，一键复制给 AI
+    Open {
+        /// 放进应用菜单，以后点图标就能打开
+        #[arg(long)]
+        pin: bool,
+        /// 只打印网址，不弹出浏览器
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// 查一个包或命令，看本机哪里已经有
+    Have {
+        #[arg(required = true, value_name = "名字")]
+        names: Vec<String>,
+    },
+    /// 给 AI 编程代理的清单：本机有什么、去哪里用
+    Agents {
+        /// 写进全局规则文件并保持更新；不写文件名就写给本机用过的所有 AI 工具
+        #[arg(long, value_name = "文件", num_args = 0..=1)]
+        write: Option<Option<PathBuf>>,
+        /// 从规则文件里拿掉
+        #[arg(long, value_name = "文件", num_args = 0..=1, conflicts_with = "write")]
+        remove: Option<Option<PathBuf>>,
+    },
     /// 全盘盘点工具链
     Scan {
         /// 只扫描这些目录
@@ -69,6 +96,9 @@ enum Cmd {
         /// 指定默认版本，例如 --default node@20，也可以写目录
         #[arg(long = "default", value_name = "版本")]
         defaults: Vec<String>,
+        /// 只输出方案，给程序读
+        #[arg(long, conflicts_with = "apply")]
+        json: bool,
     },
     /// 撤销上一次改动
     Undo {
@@ -95,7 +125,12 @@ enum Cmd {
     /// 说明一条命令会用哪个版本、为什么
     Which { command: String },
     /// 下载版本；在项目目录里不带参数会按项目声明补齐
-    Install { specs: Vec<String> },
+    Install {
+        specs: Vec<String>,
+        /// 本机有一份合适的、只是没有运行过，也另外下载
+        #[arg(long)]
+        fresh: bool,
+    },
     /// 卸载由 codamend 下载的版本
     Uninstall { spec: String },
     /// 登记已有的安装
@@ -128,12 +163,6 @@ enum Cmd {
     Env {
         #[arg(long)]
         fish: bool,
-    },
-    /// 输出给 AI 编程代理的规则
-    Agents {
-        /// 写入规则文件，例如 ~/.claude/CLAUDE.md
-        #[arg(long, value_name = "文件")]
-        write: Option<PathBuf>,
     },
     /// 切换下载源：cn 或 official
     Mirror { source: Option<String> },
@@ -168,7 +197,7 @@ fn hint(text: &str) -> String {
     static HOW: OnceLock<(Option<String>, Vec<String>)> = OnceLock::new();
     let (name, commands) = HOW.get_or_init(|| {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let found = std::env::split_paths(&path).map(|d| d.join("codamend")).find(|p| sys::is_executable(p));
+        let found = sys::path_dirs(&path).map(|d| d.join("codamend")).find(|p| sys::is_executable(p));
         let same = |a: &Path, b: &Path| sys::file_id(a) == sys::file_id(b) || fs::read(a).ok() == fs::read(b).ok();
         let me = std::env::current_exe().ok().filter(|me| !found.is_some_and(|other| same(me, &other)));
         let name = me.map(|p| ui::arg(&p, &sys::real_path(&sys::home_dir().unwrap_or_default())));
@@ -178,6 +207,13 @@ fn hint(text: &str) -> String {
         Some(name) => rename(text, name, commands),
         None => text.to_owned(),
     }
+}
+
+/// 把提示里的 `codamend` 换成 `name`，网页上的命令用。
+pub fn spell(text: &str, name: &str) -> String {
+    static COMMANDS: OnceLock<Vec<String>> = OnceLock::new();
+    let commands = || Cli::command().get_subcommands().map(|c| c.get_name().to_owned()).collect();
+    rename(text, name, COMMANDS.get_or_init(commands))
 }
 
 /// 只替换后面跟着子命令的 `codamend`。“由 codamend 管理”这类叙述，以及已经写了路径的，都不动。
@@ -206,13 +242,23 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     }
     // 试跑程序、启动 shell 都要写临时文件。写不了时每个程序看上去都是坏的，不如直接说清楚。
     let light =
-        matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Agents { .. }));
+        matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Have { .. }));
     if !light && sys::scratch().is_none() {
         bail!("没有地方写临时文件：/tmp 和 /dev/shm 都写满了或不可写。先腾出一点空间再运行");
     }
     let mut ctx = Ctx::load()?;
     // 只看不改的也会启动终端、运行 PATH 里的程序，它们会往家目录里写东西。
-    if matches!(cmd, Some(Cmd::Scan { .. } | Cmd::Doctor { .. } | Cmd::Clean { .. } | Cmd::Uninstall { .. })) {
+    if matches!(
+        cmd,
+        None | Some(
+            Cmd::Open { .. }
+                | Cmd::Agents { .. }
+                | Cmd::Scan { .. }
+                | Cmd::Doctor { .. }
+                | Cmd::Clean { .. }
+                | Cmd::Uninstall { .. }
+        )
+    ) {
         ctx.refuse_sudo()?;
     }
     if !light {
@@ -223,17 +269,31 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
         // 跟不上（比如数据目录写不了）也不妨碍使用，按原来登记的来。
         let _ = shim::catch_up(&mut ctx);
     }
+    let changes = matches!(
+        cmd,
+        Some(
+            Cmd::Rescue { apply: true, .. }
+                | Cmd::Undo { .. }
+                | Cmd::Use { .. }
+                | Cmd::Install { .. }
+                | Cmd::Uninstall { .. }
+                | Cmd::Adopt { .. }
+        )
+    );
     match cmd {
-        None => status(&mut ctx)?,
+        None => home(&mut ctx)?,
+        Some(Cmd::Open { pin, no_browser }) => web::open(&mut ctx, pin, no_browser)?,
+        Some(Cmd::Have { names }) => return have(&ctx, &names),
+        Some(Cmd::Agents { write, remove }) => agents_cmd(&mut ctx, write, remove)?,
         Some(Cmd::Scan { paths, quick, json }) => scan_cmd(&ctx, paths, quick, json)?,
         Some(Cmd::Doctor { json }) => return doctor_cmd(&mut ctx, json),
-        Some(Cmd::Rescue { apply, retire, defaults }) => rescue_cmd(&mut ctx, apply, retire, &defaults)?,
+        Some(Cmd::Rescue { apply, retire, defaults, json }) => rescue_cmd(&mut ctx, apply, json, retire, &defaults)?,
         Some(Cmd::Undo { id, all }) => undo_cmd(&mut ctx, id, all)?,
         Some(Cmd::History) => history(&ctx)?,
         Some(Cmd::Ls { json }) => ls(&ctx, json)?,
         Some(Cmd::Use { spec, project }) => use_cmd(&mut ctx, &spec, project)?,
         Some(Cmd::Which { command }) => which(&mut ctx, &command)?,
-        Some(Cmd::Install { specs }) => install_cmd(&mut ctx, &specs)?,
+        Some(Cmd::Install { specs, fresh }) => install_cmd(&mut ctx, &specs, fresh)?,
         Some(Cmd::Uninstall { spec }) => {
             let (rt, req) = parse_spec(&spec)?;
             let req = req.context("请写明版本，例如 node@20.11.0")?;
@@ -253,9 +313,11 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
             let file = if fish { ctx.layout.env_fish() } else { ctx.layout.env_sh() };
             print!("{}", fs::read_to_string(file).context("还没有接管环境，先运行 codamend rescue")?);
         }
-        Some(Cmd::Agents { write }) => agents_cmd(&mut ctx, write)?,
         Some(Cmd::Mirror { source }) => mirror(&mut ctx, source.as_deref())?,
         Some(Cmd::DumpEnv { .. }) => unreachable!(),
+    }
+    if changes {
+        update_told(&mut ctx);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -335,7 +397,13 @@ fn scan_cmd(ctx: &Ctx, paths: Vec<PathBuf>, quick: bool, json: bool) -> Result<(
         .iter()
         .map(|p| fs::canonicalize(p).with_context(|| format!("无法访问 {}", p.display())))
         .collect::<Result<_>>()?;
+    let whole = !quick && roots.is_empty();
     let facts = doctor::gather(ctx, &Gather { full: !quick, sizes: true, roots, ..Default::default() });
+    if whole {
+        let o = Overview::new(ctx, &facts);
+        keep(ctx, &facts, &o);
+        held(ctx, &o);
+    }
     let scan = &facts.scan;
     if json {
         let (installs, venvs, projects) = (&scan.installs, &scan.venvs, &scan.projects);
@@ -346,13 +414,19 @@ fn scan_cmd(ctx: &Ctx, paths: Vec<PathBuf>, quick: bool, json: bool) -> Result<(
     if scan.stats.denied > 0 {
         say!("{}", dim(&format!("有 {} 个目录没有权限进入，已跳过", scan.stats.denied)));
     }
+    if scan.odd > 0 {
+        let why = "名字没法原样写出来（不是 UTF-8 编码，或者带着换行之类的字符）";
+        say!("{}", dim(&format!("有 {} 处的{why}，已跳过", scan.odd)));
+    }
     for rt in Runtime::ALL {
         let list: Vec<&Install> = scan.installs.iter().filter(|i| i.runtime == rt).collect();
         if list.is_empty() {
             continue;
         }
         let total: u64 = list.iter().filter_map(|i| i.size).sum();
-        say!("\n{}  {} 份，共 {}", bold(rt.label()), list.len(), human(total));
+        // 系统自带的和别的程序在同一个目录里，算不出它占多少。
+        let total = if total > 0 { format!("，共 {}", human(total)) } else { String::new() };
+        say!("\n{}  {} 份{total}", bold(rt.label()), list.len());
         let used = facts.hits[0].get(&rt).and_then(|h| h.exe.as_ref());
         let rows: Vec<Vec<String>> = list
             .iter()
@@ -376,7 +450,7 @@ fn scan_cmd(ctx: &Ctx, paths: Vec<PathBuf>, quick: bool, json: bool) -> Result<(
             .collect();
         table(2, &rows);
     }
-    let dup = clean::duplicates(ctx, &scan.installs, &clean::Used::default());
+    let dup = clean::duplicates(ctx, &scan.installs, &clean::Used::default(), false);
     let bytes: u64 = dup.iter().filter_map(|d| d.install.size).sum();
     say!();
     if !dup.is_empty() {
@@ -418,7 +492,7 @@ fn show_finding(f: &Finding) {
         Level::Warning => yellow("警告"),
         Level::Info => cyan("提示"),
     };
-    say!("\n{mark}  {}  {}", bold(&f.title), dim(f.code));
+    say!("\n{mark}  {}  {}", bold(&f.title), dim(&f.code));
     for line in &f.detail {
         say!("      {line}");
     }
@@ -484,7 +558,7 @@ fn summary(findings: &[Finding]) -> String {
     format!("严重 {}，警告 {}，提示 {}", n(Level::Critical), n(Level::Warning), n(Level::Info))
 }
 
-fn rescue_cmd(ctx: &mut Ctx, apply: bool, retire: Vec<String>, defaults: &[String]) -> Result<()> {
+fn rescue_cmd(ctx: &mut Ctx, apply: bool, json: bool, retire: Vec<String>, defaults: &[String]) -> Result<()> {
     let (mut picks, mut named) = (Vec::new(), Vec::new());
     for text in defaults {
         if is_place(text) {
@@ -506,6 +580,11 @@ fn rescue_cmd(ctx: &mut Ctx, apply: bool, retire: Vec<String>, defaults: &[Strin
     facts.scan.installs.extend(named);
     let before = doctor::diagnose(ctx, &facts);
     let plan = rescue::plan(ctx, &facts, &rescue::Options { defaults: picks })?;
+    if json {
+        // 占一行，和标准错误里的提示混在一起也认得出来。
+        say!("{}", serde_json::json!({ "attached": facts.attached, "parts": outline(ctx, &plan) }));
+        return Ok(());
+    }
     show_plan(ctx, &plan, apply);
     if !apply {
         // 给过的选项都要带上，否则照抄执行的就不是眼前这份方案。
@@ -528,104 +607,144 @@ fn rescue_cmd(ctx: &mut Ctx, apply: bool, retire: Vec<String>, defaults: &[Strin
     Ok(())
 }
 
+/// 方案里的一节，命令行和网页都照它显示。
+#[derive(serde::Serialize)]
+struct Part {
+    title: String,
+    /// `warn`、`good`，或者空着。
+    tone: &'static str,
+    rows: Vec<Vec<String>>,
+    notes: Vec<String>,
+}
+
+fn part(title: impl Into<String>, rows: Vec<Vec<String>>) -> Part {
+    Part { title: title.into(), tone: "", rows, notes: Vec::new() }
+}
+
 fn show_plan(ctx: &Ctx, plan: &Plan, applying: bool) {
     say!("{}", bold(if applying { "执行救援方案" } else { "救援方案（还没有改动任何东西）" }));
-    say!("\n  登记 {} 份现有安装，不下载、不搬动", plan.adopt.len());
-    for rt in Runtime::ALL {
-        let list: Vec<String> = plan.adopt.iter().filter(|i| i.runtime == rt).map(|i| i.version.to_string()).collect();
-        if !list.is_empty() {
-            say!("    {:<9}{}", rt.label(), list.join(" · "));
-        }
-    }
-    say!("\n  默认版本");
-    let row = |d: &rescue::Chosen| {
-        vec![d.runtime.command().into(), label(&d.install), ctx.show(&d.install.root), dim(&d.why)]
+    let colored = |cell: String| match cell.as_str() {
+        "停用" | "删除" => yellow(&cell),
+        "改为" | "接入" | "改回" => green(&cell),
+        _ => cell,
     };
-    let kept = |k: &rescue::Python| {
-        vec!["python".into(), k.version.to_string(), ctx.show(&k.path), dim("与 python3 不同，保持不动")]
-    };
-    table(4, &plan.defaults.iter().map(row).chain(plan.python.iter().map(kept)).collect::<Vec<_>>());
-    for (d, twin) in plan.defaults.iter().filter_map(|d| Some((d, d.twin.as_ref()?))) {
-        let how = format!("codamend rescue --default {}", ctx.arg(twin));
-        say!("      {}", dim(&hint(&format!("{} 不止一份，要用 {} 那份：{how}", d.install.spec(), ctx.show(twin)))));
-    }
-    show_changes(plan);
-    for l in &plan.left {
-        say!("\n  {} 不接管，照旧用 {}  {}", l.runtime.command(), l.version, dim(&ctx.show(&l.path)));
-        say!("    {}。{}", l.why, l.how);
-    }
-    for (label, env) in &plan.inside {
-        say!("\n  {label} 一打开就激活了 {}，里面的 python 照旧归它", ctx.show(env));
-    }
-    if !plan.blind.is_empty() {
-        let text = format!("看不到 {} 用的是哪个版本，原因见 codamend doctor。", plan.blind.join("、"));
-        say!("\n  {}执行后那里也会变成上面的版本", yellow(&text));
-    }
-    if !plan.edits.is_empty() {
-        say!("\n  启动脚本");
-    }
-    for e in &plan.edits {
-        let state = if e.created { "（新建）" } else { "" };
-        say!("    {}{state}", bold(&ctx.show(&e.path)));
-        for i in &e.issues {
-            say!("      {} 第 {} 行  {}", yellow("停用"), i.line + 1, i.text);
-            say!("             {}", dim(&i.detail));
-            if let (Flaw::Clobber, Some(new)) = (i.flaw, &i.replace) {
-                say!("      {}         {new}", green("改为"));
+    for part in outline(ctx, plan) {
+        say!(
+            "\n  {}",
+            match part.tone {
+                "warn" => yellow(&part.title),
+                "good" => green(&part.title),
+                _ => part.title,
             }
-        }
-        say!("      {} 加载 {}", green("接入"), ctx.show(&ctx.layout.env_sh()));
-        if e.opaque {
-            say!("             {}", dim("这个文件的结构无法可靠识别，其余内容一行不动"));
-        }
-    }
-    if !plan.venvs.is_empty() {
-        say!("\n  失效的虚拟环境（已装的包都还在，只是重新接上解释器）");
-        let rows: Vec<_> =
-            plan.venvs.iter().map(|(v, i)| vec![ctx.show(&v.root), format!("接回 Python {}", i.version)]).collect();
-        table(4, &rows);
-    }
-    if !plan.links.is_empty() {
-        say!("\n  命令链接");
-        for step in &plan.links {
-            if let Step::Link { path, before, after, .. } = step {
-                let old = before.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
-                match after {
-                    None => {
-                        say!("    {} {}  {}", yellow("删除"), ctx.show(path), dim(&format!("→ {old}（已不存在）")))
-                    }
-                    Some(new) => say!("    {} {}  {old} → {}", green("改回"), path.display(), new.display()),
-                }
-            }
-        }
-    }
-    if !plan.follows.is_empty() {
-        say!("\n  以后进入这些项目会自动换版本，按它们自己的声明");
-        let row = |(file, i): &(PathBuf, Install)| vec![ctx.show(file), i.runtime.command().into(), label(i)];
-        table(4, &plan.follows.iter().take(8).map(row).collect::<Vec<_>>());
-        if plan.follows.len() > 8 {
-            say!("    ……还有 {} 个", plan.follows.len() - 8);
-        }
-    }
-    if !plan.unknown.is_empty() {
-        say!("\n  没有登记（不在 PATH 里，来源不明，没有运行过）。确认可信后：codamend adopt <目录>");
-        let rows: Vec<_> = plan.unknown.iter().map(|i| vec![i.spec(), ctx.show(&i.root)]).collect();
-        table(4, &rows);
-    }
-    if plan.is_noop() {
-        say!("\n  {}", green("启动脚本、虚拟环境和命令链接都不需要改动"));
+        );
+        table(4, &part.rows.into_iter().map(|row| row.into_iter().map(colored).collect()).collect::<Vec<_>>());
+        part.notes.iter().for_each(|note| say!("      {}", dim(&hint(note))));
     }
 }
 
-fn show_changes(plan: &Plan) {
-    if plan.changes.is_empty() {
-        say!("\n  各个入口现有的版本都不变");
-        return;
+/// 方案的全部内容。
+fn outline(ctx: &Ctx, plan: &Plan) -> Vec<Part> {
+    let versions = |rt: Runtime| -> Vec<String> {
+        plan.adopt.iter().filter(|i| i.runtime == rt).map(|i| i.version.to_string()).collect()
+    };
+    let adopted = Runtime::ALL.into_iter().map(|rt| (rt, versions(rt))).filter(|(_, list)| !list.is_empty());
+    let adopted = adopted.map(|(rt, list)| vec![rt.label().into(), list.join(" · ")]).collect();
+    let mut out = vec![part(format!("登记 {} 份现有安装，不下载、不搬动", plan.adopt.len()), adopted)];
+    if !plan.dropped.is_empty() {
+        let rows = plan.dropped.iter().map(|i| vec![i.spec(), ctx.show(&i.root)]).collect();
+        let note = "以前登记过，但它在一个项目里，多半是跟着仓库来的。确实要用：codamend adopt <目录>";
+        out.push(Part { notes: vec![note.into()], ..part("不再登记", rows) });
     }
-    say!("\n  会变的版本");
+
+    let row = |d: &rescue::Chosen| {
+        vec![d.runtime.command().into(), label(&d.install), ctx.show(&d.install.root), d.why.clone()]
+    };
+    let kept = |k: &rescue::Python| {
+        vec!["python".into(), k.version.to_string(), ctx.show(&k.path), "与 python3 不同，保持不动".into()]
+    };
+    let mut defaults = part("默认版本", plan.defaults.iter().map(row).chain(plan.python.iter().map(kept)).collect());
+    for (d, twin) in plan.defaults.iter().filter_map(|d| Some((d, d.twin.as_ref()?))) {
+        let how = format!("codamend rescue --default {}", ctx.arg(twin));
+        defaults.notes.push(format!("{} 不止一份，要用 {} 那份：{how}", d.install.spec(), ctx.show(twin)));
+    }
+    out.push(defaults);
+    out.push(changed(plan));
+    for l in &plan.left {
+        let title = format!("{} 不接管，照旧用 {}  {}", l.runtime.command(), l.version, ctx.show(&l.path));
+        out.push(Part { notes: vec![format!("{}。{}", l.why, l.how)], ..part(title, Vec::new()) });
+    }
+    for (label, env) in &plan.inside {
+        let title = format!("{label} 一打开就激活了 {}，里面的 python 照旧归它", ctx.show(env));
+        out.push(part(title, Vec::new()));
+    }
+    if !plan.blind.is_empty() {
+        let text = format!("看不到 {} 用的是哪个版本，原因见 codamend doctor。", plan.blind.join("、"));
+        out.push(Part { tone: "warn", ..part(text + "执行后那里也会变成上面的版本", Vec::new()) });
+    }
+    for e in &plan.edits {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for i in &e.issues {
+            rows.push(vec!["停用".into(), format!("第 {} 行  {}", i.line + 1, i.text)]);
+            rows.push(vec![String::new(), i.detail.clone()]);
+            if let (Flaw::Clobber, Some(new)) = (i.flaw, &i.replace) {
+                rows.push(vec!["改为".into(), new.clone()]);
+            }
+        }
+        rows.push(vec!["接入".into(), format!("加载 {}", ctx.show(&ctx.layout.env_sh()))]);
+        if e.opaque {
+            rows.push(vec![String::new(), "这个文件的结构无法可靠识别，其余内容一行不动".into()]);
+        }
+        let state = if e.created { "（新建）" } else { "" };
+        out.push(part(format!("启动脚本  {}{state}", ctx.show(&e.path)), rows));
+    }
+    if !plan.venvs.is_empty() {
+        let row = |(v, i): &(crate::venv::Venv, Install)| vec![ctx.show(&v.root), format!("接回 Python {}", i.version)];
+        let title = "失效的虚拟环境（已装的包都还在，只是重新接上解释器）";
+        out.push(part(title, plan.venvs.iter().map(row).collect()));
+    }
+    let links: Vec<Vec<String>> = plan
+        .links
+        .iter()
+        .filter_map(|step| {
+            let Step::Link { path, before, after, .. } = step else { return None };
+            let old = before.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+            Some(match after {
+                None => vec!["删除".into(), ctx.show(path), format!("→ {old}（已不存在）")],
+                Some(new) => vec!["改回".into(), path.display().to_string(), format!("{old} → {}", new.display())],
+            })
+        })
+        .collect();
+    if !links.is_empty() {
+        out.push(part("命令链接", links));
+    }
+    if !plan.follows.is_empty() {
+        let row = |(file, i): &(PathBuf, Install)| vec![ctx.show(file), i.runtime.command().into(), label(i)];
+        let rows = plan.follows.iter().take(8).map(row).collect();
+        let mut follows = part("以后进入这些项目会自动换版本，按它们自己的声明", rows);
+        if plan.follows.len() > 8 {
+            follows.notes.push(format!("还有 {} 个", plan.follows.len() - 8));
+        }
+        out.push(follows);
+    }
+    if !plan.unknown.is_empty() {
+        let title = "没有登记（不在 PATH 里，来源不明，没有运行过）。确认可信后：codamend adopt <目录>";
+        out.push(part(title, plan.unknown.iter().map(|i| vec![i.spec(), ctx.show(&i.root)]).collect()));
+    }
+    if plan.is_noop() {
+        out.push(Part {
+            tone: "good", ..part("启动脚本、虚拟环境和命令链接都不需要改动", Vec::new())
+        });
+    }
+    out
+}
+
+fn changed(plan: &Plan) -> Part {
+    if plan.changes.is_empty() {
+        return part("各个入口现有的版本都不变", Vec::new());
+    }
     let place = |c: &Change| if c.scenes.is_empty() { "所有入口".into() } else { c.scenes.join("、") };
-    let row = |c: &Change| vec![c.what.to_owned(), yellow(&format!("{} → {}", c.from, c.to)), place(c)];
-    table(4, &plan.changes.iter().map(row).collect::<Vec<_>>());
+    let row = |c: &Change| vec![c.what.to_owned(), format!("{} → {}", c.from, c.to), place(c)];
+    let mut out = part("会变的版本", plan.changes.iter().map(row).collect());
     let mut olds: Vec<&Version> = plan.changes.iter().filter(|c| c.what == "JAVA_HOME").map(|c| &c.from).collect();
     olds.sort();
     olds.dedup();
@@ -636,8 +755,9 @@ fn show_changes(plan: &Plan) {
             Some(i) => format!("想都用 {old}：codamend rescue --default {}", i.spec()),
             None => format!("{old} 那份不在固定的位置，没法登记。想都用它，先挪好再运行 codamend adopt <目录>"),
         };
-        say!("      {}", dim(&hint(&format!("Maven、Gradle 跟着 JAVA_HOME 走。{how}"))));
+        out.notes.push(format!("Maven、Gradle 跟着 JAVA_HOME 走。{how}"));
     }
+    out
 }
 
 fn show_done(ctx: &Ctx, before: &Facts, old: &[Finding], done: &Done) {
@@ -754,11 +874,10 @@ fn history(ctx: &Ctx) -> Result<()> {
 fn ls(ctx: &Ctx, json: bool) -> Result<()> {
     let defaults = doctor::defaults(ctx);
     let is_default = |i: &Install| defaults.get(&i.runtime) == Some(&i.exe);
+    // 不再用的那些只为撤销留着，见 `Ctx::disown`。
+    let shown = || ctx.state.installs.iter().filter(|i| i.eligible() || is_default(i));
     if json {
-        let list: Vec<_> = ctx
-            .state
-            .installs
-            .iter()
+        let list: Vec<_> = shown()
             .map(|i| {
                 serde_json::json!({
                     "runtime": i.runtime, "version": i.version, "default": is_default(i),
@@ -772,10 +891,7 @@ fn ls(ctx: &Ctx, json: bool) -> Result<()> {
         say!("还没有登记任何版本，运行 codamend rescue 收编本机已有的");
         return Ok(());
     }
-    let rows: Vec<Vec<String>> = ctx
-        .state
-        .installs
-        .iter()
+    let rows: Vec<Vec<String>> = shown()
         .map(|i| {
             vec![
                 if is_default(i) { green("●") } else { " ".into() },
@@ -796,18 +912,19 @@ fn use_cmd(ctx: &mut Ctx, spec: &str, in_project: bool) -> Result<()> {
         anyhow::ensure!(!in_project, "声明文件里只能写版本，例如 codamend use node@20 --project");
         let _lock = ctx.begin()?;
         let found = identify(ctx, Path::new(spec))?;
-        ctx.adopt(found.iter().cloned());
+        ctx.pick(found.clone());
         return found.iter().try_for_each(|install| choose(ctx, install));
     }
     let (rt, req) = parse_spec(spec)?;
     anyhow::ensure!(req.is_some() || !in_project, "请写明版本，例如 {}@20", rt.id());
     let _lock = ctx.begin()?;
     // 刚用 nvm、uv 等装好的可能还没登记。
-    ctx.adopt(scan::known(ctx, rt));
+    ctx.adopt(scan::known(ctx, rt, scan::around(ctx)));
     // 明确点名时不沿用默认版本，取符合要求的最高版本；没写版本就取功能完整的最高版本。
+    let sure = ctx.sure();
     let hit = match &req {
-        Some(req) => resolve::highest(ctx, rt, req, true),
-        None => install::present(ctx, rt, &Req::Any, true),
+        Some(req) => resolve::highest(&sure, rt, req, true),
+        None => install::present(&sure, rt, &Req::Any, true),
     };
     let hit = hit.cloned();
     let install = hit.with_context(|| format!("本机没有 {spec}，先安装：codamend install {spec}"))?;
@@ -834,7 +951,10 @@ fn choose(ctx: &mut Ctx, install: &Install) -> Result<()> {
     let (name, new) = (rt.label(), bold(&install.version.to_string()));
     match old {
         Some(old) if old.exe == install.exe => say!("{name} 默认版本已经是 {new}"),
-        Some(old) if old.version != install.version => say!("{name} 默认版本：{} → {new}", old.version),
+        // `undo` 撤的是上一次改动文件的操作，多半就是整次接入，换版本不能指望它。
+        Some(old) if old.version != install.version => {
+            say!("{name} 默认版本：{} → {new}    换回去：codamend use {}", old.version, old.spec());
+        }
         // 同一个版本换成了另一份，只写版本号看不出换了什么。
         Some(_) => say!("{name} 默认版本：{new}  {}", ctx.show(&install.root)),
         None => say!("{name} 默认版本：{new}"),
@@ -924,7 +1044,23 @@ fn which(ctx: &mut Ctx, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-fn install_cmd(ctx: &mut Ctx, specs: &[String]) -> Result<()> {
+/// 合适的本机已经有了，只是没有登记过：说在哪，先不下载。`again` 是另外下载的命令。
+fn at_hand(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool, again: &str) -> Result<()> {
+    let fits = |v: &Version| req.matches(rt, v, strict);
+    let ready = ctx.installs_of(rt).any(|i| i.eligible() && i.exe.exists() && fits(&i.version));
+    let last = ctx.inventory().installs;
+    let Some(i) = needs::spare(&last, rt, fits).filter(|i| !ready && i.exe.exists()) else { return Ok(()) };
+    bail!(
+        "本机有一份 {} {}，没有运行过，说不准来路：{}\n  是你自己放在那里的，就直接用它：codamend adopt {}\n  \
+         不是，或者想另外下载一份：{again}",
+        rt.label(),
+        i.version,
+        ctx.show(&i.root),
+        ctx.arg(&i.root)
+    );
+}
+
+fn install_cmd(ctx: &mut Ctx, specs: &[String], fresh: bool) -> Result<()> {
     let mut wanted = Vec::new();
     for s in specs {
         let (rt, req) = parse_spec(s)?;
@@ -937,7 +1073,7 @@ fn install_cmd(ctx: &mut Ctx, specs: &[String]) -> Result<()> {
         for rt in Runtime::ALL {
             let Some(pin) = project::find(rt, &dir, &ctx.home) else { continue };
             any = true;
-            match resolve::best(ctx, rt, &pin.req) {
+            match resolve::best(&ctx.sure(), rt, &pin.req) {
                 Some(i) => say!("{} 需要 {}，已有 {}", rt.id(), pin.raw, i.version),
                 None => wanted.push((rt, pin.req, strict)),
             }
@@ -945,6 +1081,11 @@ fn install_cmd(ctx: &mut Ctx, specs: &[String]) -> Result<()> {
         if !any {
             bail!("当前目录没有声明版本。直接指定：codamend install node@20");
         }
+    }
+    if !fresh {
+        let specs: String = specs.iter().map(|spec| format!(" {}", ctx.arg(Path::new(spec)))).collect();
+        let again = format!("codamend install{specs} --fresh");
+        wanted.iter().try_for_each(|(rt, req, strict)| at_hand(ctx, *rt, req, *strict, &again))?;
     }
     for (rt, req, strict) in wanted {
         let (i, new) = install::ensure(ctx, rt, &req, strict)?;
@@ -967,7 +1108,7 @@ fn adopt(ctx: &mut Ctx, paths: &[PathBuf]) -> Result<()> {
     for i in &good {
         say!("已登记 {}  {}", bold(&i.spec()), ctx.show(&i.root));
     }
-    ctx.adopt(good);
+    ctx.pick(good);
     ctx.save()?;
     shim::refresh(ctx)
 }
@@ -1000,7 +1141,7 @@ fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bo
     let facts = doctor::gather(ctx, &Gather { full: true, sizes: true, ..Default::default() });
     ctx.sync()?;
     let used = clean::Used::gather(ctx, &facts);
-    let list = clean::duplicates(ctx, &facts.scan.installs, &used);
+    let list = clean::duplicates(ctx, &facts.scan.installs, &used, true);
     if all || !paths.is_empty() {
         let record = clean::merge(ctx, &list, &paths)?;
         for s in &record.steps {
@@ -1051,14 +1192,37 @@ fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bo
             "看过了各个入口、项目声明、虚拟环境、链接、脚本、定时任务、系统服务，以及常见编辑器和 AI 代理的配置。";
         say!("  {}", dim(&format!("{seen}写在别处的路径看不到，卸载前再想一想")));
     }
-    let caches = clean::caches(ctx, &used);
-    if !caches.is_empty() {
+    let mut o = Overview::new(ctx, &facts);
+    eprintln!("{}", dim("正在量各个环境和缓存的大小……"));
+    o.weigh_all(ctx, &facts, &used, &|_| {});
+    keep(ctx, &facts, &o);
+    held(ctx, &o);
+    if !o.caches.is_empty() {
         say!("\n{}", bold("大块缓存"));
-        let rows: Vec<Vec<String>> = caches
-            .into_iter()
-            .map(|(d, name, cmd, size)| vec![human(size), name.into(), ctx.show(&d), cyan(&cmd)])
-            .collect();
-        table(2, &rows);
+        let rows = o.caches.iter().map(|c| vec![human(c.size), c.name.clone(), ctx.show(&c.dir), cyan(&c.fix)]);
+        table(2, &rows.collect::<Vec<_>>());
+    }
+    let sums = o.stores();
+    if !sums.is_empty() {
+        say!("\n{}", bold("各处装的包"));
+        for (name, (count, own, waste)) in sums {
+            let waste =
+                if waste > 10 << 20 { format!("，其中 {} 是重复的", human(waste)) } else { String::new() };
+            say!("  {name} {count} 处，{}{waste}", human(own));
+        }
+    }
+    let big = |e: &&Env| e.size.is_some_and(|(own, _)| own > 100 << 20);
+    let mut stores: Vec<&Env> = o.envs.iter().filter(|e| o.disposable(e)).filter(big).collect();
+    stores.sort_by_key(|e| std::cmp::Reverse(e.size));
+    if !stores.is_empty() {
+        say!("\n{}", bold("项目里最占地方的"));
+        let row = |e: &&Env| {
+            let place = if e.kind == Kind::Modules { e.root.join("node_modules") } else { e.root.clone() };
+            let waste = if e.waste > 10 << 20 { format!("{} 重复", human(e.waste)) } else { String::new() };
+            vec![human(e.size.unwrap_or_default().0), ctx.show(&place), dim(&waste)]
+        };
+        table(4, &stores.iter().take(10).map(row).collect::<Vec<_>>());
+        say!("  {}", dim("不再开发的项目可以删掉，要用时按锁文件重装。uv 和 pnpm 会让相同的包只存一份"));
     }
     Ok(())
 }
@@ -1066,7 +1230,7 @@ fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bo
 fn exec(ctx: &Ctx, with: &[String], command: &[OsString]) -> Result<ExitCode> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
-    let mut java = None;
+    let (mut java, mut bins) = (None, Vec::new());
     for text in with {
         let (rt, req) = parse_spec(text)?;
         let raw = text.split_once('@').map(|(_, v)| v).filter(|_| req.is_some());
@@ -1075,6 +1239,12 @@ fn exec(ctx: &Ctx, with: &[String], command: &[OsString]) -> Result<ExitCode> {
         let found = req.and_then(|r| resolve::pick(ctx, rt, &r, true).cloned());
         let found = found.with_context(|| format!("本机没有 {text}，先安装：codamend install {text}"))?;
         cmd.env(resolve::override_var(rt), raw);
+        // 还没有默认版本的，没有垫片来挑，直接把那一份放进 PATH。
+        if !ctx.layout.shims().join(rt.command()).exists() {
+            let place = ctx.arg(&found.exe);
+            anyhow::ensure!(found.exclusive(), "{} 还没有接管，没法只在这里换它。直接运行 {place}", rt.command());
+            bins.push(found.bin().to_owned());
+        }
         if rt == Runtime::Java {
             java = Some(found.root);
         }
@@ -1086,31 +1256,145 @@ fn exec(ctx: &Ctx, with: &[String], command: &[OsString]) -> Result<ExitCode> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let front = ctx.layout.path_entry();
     let rest = std::env::split_paths(&path).filter(|dir| sys::real_path(dir) != ctx.layout.shims());
-    cmd.env("PATH", std::env::join_paths(std::iter::once(front).chain(rest))?);
+    cmd.env("PATH", std::env::join_paths(std::iter::once(front).chain(bins).chain(rest))?);
     Err(sys::replace_process(&mut cmd)).with_context(|| format!("无法运行 {}", command[0].display()))
 }
 
-fn agents_cmd(ctx: &mut Ctx, write: Option<PathBuf>) -> Result<()> {
-    let Some(file) = write else {
-        print!("{}", agents::rules());
-        return Ok(());
-    };
-    let path = if file.is_absolute() { file } else { cwd().join(file) };
-    let before = match fs::read_to_string(&path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("无法读取 {}", path.display())),
-    };
-    let after = agents::merge(before.as_deref().unwrap_or_default());
-    if before.as_ref() == Some(&after) {
-        say!("{} 已是最新", ctx.show(&path));
+/// 盘点一遍并记下来，写给 AI 的清单也跟着更新。
+fn look(ctx: &mut Ctx) -> Result<(Facts, Overview)> {
+    let full = overview::first_time(ctx);
+    if full {
+        eprintln!("{}", dim("第一次使用，正在全盘扫描……"));
+    }
+    let (facts, mut o) = overview::gather(ctx, full);
+    ctx.sync()?;
+    o.findings = doctor::diagnose(ctx, &facts);
+    keep(ctx, &facts, &o);
+    Ok((facts, o))
+}
+
+/// 结果只是缓存，写不进去也不影响这一次，但要说一声。
+fn keep(ctx: &Ctx, facts: &Facts, o: &Overview) {
+    let failed = facts.unsaved.clone().or_else(|| Some(format!("{:#}", o.save(ctx).err()?)));
+    if let Some(why) = failed {
+        eprintln!("{}", yellow(&format!("盘点的结果没能记下来，下次要重新扫描：{why}")));
+    }
+    for file in agents::refresh(ctx, o) {
+        eprintln!("{}", dim(&format!("本机的环境有变化，已更新 {} 里给 AI 的清单", ctx.show(&file))));
+    }
+}
+
+/// 有的规则文件不敢自动更新，说明是哪个、为什么。
+fn held(ctx: &Ctx, o: &Overview) {
+    for (file, why) in agents::held(ctx, o) {
+        eprintln!("{}", yellow(&format!("没有更新 {}：{why}", ctx.show(&file))));
+        if agents::is_on(&file) {
+            eprintln!("  {}", hint(&format!("换成最新的：codamend agents --write {}", ctx.arg(&file))));
+        }
+    }
+}
+
+/// 换了版本之后，写给 AI 的清单要跟着变。没有写出去过就不用费这个时间。
+fn update_told(ctx: &mut Ctx) {
+    let last = Overview::cached(ctx);
+    if !agents::told(ctx, &last).is_empty()
+        && let Ok((_, o)) = look(ctx)
+    {
+        held(ctx, &o);
+    }
+}
+
+fn agents_cmd(ctx: &mut Ctx, write: Option<Option<PathBuf>>, remove: Option<Option<PathBuf>>) -> Result<()> {
+    let (_, o) = look(ctx)?;
+    if let Some(file) = remove {
+        let files = match file {
+            Some(file) => agents::files(&o, Some(file))?,
+            None => agents::told(ctx, &o),
+        };
+        let out = agents::remove(ctx, &files)?;
+        let steps = out.record.iter().flat_map(|r| &r.steps);
+        steps.for_each(|s| say!("已从 {} 拿掉清单", ctx.show(s.path())));
+        for file in &out.edited {
+            say!("  {}", yellow(&format!("{} 的清单里有改过的内容，一起拿掉了。找回：codamend undo", ctx.show(file))));
+        }
+        untouched(ctx, &out)?;
+        if out.record.is_none() {
+            bail!("没有写过清单");
+        }
         return Ok(());
     }
-    let _lock = ctx.begin()?;
-    let step = Step::Write { path: path.clone(), before, after, why: "写入 AI 代理规则".into() };
-    Journal::open(ctx.layout.journal()).apply("AI 代理规则", vec![step])?;
-    say!("已写入 {}，撤销：codamend undo", ctx.show(&path));
-    Ok(())
+    let Some(file) = write else {
+        held(ctx, &o);
+        print!("{}", agents::prompt(ctx, &o));
+        // 有人在看的时候才提醒，输出可能正被复制走。
+        if std::io::IsTerminal::is_terminal(&std::io::stdout())
+            && agents::told(ctx, &o).is_empty()
+            && !o.tools.is_empty()
+        {
+            let names: Vec<&str> = o.tools.iter().map(|t| t.name.as_str()).collect();
+            say!(
+                "\n{}",
+                dim(&hint(&format!("直接写进 {}，以后的新对话都会先看它：codamend agents --write", names.join("、"))))
+            );
+        }
+        return Ok(());
+    };
+    let files = agents::files(&o, file)?;
+    let out = agents::write(ctx, &o, &files)?;
+    let done: Vec<&Path> = out.record.iter().flat_map(|r| r.steps.iter().map(Step::path)).collect();
+    for file in files.iter().filter(|f| !out.skipped.iter().any(|(path, _)| path == *f)) {
+        let state = if done.contains(&file.as_path()) { "已写入" } else { "已是最新" };
+        say!("{state}  {}", ctx.show(file));
+        if file.ancestors().skip(1).any(|dir| dir.join(".git").exists() && !ctx.home.starts_with(dir)) {
+            say!("  {}", yellow("它在一个 git 仓库里。清单只适合这台机器，不要提交给别人用"));
+        }
+        if out.edited.contains(file) {
+            say!("  {}", yellow("清单里原来有改过的内容，已经换成最新的。找回：codamend undo"));
+        }
+    }
+    if out.record.is_some() {
+        say!("已经打开的对话要重开才会读到。撤销：codamend undo");
+    }
+    untouched(ctx, &out)
+}
+
+/// 说明哪些规则文件没有动、为什么。
+fn untouched(ctx: &Ctx, out: &agents::Outcome) -> Result<()> {
+    if out.skipped.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = out.skipped.iter().map(|(file, why)| format!("没有动 {}：{why}", ctx.show(file))).collect();
+    bail!(list.join("\n"))
+}
+
+fn have(ctx: &Ctx, names: &[String]) -> Result<ExitCode> {
+    if overview::first_time(ctx) {
+        eprintln!("{}", hint(&dim("还没有盘点过，只看得到常见位置。先运行一次 codamend scan")));
+    }
+    let env = overview::vars();
+    let mut all = true;
+    for name in names {
+        let list = overview::find(ctx, name, &env);
+        all &= list.iter().any(|p| p.unfit.is_empty());
+        if list.is_empty() {
+            let near = overview::near(ctx, name);
+            let near =
+                if near.is_empty() { String::new() } else { format!("  名字相近的有 {}", near.join("、")) };
+            say!("{}  本机没有{}", bold(name), dim(&near));
+            continue;
+        }
+        say!("{}", bold(name));
+        let row = |p: &overview::Place| {
+            let version =
+                if p.unfit.is_empty() { p.version.clone() } else { format!("{} {}", p.version, yellow(&p.unfit)) };
+            vec![version, p.place.clone(), cyan(&hint(&p.how))]
+        };
+        table(2, &list.iter().take(12).map(row).collect::<Vec<_>>());
+        if list.len() > 12 {
+            say!("  ……还有 {} 处", list.len() - 12);
+        }
+    }
+    Ok(if all { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn mirror(ctx: &mut Ctx, source: Option<&str>) -> Result<()> {
@@ -1134,35 +1418,116 @@ fn mirror(ctx: &mut Ctx, source: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn status(ctx: &mut Ctx) -> Result<()> {
-    if !doctor::attached(ctx) {
-        say!("codamend {}：还没有接管环境\n", env!("CARGO_PKG_VERSION"));
-        say!("  codamend scan      盘点本机所有工具链");
-        say!("  codamend doctor    诊断环境问题");
-        say!("  codamend rescue    查看修复方案");
-        return Ok(());
+/// 不带命令时显示的全貌：有什么、缺什么、占了多少地方。
+fn home(ctx: &mut Ctx) -> Result<()> {
+    let (_, o) = look(ctx)?;
+    held(ctx, &o);
+    let mut rows: Vec<[String; 3]> = Vec::new();
+    let mut add = |name: &str, text: String, how: &str| {
+        let again = rows.iter().rev().find(|r| !r[0].is_empty()).is_some_and(|r| r[0] == name);
+        rows.push([if again { String::new() } else { name.into() }, text, how.into()]);
+    };
+    let shown = |rt: Runtime| {
+        let (live, others) = (o.version(rt)?, o.others(rt));
+        let more = if others.len() > 3 { format!(" 等 {} 个", others.len()) } else { String::new() };
+        let some = others.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+        let some = if some.is_empty() { some } else { format!("（还有 {some}{more}）") };
+        Some(format!("{} {}{some}", rt.label(), bold(&live)))
+    };
+    let live: Vec<String> = Runtime::ALL.into_iter().filter_map(shown).collect();
+    add("本机", if live.is_empty() { "终端里没有 Node.js、Python、Java、Go".into() } else { live.join(" · ") }, "");
+    let hidden = o.hidden().into_iter().map(|(name, path)| format!("{name}（{}）", ctx.show(path)));
+    let hidden: Vec<String> = hidden.collect();
+    if !hidden.is_empty() {
+        add("本机", format!("装了但不在 PATH 里：{}", hidden.join("、")), "");
     }
+    for i in Runtime::ALL.into_iter().filter_map(|rt| o.unproven(rt)) {
+        let text = format!("有一份 {} {} 没有运行过，要你确认：{}", i.runtime.label(), i.version, ctx.show(&i.root));
+        add("本机", text, &format!("codamend adopt {}", ctx.arg(&i.root)));
+    }
+    let absent = o.wanting();
+    if !absent.is_empty() {
+        add("本机", format!("没有 {}", absent.join("、")), "");
+    }
+    for (name, (count, own, waste)) in o.stores() {
+        let size = if o.weighed.is_empty() { String::new() } else { format!("，{}", human(own)) };
+        let extra = if waste > 100 << 20 { format!("，其中 {} 重复", human(waste)) } else { String::new() };
+        add("包", format!("{name} {count} 处{size}{extra}"), "");
+    }
+    let lacks = o.lacks();
+    for lack in lacks.iter().take(4) {
+        let text = format!("{}，{} 个项目要用", bold(&lack.gap.what), lack.projects.len());
+        add("缺什么", text, &command(ctx, &lack.gap, None));
+    }
+    if lacks.len() > 4 {
+        add("缺什么", format!("还有 {} 样", lacks.len() - 4), "");
+    }
+    if o.bare() > 0 {
+        add("缺什么", format!("{} 个项目的依赖没装齐", o.bare()), "");
+    }
+    if let Some(top) = o.caches.first() {
+        let all: u64 = o.caches.iter().map(|c| c.size).sum();
+        let text = format!("{} 可以清，最大的是 {} {}", human(all), top.name, human(top.size));
+        add("缓存", text, "codamend clean");
+    }
+    let serious: Vec<_> = o.findings.iter().filter(|f| f.level != Level::Info).collect();
+    if !serious.is_empty() {
+        let (text, how) = match serious.iter().filter(|f| f.fix == Fix::Rescue).count() {
+            0 => (String::new(), "codamend doctor"),
+            n if n == serious.len() => ("，都可以自动修复".into(), "codamend rescue"),
+            n => (format!("，{n} 个可以自动修复"), "codamend rescue"),
+        };
+        add("环境", format!("{} 个问题{text}", serious.len()), how);
+    }
+    here(ctx, &o).into_iter().for_each(|(text, how)| add("本项目", text, &how));
+    let told = agents::told(ctx, &o).len();
+    let names: Vec<&str> = o.tools.iter().map(|t| t.name.as_str()).collect();
+    match (told, names.is_empty()) {
+        (0, true) => add("给 AI", "把本机有什么告诉它".into(), "codamend agents"),
+        (0, false) => add("给 AI", format!("{} 还不知道本机有什么", names.join("、")), "codamend agents --write"),
+        _ => add("给 AI", format!("清单已写进 {told} 个规则文件，会自动更新"), ""),
+    }
+    // 右边的命令对齐，但不为了一行特别长的把别的都推远。
+    let wide =
+        rows.iter().filter(|r| !r[2].is_empty()).map(|r| ui::width(&r[1])).filter(|w| *w <= 60).max().unwrap_or(0);
+    for [name, text, how] in rows {
+        let text = if how.is_empty() { text } else { format!("{}  {}", ui::pad(&text, wide), cyan(&how)) };
+        say!("{}  {text}", dim(&ui::pad(&name, 6)));
+    }
+    say!("\n用网页看全部、一键处理：{}", cyan("codamend open"));
+    if o.attached && !ctx.on_path() {
+        remind(ctx);
+    }
+    Ok(())
+}
+
+/// 当前目录的项目：各个运行时会用哪个版本，还缺什么。
+fn here(ctx: &mut Ctx, o: &Overview) -> Vec<(String, String)> {
     let dir = cwd();
-    say!("{}  {}", bold("当前目录"), tilde(&dir, &ctx.home));
-    let mut rows = Vec::new();
-    for rt in Runtime::ALL {
-        if ctx.installs_of(rt).next().is_none() && project::find(rt, &dir, &ctx.home).is_none() {
+    let mut out = Vec::new();
+    for rt in Runtime::ALL.into_iter().filter(|_| o.attached) {
+        if project::find(rt, &dir, &ctx.home).is_none() {
             continue;
         }
-        rows.push(match shim::describe(ctx, rt.command(), &dir) {
+        out.push(match shim::describe(ctx, rt.command(), &dir) {
             Ok((route, why)) => {
                 let what = route.install.as_ref().map_or_else(|| ctx.show(&route.program), label);
-                vec![rt.command().into(), what, dim(&why)]
+                (format!("{} {what}，{why}", rt.command()), String::new())
             }
-            Err(e) => {
-                let first = e.to_string().lines().next().unwrap_or_default().to_owned();
-                vec![rt.command().into(), red("缺失"), first]
-            }
+            Err(e) => (red(e.to_string().lines().next().unwrap_or_default()), "codamend install".into()),
         });
     }
-    table(2, &rows);
-    remind(ctx);
-    Ok(())
+    let project = o.projects.iter().filter(|p| dir.starts_with(&p.root)).max_by_key(|p| p.root.as_os_str().len());
+    // 接入之后，缺运行时的话上面已经说过了。
+    let gaps = project.iter().flat_map(|p| &p.gaps).filter(|g| g.kind != Miss::Runtime || !o.attached);
+    out.extend(gaps.map(|gap| (gap.text.clone(), command(ctx, gap, Some(&dir)))));
+    out
+}
+
+/// 照抄就能补上缺的东西，从 `from` 出发。
+pub fn command(ctx: &Ctx, gap: &Gap, from: Option<&Path>) -> String {
+    let there = gap.here() && !gap.fix.is_empty() && from != Some(&gap.dir);
+    if there { format!("cd {} && {}", ctx.arg(&gap.dir), gap.fix) } else { gap.fix.clone() }
 }
 
 /// clap 的定义错误只在运行时暴露，测试里先查一遍。

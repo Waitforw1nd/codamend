@@ -4,10 +4,14 @@ mod agents;
 mod clean;
 mod cli;
 mod doctor;
+mod git;
 mod install;
 mod journal;
 mod model;
+mod needs;
+mod overview;
 mod owner;
+mod pkgs;
 mod probe;
 mod project;
 mod rc;
@@ -23,6 +27,7 @@ mod ui;
 mod venv;
 mod version;
 mod walk;
+mod web;
 
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 

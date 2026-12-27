@@ -1,0 +1,1647 @@
+/* 界面照 Coda 设计规范 v3.0「辉光」：令牌取自它的 tokens.css，值和名字都没有改。
+   几条容易忘的：卡片和控件没有阴影、描边、横线；品牌蓝只给点火按钮、光和记号；红色只代表危险，总带着图标；没有 emoji。 */
+:root {
+  color-scheme: light;
+
+  --uiBgCanvas: #f4f6f8;
+  --uiBgSurface: #ffffff;
+  --uiBgElevated: #ffffff;
+  --uiInputFocusBg: rgba(20, 23, 29, 0.03);
+  --uiFillSubtle: rgba(20, 23, 29, 0.04);
+  --uiFillDefault: rgba(20, 23, 29, 0.065);
+  --uiFillStrong: rgba(20, 23, 29, 0.1);
+  --uiSegIndicator: #ffffff;
+
+  --uiTextPrimary: #14171d;
+  --uiTextSecondary: #4b5059;
+  --uiTextTertiary: #686d77;
+  --uiBorderControl: #82868e;
+  --uiBorderSubtle: #eaebee;
+
+  --uiInkFill: #14171d;
+  --uiInkFillPressed: #000000;
+  --uiTextOnInk: #ffffff;
+  --uiAccent: #14171d;
+  --uiOnAccent: #ffffff;
+
+  --uiBrand: #2f8adc;
+  --uiBrandFill: #86c5fa;
+  --uiBrandFillPressed: #5aabf1;
+  --uiTextOnBrand: #0b233b;
+  --uiBrandTint: #f0f8ff;
+
+  --uiDangerTint: #fef0ed;
+  --uiDangerText: #b3241f;
+  --uiDangerIcon: #df2b26;
+  --uiWarningTint: #fff1e1;
+  --uiWarningText: #7d5000;
+  --uiWarningIcon: #a96d00;
+  --uiSuccessTint: #e5faea;
+  --uiSuccessText: #0a6d37;
+  --uiSuccessIcon: #0f944c;
+  --uiInfoTint: #f0f8ff;
+  --uiInfoText: #246eb7;
+  --uiInfoIcon: #2f8adc;
+
+  --uiInverseSurface: #1c1f25;
+  --uiInverseText: #f4f6f8;
+
+  --uiGlowCore: rgba(90, 171, 241, 0.6);
+  --uiGlowMid: rgba(90, 171, 241, 0.34);
+  --uiGlowSoft: rgba(90, 171, 241, 0.12);
+  --uiGlowCometCore: rgba(90, 171, 241, 0.8);
+  --uiGlowG1: 0 8px 22px -8px var(--uiGlowCometCore), 0 2px 10px -4px var(--uiGlowMid);
+  --uiGlowG1Pressed: 0 3px 10px -5px var(--uiGlowCometCore);
+
+  --uiHairline: rgba(255, 255, 255, 0);
+  --uiShadowColor: rgba(16, 18, 24, 0.14);
+  --uiShadowSoft: rgba(16, 18, 24, 0.06);
+  --uiShadowFloat: inset 0 0 0 1px var(--uiHairline), 0 2px 6px -2px var(--uiShadowSoft),
+    0 12px 32px -8px var(--uiShadowColor);
+  --uiShadowModal: inset 0 0 0 1px var(--uiHairline), 0 4px 12px -4px var(--uiShadowSoft),
+    0 28px 64px -12px var(--uiShadowColor);
+  --uiShadowPress: inset 0 1px 2px rgba(0, 0, 0, 0.1);
+  --uiShadowPressStrong: inset 0 1px 2px rgba(0, 0, 0, 0.26);
+  --uiFocusPlate: color-mix(in srgb, var(--uiBrand) 16%, transparent);
+  --uiScrim: rgba(13, 14, 17, 0.32);
+
+  --uiFontSans: "Google Sans Flex", "Google Sans", "MiSans", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "Segoe UI Variable Text", "Segoe UI", system-ui, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    "Noto Sans CJK SC", sans-serif;
+  --uiFontMono: "Google Sans Code", "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
+    monospace;
+
+  --uiDurationFast: 140ms;
+  --uiDurationSlow: 280ms;
+  --uiDurationPress: 90ms;
+  --uiDurationSpringPress: 350ms;
+  --uiDurationSpringGentle: 370ms;
+  --uiDurationSpringSnappy: 180ms;
+  --uiEaseStandard: cubic-bezier(0.2, 0, 0, 1);
+  --uiEaseEnter: cubic-bezier(0, 0, 0, 1);
+  --uiEaseInOut: cubic-bezier(0.65, 0, 0.35, 1);
+  --uiSpringPress: var(--uiEaseStandard);
+  --uiSpringGentle: var(--uiEaseStandard);
+}
+
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    --uiSpringGentle: linear(0, 0.0517, 0.1666, 0.3058, 0.4424, 0.5659, 0.671, 0.7577, 0.8251, 0.8768, 0.9154, 0.9435, 0.9637, 0.9776, 0.987, 0.9931, 0.997, 0.9993, 1);
+    --uiSpringPress: linear(0, 0.1465, 0.4459, 0.7576, 0.9921, 1.1214, 1.162, 1.1423, 1.0941, 1.0431, 1.0042, 0.9815, 0.9738, 0.9764, 0.984, 0.9924, 0.9989, 1.0028, 1.0042, 1.0039, 1.0027, 1.0014, 1);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --uiBgCanvas: #0d0e11;
+    --uiBgSurface: #17181c;
+    --uiBgElevated: #1f2125;
+    --uiInputFocusBg: #303338;
+    --uiFillSubtle: rgba(231, 233, 238, 0.05);
+    --uiFillDefault: rgba(231, 233, 238, 0.08);
+    --uiFillStrong: rgba(231, 233, 238, 0.12);
+    --uiSegIndicator: #383b41;
+
+    --uiTextPrimary: #e7e9ee;
+    --uiTextSecondary: #afb3bb;
+    --uiTextTertiary: #8c919a;
+    --uiBorderControl: #71757c;
+    --uiBorderSubtle: #27292d;
+
+    --uiInkFill: #e7e9ee;
+    --uiInkFillPressed: #c9ccd3;
+    --uiTextOnInk: #0d0e11;
+    --uiAccent: #e7e9ee;
+    --uiOnAccent: #0d0e11;
+
+    --uiBrand: #86c5fa;
+    --uiBrandTint: #132643;
+
+    --uiDangerTint: #3e1511;
+    --uiDangerText: #feaba0;
+    --uiDangerIcon: #ff6c5e;
+    --uiWarningTint: #352206;
+    --uiWarningText: #fec57e;
+    --uiWarningIcon: #e49921;
+    --uiSuccessTint: #112d1a;
+    --uiSuccessText: #99e6ad;
+    --uiSuccessIcon: #54c57a;
+    --uiInfoTint: #132643;
+    --uiInfoText: #a7d5fe;
+    --uiInfoIcon: #86c5fa;
+
+    --uiInverseSurface: #e7e9ee;
+    --uiInverseText: #14171d;
+
+    --uiGlowCore: rgba(90, 171, 241, 0.36);
+    --uiGlowMid: rgba(90, 171, 241, 0.2);
+    --uiGlowSoft: rgba(90, 171, 241, 0.07);
+    --uiGlowCometCore: rgba(90, 171, 241, 0.5);
+
+    --uiHairline: rgba(255, 255, 255, 0.07);
+    --uiShadowColor: rgba(0, 0, 0, 0.56);
+    --uiShadowSoft: rgba(0, 0, 0, 0.32);
+    --uiShadowPress: inset 0 1px 2px rgba(0, 0, 0, 0.4);
+    --uiScrim: rgba(0, 0, 0, 0.6);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  min-height: 100vh;
+  margin: 0;
+  background: var(--uiBgCanvas);
+  color: var(--uiTextPrimary);
+  font: 400 14px/20px var(--uiFontSans);
+  font-synthesis-weight: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+pre {
+  margin: 0;
+  padding: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+h1 {
+  font: 600 24px/30px var(--uiFontSans);
+  font-variation-settings: "ROND" 40;
+  letter-spacing: -0.012em;
+}
+
+h2 {
+  font: 600 15px/22px var(--uiFontSans);
+  font-variation-settings: "ROND" 20;
+}
+
+h3 {
+  color: var(--uiTextSecondary);
+  font: 500 12px/16px var(--uiFontSans);
+}
+
+code,
+.mono {
+  font-family: var(--uiFontMono);
+  font-size: 13px;
+}
+
+/* 换页时焦点落在标题上，读屏软件会念出来，不用画框。 */
+h1:focus {
+  outline: none;
+}
+
+.quiet {
+  color: var(--uiTextTertiary);
+}
+
+.small {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* 侧栏直接放在底板上，选中项只有填充和字重。 */
+.side {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: 16px 12px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  margin-bottom: 16px;
+  padding: 0 8px;
+  border-radius: 12px;
+  color: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.brand:focus-visible {
+  outline: none;
+  background: var(--uiFocusPlate);
+}
+
+#nav {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.navItem {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  color: var(--uiTextSecondary);
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.navItem:hover {
+  background: var(--uiFillSubtle);
+  color: var(--uiTextPrimary);
+}
+
+.navItem:focus-visible {
+  outline: none;
+  background: var(--uiFocusPlate);
+  color: var(--uiTextPrimary);
+}
+
+.navItem[aria-current] {
+  background: var(--uiFillDefault);
+  color: var(--uiTextPrimary);
+  font-weight: 600;
+}
+
+.navItem .count {
+  margin-left: auto;
+  color: var(--uiTextTertiary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.navItem .count.alert {
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  background: var(--uiWarningTint);
+  color: var(--uiWarningText);
+  text-align: center;
+}
+
+.navGap {
+  flex: 1;
+}
+
+.stage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 52px;
+  padding: 12px 12px 0;
+  color: var(--uiTextTertiary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stage .busy {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--uiTextSecondary);
+}
+
+.about {
+  color: inherit;
+  text-decoration: none;
+}
+
+.about:hover,
+.about:focus-visible {
+  outline: none;
+  color: var(--uiTextPrimary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* 光只在真的有事在做的时候亮。 */
+.orb {
+  position: relative;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 4px;
+  border-radius: 9999px;
+  background: var(--uiBrand);
+}
+
+.orb::before {
+  position: absolute;
+  inset: -8px;
+  border-radius: inherit;
+  background: radial-gradient(closest-side, var(--uiGlowCore), var(--uiGlowMid) 45%, var(--uiGlowSoft) 72%, transparent);
+  animation: breath 2.4s var(--uiEaseInOut) infinite alternate;
+  content: "";
+}
+
+@keyframes breath {
+  from {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+main {
+  width: 100%;
+  max-width: 1072px;
+  padding: 16px 32px 64px 20px;
+}
+
+.top {
+  position: sticky;
+  z-index: 10;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -16px -12px 0;
+  padding: 16px 12px 12px;
+  background: var(--uiBgCanvas);
+}
+
+#tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.search {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: var(--uiFillDefault);
+  color: var(--uiTextTertiary);
+  cursor: text;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+.search:hover {
+  background: var(--uiFillStrong);
+}
+
+.search:focus-within {
+  background: var(--uiInputFocusBg);
+}
+
+#searchIcon {
+  display: grid;
+}
+
+.search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--uiTextPrimary);
+  font: inherit;
+  caret-color: var(--uiBrand);
+}
+
+.search input::placeholder {
+  color: var(--uiTextTertiary);
+}
+
+.search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+kbd {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--uiFillDefault);
+  font: 500 11px/16px var(--uiFontSans);
+  text-align: center;
+}
+
+.search:focus-within kbd {
+  visibility: hidden;
+}
+
+#view {
+  padding-top: 12px;
+}
+
+.page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.pageHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 4px;
+}
+
+.pageHead > div:first-child {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.pageHead p {
+  margin-top: 4px;
+  color: var(--uiTextSecondary);
+}
+
+.cols,
+.cols > div {
+  display: grid;
+  align-items: start;
+  gap: 12px;
+}
+
+.cols {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* 卡片只靠底色分出来。 */
+.card {
+  min-width: 0;
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--uiBgSurface);
+}
+
+/* 放不下时说明换到下一行，标题不能被挤成一字一行。 */
+.cardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-height: 28px;
+  margin-bottom: 4px;
+}
+
+.cardHead h2 {
+  flex: 1 1 auto;
+}
+
+/* 没有底色的按钮，文字要和卡片里的内容对齐。 */
+.cardHead > a.btn {
+  margin-right: -12px;
+}
+
+.fine {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.fine svg {
+  color: var(--uiSuccessIcon);
+}
+
+/* 点火区：一屏里最该做的那一件事。 */
+.hero {
+  padding: 24px;
+  background: var(--uiBrandTint);
+}
+
+.hero h2 {
+  font-size: 18px;
+  line-height: 26px;
+  letter-spacing: -0.012em;
+}
+
+.hero p {
+  max-width: 60ch;
+  margin-top: 4px;
+  color: var(--uiTextSecondary);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hero .actions {
+  margin-top: 16px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 48px;
+  padding: 10px 0;
+}
+
+.row + .row,
+.fold + .fold,
+.row + .fold,
+.fold + .row {
+  border-top: 1px solid var(--uiBorderSubtle);
+}
+
+.row:last-child {
+  padding-bottom: 4px;
+}
+
+.row > svg:first-child,
+.fold > button > svg:first-child {
+  color: var(--uiTextSecondary);
+}
+
+.rowText {
+  display: grid;
+  flex: 1 1 160px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rowTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* 放不下时在自己这一格里换行，不要整个掉到图标下面去。 */
+.rowName {
+  max-width: calc(100% - 26px);
+}
+
+.rowTitle b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.rowDesc {
+  color: var(--uiTextTertiary);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.rowSide {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.amount {
+  color: var(--uiTextSecondary);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.amount.done {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--uiTextTertiary);
+}
+
+.amount.done svg {
+  color: var(--uiSuccessIcon);
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: var(--uiFillDefault);
+  color: var(--uiTextSecondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.tag.warning {
+  background: var(--uiWarningTint);
+  color: var(--uiWarningText);
+}
+
+.tag.success {
+  background: var(--uiSuccessTint);
+  color: var(--uiSuccessText);
+}
+
+.tag.danger {
+  background: var(--uiDangerTint);
+  color: var(--uiDangerText);
+}
+
+button.tag {
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.tag:hover {
+  background: color-mix(in srgb, currentColor 8%, var(--uiWarningTint));
+}
+
+button.tag:focus-visible {
+  outline: none;
+  background: color-mix(in srgb, currentColor 12%, var(--uiWarningTint));
+}
+
+.tag.warning svg {
+  color: var(--uiWarningIcon);
+}
+
+.tag.success svg {
+  color: var(--uiSuccessIcon);
+}
+
+.tag.danger svg {
+  color: var(--uiDangerIcon);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chips .tag {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.chips .tag i {
+  color: var(--uiTextTertiary);
+  font-style: normal;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 按钮：按下 90 毫秒下沉并缩小，松开弹回；状态层叠一层文字色。 */
+.btn {
+  --scale: 0.96;
+  --time: var(--uiDurationSpringPress);
+  --ease: var(--uiSpringPress);
+
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--uiTextSecondary);
+  font: 500 13px/20px var(--uiFontSans);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard),
+    color var(--uiDurationFast) var(--uiEaseStandard), box-shadow var(--time) var(--uiEaseStandard),
+    transform var(--time) var(--ease);
+}
+
+.btn::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--uiDurationFast) var(--uiEaseStandard);
+  content: "";
+}
+
+.btn:hover::after {
+  opacity: 0.08;
+}
+
+.btn:focus-visible {
+  outline: none;
+  color: var(--uiTextPrimary);
+}
+
+.btn:focus-visible::after {
+  background: var(--uiFocusPlate);
+  opacity: 1;
+}
+
+.btn:active {
+  --time: var(--uiDurationPress);
+  --ease: var(--uiEaseStandard);
+
+  box-shadow: var(--uiShadowPress);
+  transform: translateY(0.5px) scale(var(--scale));
+}
+
+.btn:active::after {
+  background: currentColor;
+  opacity: 0.12;
+}
+
+.btn.md {
+  --scale: 0.97;
+
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.btn.lg {
+  --scale: 0.975;
+
+  gap: 8px;
+  height: 44px;
+  padding: 0 20px;
+  font-size: 15px;
+  line-height: 24px;
+}
+
+.btn.icon {
+  width: 28px;
+  padding: 0;
+}
+
+.btn.icon.md {
+  width: 36px;
+}
+
+.btn.fill {
+  background: var(--uiFillDefault);
+  color: var(--uiTextPrimary);
+}
+
+.btn.ink {
+  background: var(--uiInkFill);
+  color: var(--uiTextOnInk);
+}
+
+.btn.ink:active {
+  background: var(--uiInkFillPressed);
+  box-shadow: var(--uiShadowPressStrong);
+}
+
+.btn.ignite {
+  background: var(--uiBrandFill);
+  color: var(--uiTextOnBrand);
+}
+
+.btn.ignite:hover,
+.btn.ignite:focus-visible {
+  box-shadow: var(--uiGlowG1);
+}
+
+.btn.ignite:hover::after,
+.btn.ink:active::after {
+  opacity: 0;
+}
+
+.btn.ignite:active {
+  background: var(--uiBrandFillPressed);
+  box-shadow: var(--uiGlowG1Pressed), var(--uiShadowPressStrong);
+}
+
+.btn.danger {
+  background: var(--uiDangerTint);
+  color: var(--uiDangerText);
+}
+
+.btn.danger svg {
+  color: var(--uiDangerIcon);
+}
+
+.btn.ink:focus-visible::after,
+.btn.ignite:focus-visible::after,
+.btn.danger:focus-visible::after {
+  background: currentColor;
+  opacity: 0.12;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.hero .btn.fill {
+  background: var(--uiBgSurface);
+}
+
+/* 开关。 */
+.switch {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--uiFillStrong);
+  box-shadow: inset 0 0 0 1.5px var(--uiBorderControl);
+  cursor: pointer;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+.switch::before {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--uiBorderControl);
+  transform: scale(0.75);
+  transition: transform var(--uiDurationSpringSnappy) var(--uiEaseStandard),
+    background-color var(--uiDurationFast) var(--uiEaseStandard);
+  content: "";
+}
+
+.switch[aria-checked="true"] {
+  background: var(--uiAccent);
+  box-shadow: none;
+}
+
+.switch[aria-checked="true"]::before {
+  background: var(--uiOnAccent);
+  transform: translateX(16px);
+}
+
+.switch:focus-visible {
+  outline: none;
+  background: linear-gradient(var(--uiFocusPlate), var(--uiFocusPlate)), var(--uiFillStrong);
+}
+
+.switch[aria-checked="true"]:focus-visible {
+  background: color-mix(in srgb, var(--uiOnAccent) 12%, var(--uiAccent));
+}
+
+.switch:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.switch::after {
+  position: absolute;
+  inset: -12px -4px;
+  content: "";
+}
+
+/* 分段选择。 */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  height: 36px;
+  padding: 3px;
+  border-radius: 9999px;
+  background: var(--uiFillDefault);
+}
+
+.seg button {
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--uiTextSecondary);
+  font: 500 14px/20px var(--uiFontSans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+.seg button:hover {
+  color: var(--uiTextPrimary);
+}
+
+.seg button[aria-pressed="true"] {
+  background: var(--uiSegIndicator);
+  color: var(--uiTextPrimary);
+}
+
+.seg button:focus-visible {
+  outline: none;
+  background: var(--uiFocusPlate);
+}
+
+/* 占空间的条：一种颜色，长短说明大小，数字写在旁边。 */
+.meter {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) 64px;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 8px;
+  margin: 0 -8px;
+  border-radius: 12px;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+a.meter:hover {
+  background: var(--uiFillSubtle);
+}
+
+a.meter:focus-visible {
+  outline: none;
+  background: var(--uiFocusPlate);
+}
+
+.meter .name {
+  font-weight: 500;
+}
+
+.meter .amount {
+  color: var(--uiTextPrimary);
+  text-align: right;
+}
+
+.meter .note {
+  grid-column: 2 / 4;
+  color: var(--uiTextTertiary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--uiFillDefault);
+}
+
+.bar i {
+  display: block;
+  width: var(--w);
+  min-width: 3px;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--uiAccent);
+  transition: width var(--uiDurationSpringGentle) var(--uiSpringGentle);
+}
+
+.progress {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--uiFillStrong);
+}
+
+.progress::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 32%;
+  border-radius: inherit;
+  background: var(--uiAccent);
+  animation: slide 1.6s var(--uiEaseInOut) infinite;
+  content: "";
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(312.5%);
+  }
+}
+
+.spinner {
+  animation: step 0.8s steps(8) infinite;
+}
+
+@keyframes step {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* 可以展开的一行。 */
+.fold > button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% + 16px);
+  min-height: 44px;
+  margin: 2px -8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+.fold > button:hover {
+  background: var(--uiFillSubtle);
+}
+
+.fold > button:focus-visible {
+  outline: none;
+  background: var(--uiFocusPlate);
+}
+
+.fold > button > svg:last-child {
+  color: var(--uiTextTertiary);
+  transition: transform var(--uiDurationFast) var(--uiEaseStandard);
+}
+
+.fold > button[aria-expanded="true"] > svg:last-child {
+  transform: rotate(90deg);
+}
+
+.foldBody {
+  display: grid;
+  gap: 8px;
+  padding: 4px 0 14px;
+}
+
+/* 有图标的，展开的内容和标题对齐。 */
+.fold:has(> button > svg:first-child) > .foldBody {
+  padding-left: 32px;
+}
+
+.place {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.place > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 12px;
+  background: var(--uiFillSubtle);
+}
+
+.command code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--uiInfoTint);
+  color: var(--uiInfoText);
+}
+
+.alert > svg {
+  margin-top: 1px;
+  color: var(--uiInfoIcon);
+}
+
+.alert > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alert .btn {
+  margin: -4px -6px -4px 0;
+  color: inherit;
+}
+
+.alert.warning {
+  background: var(--uiWarningTint);
+  color: var(--uiWarningText);
+}
+
+.alert.warning > svg {
+  color: var(--uiWarningIcon);
+}
+
+.alert.danger {
+  background: var(--uiDangerTint);
+  color: var(--uiDangerText);
+}
+
+.alert.danger > svg {
+  color: var(--uiDangerIcon);
+}
+
+.alert.success {
+  background: var(--uiSuccessTint);
+  color: var(--uiSuccessText);
+}
+
+.alert.success > svg {
+  color: var(--uiSuccessIcon);
+}
+
+.sheet {
+  max-height: 420px;
+  padding: 14px 16px;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--uiFillSubtle);
+  font: 400 13px/20px var(--uiFontSans);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sheet.log {
+  max-height: 280px;
+  font-family: var(--uiFontMono);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.finding {
+  display: grid;
+  gap: 8px;
+}
+
+.finding ul {
+  display: grid;
+  gap: 4px;
+  color: var(--uiTextSecondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+svg.warning {
+  color: var(--uiWarningIcon);
+}
+
+svg.critical {
+  color: var(--uiDangerIcon);
+}
+
+svg.good {
+  color: var(--uiSuccessIcon);
+}
+
+svg.info {
+  color: var(--uiTextTertiary);
+}
+
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 40px 16px;
+  color: var(--uiTextSecondary);
+  text-align: center;
+}
+
+.empty svg:not(.good) {
+  color: var(--uiTextTertiary);
+}
+
+.first {
+  display: grid;
+  gap: 16px;
+  max-width: 420px;
+  margin: 18vh auto 0;
+  text-align: center;
+}
+
+.first .orb {
+  justify-self: center;
+  margin-bottom: 8px;
+}
+
+/* 对话框和通知是浮层，才有阴影。 */
+dialog {
+  width: min(600px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 24px;
+  overflow: auto;
+  border: 0;
+  border-radius: 28px;
+  background: var(--uiBgElevated);
+  box-shadow: var(--uiShadowModal);
+  color: var(--uiTextPrimary);
+}
+
+dialog::backdrop {
+  background: var(--uiScrim);
+}
+
+dialog[open] {
+  animation: appear var(--uiDurationSlow) var(--uiEaseEnter);
+}
+
+dialog[open]::backdrop {
+  animation: fade var(--uiDurationSlow) var(--uiEaseEnter);
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+
+dialog.ask {
+  width: min(360px, calc(100vw - 32px));
+  text-align: center;
+}
+
+.dialogHead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  margin-bottom: 12px;
+}
+
+.dialogHead h2 {
+  flex: 1;
+  font-size: 18px;
+  line-height: 26px;
+  letter-spacing: -0.012em;
+}
+
+.dialogBody {
+  display: grid;
+  gap: 16px;
+}
+
+.dialogFoot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.badge {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 12px;
+  border-radius: 9999px;
+  background: var(--uiWarningTint);
+  color: var(--uiWarningIcon);
+}
+
+.badge.calm {
+  background: var(--uiFillDefault);
+  color: var(--uiTextPrimary);
+}
+
+dialog.ask h2 {
+  font-size: 18px;
+  line-height: 26px;
+}
+
+dialog.ask p {
+  margin-top: 8px;
+  color: var(--uiTextSecondary);
+  overflow-wrap: anywhere;
+}
+
+dialog.ask .stack {
+  display: grid;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.part {
+  display: grid;
+  gap: 6px;
+}
+
+.part h3 {
+  color: var(--uiTextPrimary);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.part h3.warn {
+  color: var(--uiWarningText);
+}
+
+.part h3.good {
+  color: var(--uiSuccessText);
+}
+
+.part table {
+  border-collapse: collapse;
+}
+
+.part td {
+  padding: 3px 12px 3px 0;
+  color: var(--uiTextSecondary);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+.part td:first-child {
+  min-width: 56px;
+  color: var(--uiTextPrimary);
+}
+
+.part p {
+  color: var(--uiTextTertiary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.toasts {
+  position: fixed;
+  z-index: 20;
+  top: 16px;
+  left: 50%;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  max-width: min(460px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border-radius: 24px;
+  background: var(--uiInverseSurface);
+  box-shadow: var(--uiShadowFloat);
+  color: var(--uiInverseText);
+  overflow-wrap: anywhere;
+  animation: drop var(--uiDurationSpringGentle) var(--uiSpringGentle);
+}
+
+.toast.danger {
+  background: var(--uiDangerTint);
+  color: var(--uiDangerText);
+}
+
+@keyframes drop {
+  from {
+    opacity: 0;
+    transform: translateY(-12px);
+  }
+}
+
+.tip {
+  position: fixed;
+  z-index: 30;
+  top: 0;
+  left: 0;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--uiInverseSurface);
+  color: var(--uiInverseText);
+  font: 500 12px/16px var(--uiFontSans);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 平板：两栏并成一栏。 */
+@media (max-width: 1000px) {
+  .cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 并成一栏时，“有什么”后面紧跟着“缺什么”。 */
+  .cols > div {
+    display: contents;
+  }
+
+  .cols > div:last-child > .card {
+    order: 1;
+  }
+
+  .cols > div > .card + .card {
+    order: 2;
+  }
+}
+
+/* 手机：侧栏变成顶上一排可以横着滑的按钮，控件加高到 44。 */
+@media (max-width: 720px) {
+  body {
+    display: block;
+  }
+
+  .side {
+    position: static;
+    height: auto;
+    padding: 12px 16px 0;
+  }
+
+  .brand {
+    margin-bottom: 8px;
+    padding: 0;
+  }
+
+  #nav {
+    flex-direction: row;
+    margin: 0 -16px;
+    padding: 0 16px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .navItem {
+    flex: none;
+    height: 44px;
+  }
+
+  .navGap {
+    display: none;
+  }
+
+  .stage {
+    min-height: 0;
+    padding: 8px 0 0;
+  }
+
+  main {
+    padding: 12px 16px 48px;
+  }
+
+  .top {
+    margin: 0 -16px;
+    padding: 4px 16px 12px;
+  }
+
+  .search,
+  .seg {
+    height: 44px;
+  }
+
+  .search input {
+    font-size: 16px;
+  }
+
+  kbd {
+    display: none;
+  }
+
+  .btn,
+  .btn.md {
+    min-width: 44px;
+    height: 44px;
+    padding: 0 16px;
+  }
+
+  .btn.icon,
+  .btn.icon.md {
+    padding: 0;
+  }
+
+  .hero {
+    padding: 20px 16px;
+  }
+
+  .hero .btn {
+    flex: 1 1 auto;
+  }
+
+  .row {
+    flex-wrap: wrap;
+  }
+
+  .seg {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .fold:has(> button > svg:first-child) > .foldBody {
+    padding-left: 0;
+  }
+
+  .meter {
+    grid-template-columns: 100px minmax(0, 1fr) 60px;
+  }
+
+  dialog {
+    padding: 20px;
+  }
+
+  /* 列太窄，版本号会断成几截：放不下的整格换行。 */
+  .part tr {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .orb::before {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .bar i,
+  .progress::before,
+  .orb {
+    background: CanvasText;
+  }
+
+  .card,
+  .bar,
+  .tag {
+    border: 1px solid;
+  }
+}

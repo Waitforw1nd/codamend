@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     doctor,
-    model::{Install, Runtime},
+    model::{Health, Install, Owner, OwnerKind, Runtime},
+    owner,
     resolve::{self, Heir},
     sys,
     version::Version,
@@ -70,6 +71,13 @@ impl Layout {
     pub fn inventory(&self) -> PathBuf {
         self.root.join("inventory.json")
     }
+    /// 正开着的网页服务：端口和令牌。
+    pub fn open(&self) -> PathBuf {
+        self.root.join("open.json")
+    }
+    pub fn overview(&self) -> PathBuf {
+        self.root.join("overview.json")
+    }
     pub fn config(&self) -> PathBuf {
         self.root.join("config.toml")
     }
@@ -106,6 +114,12 @@ pub struct State {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub before: BTreeSet<PathBuf>,
     pub split_python: Kept,
+    /// 在某个项目里、但确实是用户要用的，见 `Ctx::vouched`：某一份程序，或者某个管理器的目录。
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub vouched: BTreeSet<PathBuf>,
+    /// 用户指定要写清单的文件，不算各家 AI 工具自己的那些。
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<PathBuf>,
 }
 
 /// 哪些 `python` 照旧用原来的，不跟着 `python3` 走：老系统的 `python` 是 Python 2，很多脚本靠它运行。
@@ -160,9 +174,13 @@ pub struct Config {
 #[serde(default)]
 pub struct Inventory {
     pub at: String,
+    /// 是哪一版盘点的。0.1 没有写。
+    pub by: String,
     pub installs: Vec<Install>,
     pub venvs: Vec<PathBuf>,
     pub projects: Vec<PathBuf>,
+    /// 里面有 `node_modules` 的目录。
+    pub modules: Vec<PathBuf>,
     pub links: Vec<PathBuf>,
 }
 
@@ -211,7 +229,8 @@ impl Ctx {
     pub fn load() -> Result<Self> {
         // 家目录可能是符号链接。盘点和登记的都是真实路径，这里也用真实路径，两边才对得上。
         let home = sys::real_path(&sys::home_dir().context("找不到当前用户的家目录")?);
-        let root = std::env::var_os("CODAMEND_HOME").map(PathBuf::from).or_else(root_of_program);
+        let root = std::env::var_os("CODAMEND_HOME").map(PathBuf::from);
+        let root = root.or_else(|| root_of(&std::env::current_exe().ok()?));
         let layout = Layout { root: sys::real_path(&root.unwrap_or_else(|| home.join(".codamend"))) };
         let config = match fs::read_to_string(layout.config()) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("配置有误：{}", layout.config().display()))?,
@@ -266,9 +285,56 @@ impl Ctx {
         self.state.installs.iter().filter(move |i| i.runtime == rt)
     }
 
+    /// 登记过的这一份是不是真的由用户点过头。
+    ///
+    /// 0.1 只看路径像不像，会把克隆来的仓库里那份当成 nvm 装的，悄悄登记进来。
+    pub fn vouched(&self, i: &Install) -> bool {
+        let ours = i.root.starts_with(self.layout.installs());
+        let named = |place: &Path| self.state.vouched.contains(place);
+        ours || named(&i.exe)
+            || owner::ground(&i.root).is_some_and(|dir| named(&dir))
+            || !owner::stray(&i.root, &self.home)
+    }
+
+    /// 登记过、照现在的规则不该登记的。`seen` 是这次盘点的结果，里面认可了的不算：用户把它放进了 PATH。
+    pub fn doubts(&self, seen: &[Install]) -> Vec<&Install> {
+        let fine = |i: &Install| seen.iter().any(|s| s.exe == i.exe && s.eligible());
+        let used = |i: &Install| i.eligible() || self.state.defaults.get(&i.runtime) == Some(&i.exe);
+        self.state.installs.iter().filter(|i| used(i) && i.exe.exists() && !self.vouched(i) && !fine(i)).collect()
+    }
+
+    /// 不再拿它来用。记录留着：撤销之后，原来的默认版本还要靠它。
+    pub fn disown(&mut self, exe: &Path) {
+        for i in self.state.installs.iter_mut().filter(|i| i.exe == exe) {
+            i.owner = Owner { kind: OwnerKind::Project, name: "某个项目".into(), remove: None };
+            i.health = Health::Unverified;
+        }
+    }
+
+    /// 只留下信得过的，挑版本来装、来设成默认的时候用。
+    pub fn sure(&self) -> Self {
+        let list = self.state.installs.iter().filter(|i| self.vouched(i)).cloned().collect();
+        self.suppose(list, self.state.defaults.clone())
+    }
+
+    /// 登记用户点了名的。在项目里的只认这几份，那个仓库以后带来的不算。
+    pub fn pick(&mut self, installs: Vec<Install>) {
+        let named: Vec<PathBuf> = installs.iter().filter(|i| !self.vouched(i)).map(|i| i.exe.clone()).collect();
+        self.state.vouched.extend(named);
+        self.adopt(installs);
+    }
+
     /// 登记安装：同一可执行文件更新原记录，已经消失的顺手清掉。默认的那份没了时，看看该由谁接替。
+    ///
+    /// 能走到这里的都按现在的规则判断过。
     pub fn adopt(&mut self, installs: impl IntoIterator<Item = Install>) {
         for new in installs {
+            // 在项目里却信得过的，多半是用户在用的管理器装的，例如 dotfiles 仓库里的 nvm。记下管理器的目录：
+            // 以后它再装的版本，和没有那些变量的终端里，都还要认得。
+            if !self.vouched(&new) {
+                let dir = owner::ground(&new.root).filter(|_| new.owner.kind == OwnerKind::Manager);
+                self.state.vouched.insert(dir.unwrap_or_else(|| new.exe.clone()));
+            }
             match self.state.installs.iter_mut().find(|i| i.exe == new.exe) {
                 Some(old) => *old = new,
                 None => self.state.installs.push(new),
@@ -280,6 +346,7 @@ impl Ctx {
         let gone = |i: &&Install| defaults.get(&i.runtime) == Some(&i.exe) && !i.exe.exists();
         lost.extend(installs.iter().filter(gone).map(|i| (i.runtime, i.version.clone())));
         installs.retain(|i| i.exe.exists());
+        self.state.vouched.retain(|place| place.exists());
         for rt in Runtime::ALL {
             let Some(place) = self.missing_default(rt).map(Path::to_owned) else {
                 self.state.lost.remove(&rt);
@@ -324,7 +391,12 @@ impl Ctx {
     }
 
     pub fn inventory(&self) -> Inventory {
-        read_json(&self.layout.inventory(), "").ok().flatten().unwrap_or_default()
+        let mut last: Inventory = read_json(&self.layout.inventory(), "").ok().flatten().unwrap_or_default();
+        // 0.1 会把跟着仓库来的也写成是 nvm 装的。
+        if last.by.is_empty() {
+            last.installs.retain(|i| !owner::stray(&i.root, &self.home));
+        }
+        last
     }
 
     pub fn show(&self, path: &Path) -> String {
@@ -338,9 +410,20 @@ impl Ctx {
 }
 
 /// 通过垫片启动时，程序本体就在数据目录里（`bin/` 或 `current/java/bin/`），不依赖 HOME 是否正确。
-fn root_of_program() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors().skip(2).take(3).find(|d| d.join("state.json").is_file()).map(Path::to_owned)
+///
+/// 只认自己的：上级目录里碰巧有别的程序的 `state.json`，就会照着那里的配置做事，还会改掉、删掉那里的文件。
+/// 谁都能写的目录（如 `/tmp`）里的也不认，那可能是别人放好了等着的。
+fn root_of(program: &Path) -> Option<PathBuf> {
+    let named = program.file_name()? == "codamend" && program.parent()?.ends_with("bin");
+    let up = if program.parent()?.ends_with("current/java/bin") { 4 } else { 2 };
+    let root = program.ancestors().nth(up).filter(|root| (named || up == 4) && sys::is_ours(root))?;
+    let text = sys::read_file(&root.join("state.json"))?;
+    let text = String::from_utf8_lossy(&text);
+    // 坏掉的登记表里可能什么都没有了，那就看垫片是不是指着这个程序。
+    let linked =
+        || fs::canonicalize(root.join("shims/codamend")).is_ok_and(|p| sys::file_id(&p) == sys::file_id(program));
+    let ours = ["\"installs\"", "\"defaults\""].iter().all(|key| text.contains(key)) || linked();
+    ours.then(|| root.to_owned())
 }
 
 /// `remedy` 说明文件损坏时怎么办。
@@ -377,6 +460,88 @@ mod tests {
         let list = state(&format!(r#"{{"{0}":"{0}"}}"#, old.display())).split_python;
         assert_eq!((list.program(&old), list.program(&new)), (Some(old.clone()), None));
         assert_eq!(State::default().split_python.program(&old), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_its_own_directory_is_taken_for_the_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fs::canonicalize(sys::temp_dir("root")).unwrap();
+        let put = |path: &str, text: &str| {
+            fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            fs::write(dir.join(path), text).unwrap();
+        };
+        let ours = serde_json::to_string_pretty(&State::default()).unwrap();
+        put("home/.codamend/state.json", &ours);
+        let root = |program: &str| root_of(&dir.join(program));
+        let at = dir.join("home/.codamend");
+        assert_eq!(root("home/.codamend/bin/codamend"), Some(at.clone()));
+        assert_eq!(root("home/.codamend/current/java/bin/java"), Some(at.clone()));
+        // 下载来的那份不在数据目录里，上级目录里有什么都和它无关。
+        put("tmp/state.json", &ours);
+        for program in ["tmp/tmp.x/codamend-linux-x64", "tmp/tmp.x/codamend", "tmp/bin/codamend-0.2", "tmp/bin/x/y"] {
+            assert_eq!(root(program), None, "{program}");
+        }
+        // 用户把程序放在 ~/bin，家目录里碰巧有别的程序的 state.json。
+        put("home/state.json", r#"{"serial": 7, "resources": []}"#);
+        assert_eq!(root("home/bin/codamend"), None);
+        assert_eq!(root("none/bin/codamend"), None);
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(root("home/.codamend/bin/codamend"), None, "谁都能写的目录");
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(root("home/.codamend/bin/codamend"), Some(at.clone()), "同组可写是很多系统的默认权限");
+        // 0.1.0 只记了这两样；登记表坏掉的，看垫片。
+        put("home/.codamend/state.json", r#"{ "installs": [], "defaults": {} }"#);
+        assert_eq!(root("home/.codamend/bin/codamend"), Some(at.clone()));
+        put("home/.codamend/state.json", "");
+        put("home/.codamend/bin/codamend", "");
+        assert_eq!(root("home/.codamend/bin/codamend"), None);
+        fs::create_dir_all(at.join("shims")).unwrap();
+        std::os::unix::fs::symlink("../bin/codamend", at.join("shims/codamend")).unwrap();
+        assert_eq!(root("home/.codamend/bin/codamend"), Some(at));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_inside_a_project_counts_only_after_the_user_chose_it() {
+        let dir = fs::canonicalize(sys::temp_dir("vouched")).unwrap();
+        fs::create_dir_all(dir.join("work/tool/.git")).unwrap();
+        let make = |place: &str| Install::sample(Runtime::Node, "20.1.0", &dir.join(place));
+        let mut ctx = Ctx::at(&dir);
+        let (inside, outside, own) =
+            (make("work/tool/node"), make("tools/node"), make(".codamend/installs/node/20.1.0"));
+        // 0.1 登记进来的。
+        ctx.state.installs = vec![inside.clone(), outside.clone(), own.clone()];
+        assert!(!ctx.vouched(&inside) && ctx.vouched(&outside) && ctx.vouched(&own));
+        assert_eq!(ctx.doubts(&[]).len(), 1);
+        assert!(ctx.doubts(std::slice::from_ref(&inside)).is_empty(), "这次盘点认可了，说明在 PATH 里");
+        assert_eq!(ctx.sure().state.installs.len(), 2);
+        fs::create_dir_all(&ctx.layout.root).unwrap();
+        for (by, count) in [("", 1), ("0.2.0", 2)] {
+            let installs = vec![inside.clone(), outside.clone()];
+            let seen = Inventory { by: by.into(), installs, ..Inventory::default() };
+            write_json(&ctx.layout.inventory(), &seen).unwrap();
+            assert_eq!(ctx.inventory().installs.len(), count, "旧版盘点的，仓库里的不算");
+        }
+        ctx.disown(&inside.exe);
+        assert!(ctx.doubts(&[]).is_empty() && ctx.state.installs.iter().any(|i| i.exe == inside.exe && !i.eligible()));
+        ctx.adopt([inside.clone(), outside]);
+        assert!(ctx.vouched(&inside));
+        assert_eq!(ctx.state.vouched, BTreeSet::from([inside.exe.clone()]), "只记需要记的");
+        fs::remove_dir_all(&inside.root).unwrap();
+        ctx.adopt([]);
+        assert!(ctx.state.vouched.is_empty());
+        // dotfiles 仓库里的 nvm：扫描时认可了，它以后再装的也算；用户点名的只算那一份。
+        let nvm = |version: &str| {
+            let owner = Owner { kind: OwnerKind::Manager, name: "nvm".into(), remove: None };
+            Install { owner, ..make(&format!("work/tool/.nvm/versions/node/v{version}")) }
+        };
+        let [first, second] = ["18.0.1", "20.0.1"].map(nvm);
+        ctx.pick(vec![first.clone()]);
+        assert!(ctx.vouched(&first) && !ctx.vouched(&second));
+        ctx.state.vouched.clear();
+        ctx.adopt([first.clone()]);
+        assert!(ctx.vouched(&first) && ctx.vouched(&second));
         fs::remove_dir_all(dir).unwrap();
     }
 

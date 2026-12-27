@@ -2,6 +2,7 @@
 //!
 //! 先只看目录名和文件名找出候选，再逐个识别。来路不明的程序只做静态识别、绝不执行，
 //! 只有系统目录、版本管理器目录和用户自己放进 PATH 的才会真正运行一次来验证。
+//! 哪些算数，见 `owner`：跟着仓库、压缩包来的，长得再像也不算。
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -10,7 +11,10 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,9 +24,9 @@ use crate::{
     project,
     state::{self, Ctx, Inventory},
     sys::{self, Captured},
-    table,
+    table, venv,
     version::Version,
-    walk::{self, Kind, Stats},
+    walk::{self, Kind, Next, Stats},
 };
 
 pub struct Scan {
@@ -31,8 +35,12 @@ pub struct Scan {
     pub venvs: Vec<PathBuf>,
     /// 当前用户的项目目录，里面有可能声明了版本的文件。
     pub projects: Vec<PathBuf>,
+    /// 当前用户的、里面有 `node_modules` 的目录。
+    pub modules: Vec<PathBuf>,
     /// 从别处指向某份安装的链接：有人正经由它们使用那一份。
     pub links: Vec<PathBuf>,
+    /// 名字没法照着写出来的有几个，见 `readable`。没法写进记录，也没法给出能照抄的命令，只能跳过。
+    pub odd: usize,
     pub stats: Stats,
     pub elapsed: Duration,
 }
@@ -45,6 +53,8 @@ pub struct Options {
     pub sizes: bool,
     /// 用户 PATH 里的目录，其中的程序视为可信。
     pub path_dirs: Vec<PathBuf>,
+    /// 用户用环境变量指定的管理器根目录，见 `owner::designated`。
+    pub grounds: Vec<PathBuf>,
     /// 只找这一种运行时。
     pub only: Option<Runtime>,
 }
@@ -89,8 +99,6 @@ const SKIP_HOME: &[&str] = &[
     ".local/share/pnpm/store",
     ".cache/pip",
 ];
-/// jenv 不安装 JDK，这里都是指向各个 JDK 的链接。
-const JENV: &str = ".jenv/versions";
 /// 快速模式的起点：(相对用户目录的路径, 深度)。
 const KNOWN_HOME: &[(&str, u16)] = &[
     (".nvm/versions/node", 2),
@@ -109,12 +117,17 @@ const KNOWN_HOME: &[(&str, u16)] = &[
     (".local/share/pipx", 3),
     (".sdkman/candidates/java", 2),
     (".jabba/jdk", 2),
-    (JENV, 0),
     (".jdks", 2),
     (".gradle/jdks", 3),
+    ("conda", 3),
+    ("miniconda", 3),
     ("miniconda3", 3),
+    ("anaconda", 3),
     ("anaconda3", 3),
     ("miniforge3", 3),
+    ("mambaforge", 3),
+    ("micromamba", 3),
+    (".local/share/mamba", 3),
     ("sdk", 2),
     (".gvm/gos", 2),
     (".goenv/versions", 2),
@@ -146,8 +159,16 @@ fn runtime_of(name: &str) -> Option<Runtime> {
     }
 }
 
+/// 正在进行的这次扫描看过多少个目录。
+static VISITED: AtomicU64 = AtomicU64::new(0);
+
+pub fn visited() -> u64 {
+    VISITED.load(Ordering::Relaxed)
+}
+
 pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     let start = Instant::now();
+    VISITED.store(0, Ordering::Relaxed);
     let mut skip: HashSet<PathBuf> = sys::foreign_mounts();
     skip.extend(SKIP_SYSTEM.iter().map(PathBuf::from));
     skip.extend(SKIP_HOME.iter().map(|p| ctx.home.join(p)));
@@ -171,14 +192,17 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     let candidates = Mutex::new(Vec::new());
     let venvs = Mutex::new(Vec::new());
     let projects = Mutex::new(Vec::new());
+    let modules = Mutex::new(Vec::new());
     let links = Mutex::new(Vec::new());
     let push = |list: &Mutex<Vec<PathBuf>>, path| list.lock().unwrap_or_else(|e| e.into_inner()).push(path);
     let stats = walk::walk(
         roots,
         |dir, entries| {
-            if entries.iter().any(|e| e.name == "pyvenv.cfg") {
+            VISITED.fetch_add(1, Ordering::Relaxed);
+            let project = entries.iter().any(|e| project::FILES.iter().any(|f| e.name == *f));
+            let venv = entries.iter().any(|e| e.name == "pyvenv.cfg");
+            if venv {
                 push(&venvs, dir.to_owned());
-                return false;
             }
             if dir.file_name() == Some(OsStr::new("bin")) {
                 for e in entries.iter().filter(|e| e.kind != Kind::Dir) {
@@ -187,8 +211,11 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
                         push(&candidates, dir.join(&e.name));
                     }
                 }
-            } else if entries.iter().any(|e| project::FILES.iter().any(|f| e.name == *f)) && is_project(dir) {
+            } else if project && is_project(dir) {
                 push(&projects, dir.to_owned());
+            }
+            if entries.iter().any(|e| e.kind == Kind::Dir && e.name == "node_modules") && is_project(dir) {
+                push(&modules, dir.to_owned());
             }
             if !is_system(dir) || ["/usr/local", "/usr/bin"].iter().any(|p| dir.starts_with(p)) {
                 // 同一套软件内部的链接都是相对的；绝对的、往上跳的，或者直接放在家目录里的，才可能通到别处的安装。
@@ -198,19 +225,31 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
                 let list = entries.iter().filter(|e| e.kind == Kind::Link).map(|e| dir.join(&e.name));
                 list.filter(outward).for_each(|link| push(&links, link));
             }
-            true
+            // 有人在放着一堆项目的目录里、在家目录里运行过 `python -m venv .`，旁边的都还要看，包括 `src`。
+            match venv {
+                true if entries.iter().all(|e| venv::is_part(&e.name)) => Next::But(venv::PARTS),
+                true => Next::But(&venv::PARTS[1..]),
+                false => Next::All,
+            }
         },
         |dir, name| {
             // Go 模块缓存里只有自动下载的工具链值得看。
             (dir.ends_with("pkg/mod") && name != "golang.org")
+                || (name == "pkgs" && has_conda_packages(dir))
                 || SKIP_NAMES.iter().any(|s| name == *s)
                 || skip.contains(&dir.join(name))
         },
     );
 
-    let take = |list: Mutex<Vec<PathBuf>>| list.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut odd = BTreeSet::new();
+    let mut take = |list: Mutex<Vec<PathBuf>>| -> Vec<PathBuf> {
+        let list = list.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (good, bad): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| readable(p));
+        odd.extend(bad);
+        good
+    };
     let (mut candidates, mut venvs, mut projects) = (take(candidates), take(venvs), take(projects));
-    let mut links = take(links);
+    let (mut modules, mut links) = (take(modules), take(links));
     let mut recheck = |list: &[Install]| {
         candidates.extend(list.iter().filter(|i| opts.only.is_none_or(|rt| rt == i.runtime)).map(|i| i.exe.clone()));
     };
@@ -222,17 +261,25 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     if opts.quick {
         let last = ctx.inventory();
         recheck(&last.installs);
-        venvs.extend(last.venvs.into_iter().filter(|v| v.is_dir()));
-        projects.extend(last.projects.into_iter().filter(|p| p.is_dir()));
+        // 垫片找一种运行时的时候，用不着看项目。
+        if opts.only.is_none() {
+            let near = nearby_projects(&last);
+            venvs.extend(known_venvs(ctx, &last, &near));
+            modules.extend(known_modules(&last, &near));
+            projects.extend(last.projects.into_iter().filter(|p| p.is_dir()));
+            let marked = |dir: &PathBuf| project::FILES.iter().any(|f| dir.join(f).is_file()) && is_project(dir);
+            projects.extend(near.into_iter().filter(marked));
+        }
         links.extend(last.links);
     }
-    // 用户亲手登记到 jenv 里的 JDK，和放进 PATH 的一样可信。
-    let listed = fs::read_dir(ctx.home.join(JENV)).into_iter().flatten().flatten().map(|e| e.path().join("bin"));
-    let trusted: Vec<PathBuf> = opts.path_dirs.iter().cloned().chain(listed).collect();
-    if opts.only.is_none_or(|rt| rt == Runtime::Java) {
-        candidates.extend(trusted[opts.path_dirs.len()..].iter().map(|bin| bin.join("java")));
+    // 管理器里列着的，不管实际放在哪里，都和放进 PATH 的一样可信。
+    let grounds = grounds(ctx, &[opts.grounds.clone(), owner::behind(&opts.path_dirs)].concat());
+    let listed = owner::listed(&grounds);
+    for rt in Runtime::ALL.into_iter().filter(|rt| opts.only.is_none_or(|only| only == *rt)) {
+        candidates.extend(listed.iter().map(|bin| bin.join(rt.command())));
     }
-    let mut installs = identify_all(ctx, candidates, &trusted);
+    let trusted = [opts.path_dirs.as_slice(), &listed].concat();
+    let mut installs = identify_all(ctx, candidates, &trusted, &grounds);
     if opts.sizes {
         for i in installs.iter_mut().filter(|i| i.exclusive()) {
             i.size = Some(walk::size(&i.root));
@@ -243,11 +290,33 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
         let real = fs::canonicalize(link).unwrap_or_default();
         roots.iter().any(|root| real.starts_with(root) && !link.starts_with(root))
     });
-    for list in [&mut venvs, &mut projects, &mut links] {
+    // 全局安装的那个 `node_modules` 属于运行时，不是项目。
+    modules.retain(|dir| !roots.iter().any(|root| dir.starts_with(root)));
+    // conda 随身带着各个包的测试文件，里面也有 `pyproject.toml`。
+    projects.retain(|dir| !roots.iter().any(|root| dir.starts_with(root)));
+    for list in [&mut venvs, &mut projects, &mut modules, &mut links] {
         list.sort();
         list.dedup();
     }
-    Scan { installs, venvs, projects, links, stats, elapsed: start.elapsed() }
+    Scan { installs, venvs, projects, modules, links, odd: odd.len(), stats, elapsed: start.elapsed() }
+}
+
+/// 名字能原样写出来。以前用 GBK 解压出来的目录就不能；带换行、终端控制码、改变文字方向的字符的也不能：
+/// 目录名可能是别人起的，会混进清单里冒充别的内容。
+fn readable(path: &Path) -> bool {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    path.to_str().is_some_and(|text| !text.contains(odd))
+}
+
+/// conda 的安装包解开后都放在 `pkgs` 里，长得像一份份单独的 Python，其实缺这少那，还会被它清掉。
+fn is_conda_package(dir: &Path) -> bool {
+    dir.parent().is_some_and(|up| up.ends_with("pkgs")) && dir.join("info/index.json").is_file()
+}
+
+/// `dir` 里的 `pkgs` 是不是 conda 放安装包的地方。
+fn has_conda_packages(dir: &Path) -> bool {
+    let mut inside = fs::read_dir(dir.join("pkgs")).into_iter().flatten().flatten();
+    dir.join("conda-meta").is_dir() || inside.any(|e| is_conda_package(&e.path()))
 }
 
 fn is_system(dir: &Path) -> bool {
@@ -256,15 +325,25 @@ fn is_system(dir: &Path) -> bool {
 
 /// 系统目录、缓存和应用内部也有大量 package.json，那些不是用户的项目。
 fn is_project(dir: &Path) -> bool {
-    !is_system(dir) && !owner::is_hidden(dir) && !owner::is_temp(dir) && sys::uid_of(dir) == Some(sys::euid())
+    let cached =
+        dir.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "pkg" && w[1].as_os_str() == "mod");
+    !cached
+        && !is_system(dir)
+        && !owner::is_hidden(dir)
+        && !owner::is_temp(dir)
+        && sys::uid_of(dir) == Some(sys::euid())
 }
 
 /// 只看常见位置，找出某个运行时可以登记的安装。
-pub fn known(ctx: &Ctx, rt: Runtime) -> Vec<Install> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path_dirs = std::env::split_paths(&path).filter(|d| d.is_absolute() && !ctx.layout.owns(d)).collect();
+pub fn known(ctx: &Ctx, rt: Runtime, path_dirs: Vec<PathBuf>) -> Vec<Install> {
     let opts = Options { quick: true, only: Some(rt), path_dirs, ..Default::default() };
     run(ctx, &opts).installs.into_iter().filter(Install::eligible).collect()
+}
+
+/// 当前终端 PATH 里的目录，不算我们自己的。
+pub fn around(ctx: &Ctx) -> Vec<PathBuf> {
+    let path = sys::env("PATH").unwrap_or_default();
+    sys::path_dirs(&path).filter(|dir| !ctx.layout.owns(dir)).collect()
 }
 
 /// 自己下载的，和登记过的安装所在的位置，包括已经不在了的默认版本：(目录, 深度)。
@@ -275,6 +354,60 @@ fn nearby(ctx: &Ctx) -> BTreeSet<(PathBuf, u16)> {
     let roots = ctx.state.installs.iter().map(|i| i.root.as_path()).chain(lost);
     let shelves = roots.map(|root| owner::shelf(root).map_or_else(|| (root.to_owned(), 1), |dir| (dir, 3)));
     shelves.chain([(ctx.layout.installs(), 3)]).collect()
+}
+
+/// 各个工具集中存放虚拟环境的地方：(相对用户目录的路径, 深度)。
+const POOLS: &[(&str, u8)] = &[
+    (".virtualenvs", 1),
+    (".cache/pypoetry/virtualenvs", 1),
+    (".local/share/virtualenvs", 1),
+    (".local/share/hatch/env/virtual", 3),
+];
+/// 项目自己的虚拟环境常用的名字。
+pub const VENVS: [&str; 4] = [".venv", "venv", "env", ".env"];
+
+/// 见过的项目，和上次全盘扫描之后可能新建的：它们旁边的目录、当前目录。
+///
+/// AI 刚建的环境，下一个对话马上就要问得到，等不到下次全盘扫描。
+pub fn nearby_projects(last: &Inventory) -> BTreeSet<PathBuf> {
+    let parents: BTreeSet<&Path> = last.projects.iter().filter_map(|p| p.parent()).collect();
+    let beside = parents.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten());
+    let beside = beside.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path());
+    let here = std::env::current_dir().unwrap_or_default();
+    let here: Vec<PathBuf> = here.ancestors().map(Path::to_owned).collect();
+    beside.chain(here).chain(last.projects.iter().cloned()).filter(|dir| readable(dir)).collect()
+}
+
+/// 现在有的虚拟环境：上次见过的、`near` 里新建的、各个工具集中存放的。
+pub fn known_venvs(ctx: &Ctx, last: &Inventory, near: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    fn under(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        if is_venv(dir) {
+            out.push(dir.to_owned());
+        } else if depth > 0 {
+            let inner = fs::read_dir(dir).into_iter().flatten().flatten();
+            inner.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).for_each(|e| under(&e.path(), depth - 1, out));
+        }
+    }
+    let mut out: Vec<PathBuf> = last.venvs.iter().filter(|v| is_venv(v)).cloned().collect();
+    let own = near.iter().flat_map(|dir| VENVS.map(|name| dir.join(name)));
+    let own = own.chain(near.iter().cloned());
+    out.extend(own.filter(|v| is_venv(v)).filter_map(|v| fs::canonicalize(v).ok()));
+    POOLS.iter().for_each(|(dir, depth)| under(&ctx.home.join(dir), *depth, &mut out));
+    out.retain(|v| readable(v));
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn is_venv(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file()
+}
+
+/// 现在有 `node_modules` 的目录。
+pub fn known_modules(last: &Inventory, near: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let new = near.iter().filter(|dir| is_project(dir));
+    let all: BTreeSet<&PathBuf> = last.modules.iter().chain(new).filter(|p| p.join("node_modules").is_dir()).collect();
+    all.into_iter().cloned().collect()
 }
 
 /// 登记表保存之后，常见安装位置有没有变动。只看两层目录的修改时间，不到一毫秒。
@@ -297,9 +430,11 @@ pub fn save(ctx: &Ctx, scan: &Scan) -> anyhow::Result<()> {
     ctx.refuse_sudo()?;
     let inventory = Inventory {
         at: sys::stamp(),
+        by: env!("CARGO_PKG_VERSION").into(),
         installs: scan.installs.clone(),
         venvs: scan.venvs.clone(),
         projects: scan.projects.clone(),
+        modules: scan.modules.clone(),
         links: scan.links.clone(),
     };
     state::write_json(&ctx.layout.inventory(), &inventory)
@@ -310,15 +445,27 @@ pub fn identify_path(ctx: &Ctx, path: &Path) -> Vec<Install> {
     let bin = if path.is_file() { path.parent().unwrap_or(path).to_owned() } else { path.join("bin") };
     let names = fs::read_dir(&bin).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
     let found = names.into_iter().filter(|p| p.file_name().and_then(OsStr::to_str).and_then(runtime_of).is_some());
-    identify_all(ctx, found.collect(), std::slice::from_ref(&bin))
+    identify_all(ctx, found.collect(), std::slice::from_ref(&bin), &grounds(ctx, &[]))
 }
 
-fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> Vec<Install> {
+/// 管理器真正放东西的地方，见 `owner::grounds`。`more` 是从各个入口的变量里得到的。
+fn grounds(ctx: &Ctx, more: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = owner::designated(&|name| sys::env(name).map(PathBuf::from));
+    all.extend_from_slice(more);
+    all.extend(ctx.state.vouched.iter().filter(|place| place.is_dir()).cloned());
+    owner::grounds(&ctx.home, &ctx.state.installs, &all)
+}
+
+fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf], grounds: &[PathBuf]) -> Vec<Install> {
     // 多个名字可能指向同一个文件，按真实路径归并；任意一个入口可信就算可信。
     let mut unique: BTreeMap<PathBuf, (Runtime, bool)> = BTreeMap::new();
     for path in candidates {
         let Ok(mut real) = fs::canonicalize(&path) else { continue };
-        if real.ancestors().nth(2).is_some_and(state::stand_in) {
+        let mut ups = real.ancestors().skip(2);
+        if !readable(&real) || ups.next().is_some_and(|root| state::stand_in(root) || is_conda_package(root)) {
+            continue;
+        }
+        if ups.any(is_conda_package) {
             continue;
         }
         let Some(rt) = real.file_name().and_then(OsStr::to_str).and_then(runtime_of) else { continue };
@@ -332,8 +479,9 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
         let on_path = path.parent().is_some_and(|d| path_dirs.iter().any(|p| p == d));
         unique.entry(real).or_insert((rt, false)).1 |= on_path;
     }
-    // 登记过的是用户点过头的，和放进 PATH 的一样可信。
-    for (_, (_, sure)) in unique.iter_mut().filter(|(exe, _)| ctx.state.installs.iter().any(|i| i.exe == **exe)) {
+    // 登记过的，和放进 PATH 的一样可信。
+    let known = |exe: &Path| ctx.state.installs.iter().any(|i| i.exe == exe && ctx.vouched(i));
+    for (_, (_, sure)) in unique.iter_mut().filter(|(exe, _)| known(exe)) {
         *sure = true;
     }
     let jobs: Vec<_> = unique.into_iter().collect();
@@ -346,7 +494,7 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
                     jobs.iter()
                         .skip(t)
                         .step_by(threads)
-                        .filter_map(|(exe, (rt, sure))| identify(ctx, *rt, exe, *sure))
+                        .filter_map(|(exe, (rt, sure))| identify(ctx, *rt, exe, *sure, grounds))
                         .collect::<Vec<_>>()
                 })
             })
@@ -359,14 +507,14 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf]) -> V
     installs
 }
 
-fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool) -> Option<Install> {
+fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool, grounds: &[PathBuf]) -> Option<Install> {
     let arch = sys::binary_arch(exe)?;
     let root = exe.parent()?.parent()?.to_owned();
     let guess = static_version(rt, &root, exe);
     let unknown = Version { nums: vec![0], pre: None };
     let shown = guess.clone().unwrap_or_else(|| unknown.clone());
     let managed = ctx.layout.installs();
-    let place = Place { managed: &managed, home: &ctx.home, on_path };
+    let place = Place { managed: &managed, home: &ctx.home, on_path, grounds };
     let owner = owner::classify(rt, &shown, &root, place);
     let mut install = Install {
         runtime: rt,
@@ -388,7 +536,7 @@ fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool) -> Option<Install
     let trusted = on_path
         || match install.owner.kind {
             OwnerKind::Managed | OwnerKind::System | OwnerKind::Manager => true,
-            OwnerKind::Standalone => ["/opt", "/usr/local"].iter().any(|p| install.root.starts_with(p)),
+            OwnerKind::Standalone => owner::installed(&install.root),
             _ => false,
         };
     if trusted {
@@ -405,7 +553,7 @@ fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool) -> Option<Install
 
 /// 不执行程序，仅凭目录里的文件判断版本。
 fn static_version(rt: Runtime, root: &Path, exe: &Path) -> Option<Version> {
-    let read = |p: &str| fs::read_to_string(root.join(p)).ok();
+    let read = |p: &str| sys::read_text(&root.join(p));
     match rt {
         Runtime::Node => {
             let from_header = || {
@@ -443,7 +591,8 @@ fn static_version(rt: Runtime, root: &Path, exe: &Path) -> Option<Version> {
 /// Node 官方二进制内嵌自己的下载地址，里面有完整版本号。
 fn node_version_in_binary(exe: &Path) -> Option<Version> {
     const MARK: &[u8] = b"nodejs.org/download/release/v";
-    let mut file = fs::File::open(exe).ok()?;
+    // 官方的一百多 MB。别人仓库里可以有一个看上去几 TB、其实是空的文件。
+    let mut file = fs::File::open(exe).ok()?.take(512 << 20);
     let mut buf = vec![0u8; 4 << 20];
     let mut kept = 0;
     loop {
@@ -465,8 +614,10 @@ fn node_version_in_binary(exe: &Path) -> Option<Version> {
 }
 
 fn java_flavor(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join("release")).unwrap_or_default();
+    let text = sys::read_text(&root.join("release")).unwrap_or_default();
     let vendor = text.lines().find_map(|l| l.strip_prefix("IMPLEMENTOR=")).map(|v| v.trim_matches('"').to_owned());
+    // 会原样显示出来，不像个名字的不要。
+    let vendor = vendor.filter(|v| v.len() <= 40 && v.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
     let vendor = vendor.map(|v| match v.as_str() {
         "Eclipse Adoptium" => "Temurin".to_owned(),
         "Azul Systems, Inc." => "Zulu".to_owned(),
@@ -533,6 +684,8 @@ fn self_report(rt: Runtime, out: &Captured) -> Option<Version> {
 
 /// 试跑 Python 3：报出版本和实现，再列出缺失的模块。`_ssl` 这类是 C 扩展，编译 Python 时缺依赖就会没有。
 const PYTHON_ARGS: &[&str] = &[
+    // 只是看看，不在别人的目录里留下 .pyc。
+    "-B",
     "-I",
     "-c",
     "import sys,importlib.util as u;\

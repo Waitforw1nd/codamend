@@ -435,7 +435,7 @@ fn upgraded(ctx: &Ctx, cmd: &str, install: &Install, path: &[PathBuf]) -> Option
     if let Some(node) = next("node") {
         return (fs::canonicalize(node).ok().as_ref() == Some(&install.exe)).then_some(script);
     }
-    let text = real.ancestors().find_map(|dir| fs::read_to_string(dir.join("package.json")).ok())?;
+    let text = real.ancestors().find_map(|dir| sys::read_text(&dir.join("package.json")))?;
     let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
     let runs = match doc["engines"]["node"].as_str() {
         Some(range) => Req::parse_npm(Runtime::Node, range)?.matches(Runtime::Node, &install.version, true),
@@ -592,7 +592,7 @@ fn reselected(cwd: &Path, home: &Path) -> bool {
 /// pyenv-virtualenv 用户的 `.python-version` 里写的是环境名而不是版本号。
 fn named_env(versions: &Path, cwd: &Path, home: &Path) -> Option<PathBuf> {
     let dirs = cwd.ancestors().take_while(|dir| !home.starts_with(dir));
-    let text = dirs.into_iter().find_map(|d| fs::read_to_string(d.join(".python-version")).ok())?;
+    let text = dirs.into_iter().find_map(|d| sys::read_text(&d.join(".python-version")))?;
     let name = text.lines().next()?.trim();
     let plain = Req::parse(Runtime::Python, name).is_some() || name.is_empty() || name.contains('/');
     (!plain).then(|| versions.join(name).join("bin"))
@@ -629,11 +629,15 @@ fn settle(ctx: &mut Ctx, rts: &[Runtime], choose: impl Fn(&Ctx) -> Result<(Insta
 
 /// 重新盘点：常见位置扫一遍，已经登记的逐个复核。只改内存里的登记表。
 fn rescan(ctx: &mut Ctx, rts: &[Runtime]) {
+    // 垫片可能是某个项目的脚本调用的，那时的 PATH 由脚本说了算，不是用户放的。
+    let path: Vec<PathBuf> = scan::around(ctx).into_iter().filter(|dir| !owner::stray(dir, &ctx.home)).collect();
     for rt in rts {
-        let found = scan::known(ctx, *rt);
+        let found = scan::known(ctx, *rt, path.clone());
         ctx.adopt(found);
         // 用户亲自登记的位置不在常见目录里，逐个复核。
-        let stale: Vec<PathBuf> = ctx.installs_of(*rt).filter(|i| !i.fresh()).map(|i| i.exe.clone()).collect();
+        // 变了的重新识别一遍，要运行它。跟着仓库来的随时可能换成别的程序，不能因为登记过就运行。
+        let stale = ctx.installs_of(*rt).filter(|i| !i.fresh() && ctx.vouched(i));
+        let stale: Vec<PathBuf> = stale.map(|i| i.exe.clone()).collect();
         let found: Vec<_> = stale.iter().flat_map(|exe| scan::identify_path(ctx, exe)).collect();
         ctx.adopt(found.into_iter().filter(Install::eligible));
     }
@@ -866,7 +870,7 @@ fn java_home(ctx: &Ctx) -> Result<()> {
 }
 
 /// 把程序本体放进自己的目录：下载来的那份之后被移动或删除，垫片也照常工作。
-fn install_self(ctx: &Ctx) -> Result<()> {
+pub fn install_self(ctx: &Ctx) -> Result<()> {
     let me = std::env::current_exe().context("无法定位程序自身")?;
     let home = ctx.layout.program();
     if fs::canonicalize(&home).ok() == fs::canonicalize(&me).ok() {
