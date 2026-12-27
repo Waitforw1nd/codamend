@@ -39,6 +39,10 @@ jobs:
             script: ./scripts/ci-probe/probe-mgr-sys.ps1
             shell_exe: powershell
             extra_args: ""
+          - probe: probe-py-pkgs
+            script: ./scripts/ci-probe/probe-py-pkgs.ps1
+            shell_exe: powershell
+            extra_args: ""
           - probe: probe-installers-manual
             script: ./scripts/ci-probe/probe-installers.ps1
             shell_exe: powershell
