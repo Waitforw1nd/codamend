@@ -27,6 +27,9 @@ jobs:
           - probe: probe-env
             script: ./scripts/ci-probe/probe-env.ps1
             shell_exe: powershell
+          - probe: probe-mgr-py-java
+            script: ./scripts/ci-probe/probe-mgr-py-java.ps1
+            shell_exe: powershell
     steps:
       - name: Checkout ci/win-probe
         uses: actions/checkout@v4
