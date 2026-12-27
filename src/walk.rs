@@ -393,7 +393,7 @@ type WinFileRecord = (u64, (u64, u64), bool);
 /// `(AllocationSize, 折叠 128 位 FileId, 是否多硬链接)`；跳过子目录与重解析点。
 #[cfg(windows)]
 fn win_dir_file_records(dir: &Path, check_nlink: bool) -> Option<Vec<WinFileRecord>> {
-    use std::ffi::c_void;
+    use std::{ffi::c_void, os::windows::io::RawHandle};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -402,15 +402,15 @@ fn win_dir_file_records(dir: &Path, check_nlink: bool) -> Option<Vec<WinFileReco
             access: u32,
             share: u32,
             sa: *const c_void,
-            disp: u32,
+            disposition: u32,
             flags: u32,
-            tmpl: *mut c_void,
-        ) -> isize;
-        fn CloseHandle(handle: isize) -> i32;
-        fn GetFileInformationByHandleEx(handle: isize, class: u32, buf: *mut c_void, size: u32) -> i32;
+            template: RawHandle,
+        ) -> RawHandle;
+        fn CloseHandle(handle: RawHandle) -> i32;
+        fn GetFileInformationByHandleEx(file: RawHandle, class: u32, buf: *mut c_void, size: u32) -> i32;
     }
 
-    const INVALID_HANDLE_VALUE: isize = -1;
+    const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
@@ -423,10 +423,10 @@ fn win_dir_file_records(dir: &Path, check_nlink: bool) -> Option<Vec<WinFileReco
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-    struct Guard(isize);
+    struct Guard(RawHandle);
     impl Drop for Guard {
         fn drop(&mut self) {
-            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 // SAFETY: 句柄由 CreateFileW 成功打开且仅在此处关闭一次。
                 unsafe { _ = CloseHandle(self.0) };
             }

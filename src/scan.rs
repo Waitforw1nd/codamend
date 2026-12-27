@@ -23,7 +23,7 @@ use std::{
 use crate::{
     git,
     model::{Health, Install, OwnerKind, Runtime},
-    owner::{self, InstallerEntry, Place},
+    owner::{self, Place},
     project,
     state::{self, Ctx, Inventory},
     sys::{self, Captured},
@@ -327,11 +327,16 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
         },
     );
 
-    finish_scan(ctx, opts, start, stats, candidates, venvs, projects, modules, links, Vec::new(), Vec::new())
+    finish_scan(ctx, opts, start, stats, candidates, venvs, projects, modules, links, Vec::new())
 }
 
 #[cfg(windows)]
 pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
+    run_with_reg_root(ctx, opts, None)
+}
+
+#[cfg(windows)]
+fn run_with_reg_root(ctx: &Ctx, opts: &Options, explicit_reg_root: Option<&crate::win::registry::RegRoot>) -> Scan {
     let start = Instant::now();
     VISITED.store(0, Ordering::Relaxed);
     let foreign = query_foreign_mounts();
@@ -423,14 +428,20 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
         },
     );
 
-    let (extra_candidates, installers) = match crate::win::registry::RegRoot::from_env() {
-        Ok(reg_root) if opts.roots.is_empty() || reg_root.is_redirected() => {
-            discover_from_registry(&reg_root, opts.only)
+    let extra_candidates = match explicit_reg_root {
+        Some(reg_root) if opts.roots.is_empty() || reg_root.is_redirected() => {
+            discover_from_registry(reg_root, opts.only)
         }
-        _ => (Vec::new(), Vec::new()),
+        Some(_) => Vec::new(),
+        None => match crate::win::registry::RegRoot::from_env() {
+            Ok(reg_root) if opts.roots.is_empty() || reg_root.is_redirected() => {
+                discover_from_registry(&reg_root, opts.only)
+            }
+            _ => Vec::new(),
+        },
     };
 
-    finish_scan(ctx, opts, start, stats, candidates, venvs, projects, modules, links, extra_candidates, installers)
+    finish_scan(ctx, opts, start, stats, candidates, venvs, projects, modules, links, extra_candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,7 +456,6 @@ fn finish_scan(
     modules: Mutex<Vec<PathBuf>>,
     links: Mutex<Vec<PathBuf>>,
     extra_candidates: Vec<PathBuf>,
-    installers: Vec<InstallerEntry>,
 ) -> Scan {
     let mut odd = BTreeSet::new();
     let mut take = |list: Mutex<Vec<PathBuf>>| -> Vec<PathBuf> {
@@ -495,7 +505,7 @@ fn finish_scan(
         }
     }
     let trusted = [opts.path_dirs.as_slice(), &listed].concat();
-    let mut installs = identify_all(ctx, candidates, &trusted, &grounds, &installers, opts.only, opts.roots.is_empty());
+    let mut installs = identify_all(ctx, candidates, &trusted, &grounds, opts.only, opts.roots.is_empty());
     if opts.sizes {
         for i in installs.iter_mut().filter(|i| i.exclusive()) {
             i.size = Some(walk::size(&i.root));
@@ -665,9 +675,7 @@ fn is_project(dir: &Path, home: &Path) -> bool {
             let appdata = format!("{}/appdata/", norm_win_key(home));
             format!("{norm}/").starts_with(&appdata)
         };
-        // Windows 提权终端或内置 Administrator 创建的目录 Owner 常为 Administrators (uid == 0)。
-        let mine = !is_other_windows_user_dir(&norm, home)
-            && matches!(query_uid_of(dir), Some(uid) if uid == query_euid() || uid == 0);
+        let mine = !is_other_windows_user_dir(&norm, home) && query_uid_of(dir) == Some(query_euid());
         !cached
             && !is_system(dir)
             && !in_appdata
@@ -828,7 +836,7 @@ pub fn identify_path(ctx: &Ctx, path: &Path) -> Vec<Install> {
         let bin = if path.is_file() { path.parent().unwrap_or(path).to_owned() } else { path.join("bin") };
         let names = fs::read_dir(&bin).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         let found = names.into_iter().filter(|p| p.file_name().and_then(OsStr::to_str).and_then(runtime_of).is_some());
-        identify_all(ctx, found.collect(), std::slice::from_ref(&bin), &grounds(ctx, &[]), &[], None, false)
+        identify_all(ctx, found.collect(), std::slice::from_ref(&bin), &grounds(ctx, &[]), None, false)
     }
     #[cfg(windows)]
     {
@@ -845,7 +853,7 @@ pub fn identify_path(ctx: &Ctx, path: &Path) -> Vec<Install> {
                 .collect();
             (found, bins.into_iter().filter(|d| d.is_dir()).collect())
         };
-        identify_all(ctx, found, &bins, &grounds(ctx, &[]), &[], None, false)
+        identify_all(ctx, found, &bins, &grounds(ctx, &[]), None, false)
     }
 }
 
@@ -863,7 +871,6 @@ fn identify_all(
     candidates: Vec<PathBuf>,
     path_dirs: &[PathBuf],
     grounds: &[PathBuf],
-    installers: &[InstallerEntry],
     only: Option<Runtime>,
     _allow_trampoline_hop: bool,
 ) -> Vec<Install> {
@@ -898,7 +905,7 @@ fn identify_all(
         *sure = true;
     }
     let jobs: Vec<_> = unique.into_iter().collect();
-    run_identify_pool(ctx, jobs, grounds, installers)
+    run_identify_pool(ctx, jobs, grounds)
 }
 
 #[cfg(windows)]
@@ -907,7 +914,6 @@ fn identify_all(
     mut candidates: Vec<PathBuf>,
     path_dirs: &[PathBuf],
     grounds: &[PathBuf],
-    installers: &[InstallerEntry],
     only: Option<Runtime>,
     allow_trampoline_hop: bool,
 ) -> Vec<Install> {
@@ -1002,15 +1008,10 @@ fn identify_all(
 
     let jobs: Vec<(PathBuf, (Runtime, bool))> =
         by_root.into_iter().map(|((_, rt), (exe, sure))| (exe, (rt, sure))).collect();
-    run_identify_pool(ctx, jobs, grounds, installers)
+    run_identify_pool(ctx, jobs, grounds)
 }
 
-fn run_identify_pool(
-    ctx: &Ctx,
-    jobs: Vec<(PathBuf, (Runtime, bool))>,
-    grounds: &[PathBuf],
-    installers: &[InstallerEntry],
-) -> Vec<Install> {
+fn run_identify_pool(ctx: &Ctx, jobs: Vec<(PathBuf, (Runtime, bool))>, grounds: &[PathBuf]) -> Vec<Install> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
     let mut installs: Vec<Install> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
@@ -1020,7 +1021,7 @@ fn run_identify_pool(
                     jobs.iter()
                         .skip(t)
                         .step_by(threads)
-                        .filter_map(|(exe, (rt, sure))| identify(ctx, *rt, exe, *sure, grounds, installers))
+                        .filter_map(|(exe, (rt, sure))| identify(ctx, *rt, exe, *sure, grounds))
                         .collect::<Vec<_>>()
                 })
             })
@@ -1195,14 +1196,7 @@ fn has_python_dll(dir: &Path) -> bool {
     })
 }
 
-fn identify(
-    ctx: &Ctx,
-    rt: Runtime,
-    exe: &Path,
-    on_path: bool,
-    grounds: &[PathBuf],
-    installers: &[InstallerEntry],
-) -> Option<Install> {
+fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool, grounds: &[PathBuf]) -> Option<Install> {
     if owner::is_store_stub(exe) {
         return None;
     }
@@ -1212,7 +1206,7 @@ fn identify(
     let unknown = Version { nums: vec![0], pre: None };
     let shown = guess.clone().unwrap_or_else(|| unknown.clone());
     let managed = ctx.layout.installs();
-    let place = Place { managed: &managed, home: &ctx.home, on_path, grounds, installers };
+    let place = Place { managed: &managed, home: &ctx.home, on_path, grounds, installers: &[] };
     let owner = owner::classify(rt, &shown, &root, place);
     let mut install = Install {
         runtime: rt,
@@ -1957,18 +1951,13 @@ fn verify(install: &mut Install) {
 
 /// 只读扫描 Windows 注册表（三处 `Uninstall`、三处 PEP 514 `Software\Python`、`Software\Node.js`、
 /// `Software\JavaSoft`、`Software\Eclipse Adoptium`、`Software\Microsoft\JDK`、`HKCU\Software\GoProgrammingLanguage`），
-/// 补充自定义盘符或非标准路径下的运行时候选集及 ARP 安装记录。
+/// 补充自定义盘符或非标准路径下的运行时候选集（归属与卸载命令交由 `owner::classify` 统一判定）。
 #[cfg(windows)]
-fn discover_from_registry(
-    reg_root: &crate::win::registry::RegRoot,
-    only: Option<Runtime>,
-) -> (Vec<PathBuf>, Vec<InstallerEntry>) {
-    use crate::owner::WindowsPackageSource;
+fn discover_from_registry(reg_root: &crate::win::registry::RegRoot, only: Option<Runtime>) -> Vec<PathBuf> {
     use crate::win::registry::{PYTHON_PEP514_SUBKEYS, RegHive, RegType, RegValue, UNINSTALL_SUBKEYS};
 
     let want = |rt: Runtime| only.is_none_or(|o| o == rt);
     let mut candidates = Vec::new();
-    let mut installers = Vec::new();
 
     fn push_root_exes(candidates: &mut Vec<PathBuf>, only: Option<Runtime>, dir: &Path, hint: Option<Runtime>) {
         let rts: &[Runtime] = match &hint {
@@ -2137,7 +2126,6 @@ fn discover_from_registry(
             }
             let display_version = reg_str(&vals, "DisplayVersion");
             let publisher = reg_str(&vals, "Publisher");
-            let is_msi = reg_flag_one(&vals, "WindowsInstaller");
             let uninstall_string = reg_str(&vals, "QuietUninstallString").or_else(|| reg_str(&vals, "UninstallString"));
 
             let mut loc = reg_path(&vals, "InstallLocation");
@@ -2179,36 +2167,6 @@ fn discover_from_registry(
             let Some(install_dir) = loc else { continue };
             let real_dir = sys::real_path(&install_dir);
             push_root_exes(&mut candidates, only, &real_dir, None);
-
-            let managed_by = if reg_flag_one(&vals, "ManagedByPyManager")
-                || key_name.to_ascii_lowercase().starts_with("pymanager-")
-            {
-                let tag = display_version
-                    .clone()
-                    .unwrap_or_else(|| key_name.strip_prefix("pymanager-").unwrap_or(&key_name).to_owned());
-                Some(WindowsPackageSource::PythonManager { tag, uninstall_command: uninstall_string.clone() })
-            } else if let Some(winget_id) = reg_str(&vals, "WinGetPackageIdentifier") {
-                Some(WindowsPackageSource::Winget { id: winget_id, product_code: Some(key_name.clone()) })
-            } else if owner::ground(&real_dir).is_some() {
-                // 版本管理器目录自身（如 pyenv-win / uv）优先走管理器归属，不当作官方 MSI 安装包。
-                None
-            } else {
-                Some(WindowsPackageSource::OfficialInstaller)
-            };
-
-            if managed_by.is_some() {
-                installers.push(InstallerEntry {
-                    install_location: real_dir,
-                    display_name,
-                    display_version,
-                    publisher,
-                    key_name,
-                    uninstall_string,
-                    is_msi,
-                    is_machine_wide: hive == RegHive::Hklm,
-                    managed_by,
-                });
-            }
         }
     }
 
@@ -2251,7 +2209,7 @@ fn discover_from_registry(
         sys::noted_path(exe_part)
     }
 
-    (candidates, installers)
+    candidates
 }
 
 #[cfg(windows)]
@@ -2460,6 +2418,7 @@ mod win_test_bridge {
         if *READY.get_or_init(|| std::panic::catch_unwind(|| sys::app_exec_link_target(path)).is_ok()) {
             return sys::app_exec_link_target(path);
         }
+        use std::os::windows::io::RawHandle;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CreateFileW(
@@ -2467,12 +2426,12 @@ mod win_test_bridge {
                 access: u32,
                 share: u32,
                 sa: *const c_void,
-                disp: u32,
+                disposition: u32,
                 flags: u32,
-                tmpl: *mut c_void,
-            ) -> isize;
+                template: RawHandle,
+            ) -> RawHandle;
             fn DeviceIoControl(
-                handle: isize,
+                device: RawHandle,
                 code: u32,
                 in_buf: *const c_void,
                 in_size: u32,
@@ -2481,9 +2440,9 @@ mod win_test_bridge {
                 returned: *mut u32,
                 overlapped: *mut c_void,
             ) -> i32;
-            fn CloseHandle(handle: isize) -> i32;
+            fn CloseHandle(handle: RawHandle) -> i32;
         }
-        const INVALID_HANDLE_VALUE: isize = -1;
+        const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
         const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
         const OPEN_EXISTING: u32 = 3;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -2542,36 +2501,41 @@ mod win_test_bridge {
         (!aumid.is_empty() && !target.as_os_str().is_empty()).then_some((aumid, target))
     }
 
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002u32 as i32 as isize;
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn RegOpenKeyExW(key: usize, subkey: *const u16, opts: u32, sam: u32, out: *mut usize) -> u32;
-        fn RegCloseKey(key: usize) -> u32;
+        fn RegOpenKeyExW(hkey: Hkey, sub_key: *const u16, options: u32, sam_desired: u32, phk_result: *mut Hkey)
+        -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
         fn RegEnumKeyExW(
-            key: usize,
-            index: u32,
-            name: *mut u16,
-            name_len: *mut u32,
-            reserved: *const u32,
-            class: *mut u16,
-            class_len: *mut u32,
-            last_write: *mut u64,
-        ) -> u32;
+            hkey: Hkey,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut [u32; 2],
+        ) -> i32;
         fn RegEnumValueW(
-            key: usize,
-            index: u32,
-            name: *mut u16,
-            name_len: *mut u32,
-            reserved: *const u32,
-            kind: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> u32;
+            hkey: Hkey,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
     }
 
-    fn hive_handle(hive: RegHive) -> usize {
+    fn hive_handle(hive: RegHive) -> Hkey {
         match hive {
-            RegHive::Hkcu => 0x8000_0001usize,
-            RegHive::Hklm => 0x8000_0002usize,
+            RegHive::Hkcu => HKEY_CURRENT_USER,
+            RegHive::Hklm => HKEY_LOCAL_MACHINE,
         }
     }
 
@@ -2587,7 +2551,7 @@ mod win_test_bridge {
         }
         let Ok((real_hive, real_sub)) = root.resolve(hive, subkey) else { return Vec::new() };
         let wide: Vec<u16> = OsStr::new(&real_sub).encode_wide().chain(std::iter::once(0)).collect();
-        let mut hkey = 0usize;
+        let mut hkey: Hkey = 0;
         const KEY_READ: u32 = 0x20019;
         // SAFETY: KEY_READ 纯只读打开注册表子项。
         if unsafe { RegOpenKeyExW(hive_handle(real_hive), wide.as_ptr(), 0, KEY_READ, &raw mut hkey) } != 0 {
@@ -2605,7 +2569,7 @@ mod win_test_bridge {
                     idx,
                     buf.as_mut_ptr(),
                     &raw mut len,
-                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -2634,7 +2598,7 @@ mod win_test_bridge {
         }
         let Ok((real_hive, real_sub)) = root.resolve(hive, subkey) else { return BTreeMap::new() };
         let wide: Vec<u16> = OsStr::new(&real_sub).encode_wide().chain(std::iter::once(0)).collect();
-        let mut hkey = 0usize;
+        let mut hkey: Hkey = 0;
         const KEY_READ: u32 = 0x20019;
         // SAFETY: KEY_READ 纯只读打开注册表子项。
         if unsafe { RegOpenKeyExW(hive_handle(real_hive), wide.as_ptr(), 0, KEY_READ, &raw mut hkey) } != 0 {
@@ -2655,7 +2619,7 @@ mod win_test_bridge {
                     idx,
                     name_buf.as_mut_ptr(),
                     &raw mut name_len,
-                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     &raw mut kind_raw,
                     data_buf.as_mut_ptr(),
                     &raw mut data_len,
@@ -2744,10 +2708,10 @@ mod tests {
     #[cfg(windows)]
     mod win_scan_tests {
         use super::*;
-        use crate::win::registry::ENV_TEST_REG_ROOT;
+        use crate::win::registry::RegRoot;
         use std::os::windows::ffi::OsStrExt;
 
-        /// 串行化涉及进程级环境变量 `CODAMEND_TEST_REG_ROOT` 与 `EXECUTED_BINARIES` 记录的单测，避免并行线程交叉污染。
+        /// 串行化涉及 `EXECUTED_BINARIES` 全局记录的单测，避免并行线程交叉读取。
         static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
         fn make_junction(link: &Path, target: &Path) {
@@ -3192,59 +3156,62 @@ mod tests {
 
         #[test]
         fn isolated_test_registry_supplements_custom_drive_installs_and_skips_system_components() {
-            let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            type Hkey = isize;
+            const HKCU: Hkey = 0x8000_0001u32 as i32 as isize;
+            const KEY_WRITE: u32 = 0x0002_0006;
+
             #[link(name = "advapi32")]
             unsafe extern "system" {
                 fn RegCreateKeyExW(
-                    key: usize,
-                    subkey: *const u16,
+                    hkey: Hkey,
+                    sub_key: *const u16,
                     reserved: u32,
-                    class: *const u16,
-                    opts: u32,
-                    sam: u32,
-                    sa: *const std::ffi::c_void,
-                    out: *mut usize,
-                    disp: *mut u32,
-                ) -> u32;
+                    lp_class: *mut u16,
+                    dw_options: u32,
+                    sam_desired: u32,
+                    lp_security_attributes: *const u8,
+                    phk_result: *mut Hkey,
+                    lpdw_disposition: *mut u32,
+                ) -> i32;
                 fn RegSetValueExW(
-                    key: usize,
-                    name: *const u16,
+                    hkey: Hkey,
+                    lp_value_name: *const u16,
                     reserved: u32,
-                    kind: u32,
-                    data: *const u8,
-                    len: u32,
-                ) -> u32;
-                fn RegCloseKey(key: usize) -> u32;
-                fn RegDeleteTreeW(key: usize, subkey: *const u16) -> u32;
+                    dw_type: u32,
+                    lp_data: *const u8,
+                    cb_data: u32,
+                ) -> i32;
+                fn RegCloseKey(hkey: Hkey) -> i32;
+                fn RegDeleteTreeW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
+                fn RegDeleteKeyW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
             }
-            const HKCU: usize = 0x8000_0001;
-            const KEY_WRITE: u32 = 0x20006;
 
             struct RegSandboxGuard {
                 prefix: String,
-                prev_env: Option<std::ffi::OsString>,
             }
             impl Drop for RegSandboxGuard {
                 fn drop(&mut self) {
-                    match &self.prev_env {
-                        Some(v) => unsafe { std::env::set_var(ENV_TEST_REG_ROOT, v) },
-                        None => unsafe { std::env::remove_var(ENV_TEST_REG_ROOT) },
-                    }
                     let wide: Vec<u16> = OsStr::new(&self.prefix).encode_wide().chain(std::iter::once(0)).collect();
-                    unsafe { _ = RegDeleteTreeW(HKCU, wide.as_ptr()) };
+                    let parent: Vec<u16> =
+                        OsStr::new(r"Software\codamend-test").encode_wide().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        _ = RegDeleteTreeW(HKCU, wide.as_ptr());
+                        // 若父键下已无其他并发测试的子项，顺手清掉空父键（仍有子项时 RegDeleteKeyW 安全返回非 0 不误删）。
+                        _ = RegDeleteKeyW(HKCU, parent.as_ptr());
+                    }
                 }
             }
 
             fn write_test_str(prefix: &str, hive: &str, subkey: &str, name: &str, val: &str) {
                 let full = format!(r"{prefix}\{hive}\{subkey}");
                 let wide_sub: Vec<u16> = OsStr::new(&full).encode_wide().chain(std::iter::once(0)).collect();
-                let mut h = 0usize;
+                let mut h: Hkey = 0;
                 let rc = unsafe {
                     RegCreateKeyExW(
                         HKCU,
                         wide_sub.as_ptr(),
                         0,
-                        std::ptr::null(),
+                        std::ptr::null_mut(),
                         0,
                         KEY_WRITE,
                         std::ptr::null(),
@@ -3266,14 +3233,14 @@ mod tests {
             fn write_test_dword(prefix: &str, hive: &str, subkey: &str, name: &str, val: u32) {
                 let full = format!(r"{prefix}\{hive}\{subkey}");
                 let wide_sub: Vec<u16> = OsStr::new(&full).encode_wide().chain(std::iter::once(0)).collect();
-                let mut h = 0usize;
+                let mut h: Hkey = 0;
                 assert_eq!(
                     unsafe {
                         RegCreateKeyExW(
                             HKCU,
                             wide_sub.as_ptr(),
                             0,
-                            std::ptr::null(),
+                            std::ptr::null_mut(),
                             0,
                             KEY_WRITE,
                             std::ptr::null(),
@@ -3299,9 +3266,8 @@ mod tests {
             }
 
             let prefix = format!(r"Software\codamend-test\dev-scan-{}", std::process::id());
-            let prev_env = std::env::var_os(ENV_TEST_REG_ROOT);
-            unsafe { std::env::set_var(ENV_TEST_REG_ROOT, format!(r"HKCU\{prefix}")) };
-            let _guard = RegSandboxGuard { prefix: prefix.clone(), prev_env };
+            let test_reg = RegRoot::redirected(format!(r"HKCU\{prefix}")).unwrap();
+            let _guard = RegSandboxGuard { prefix: prefix.clone() };
 
             let sandbox_dir = sys::real_path(&sys::temp_dir("win-reg-scan"));
             let empty_scan_root = sandbox_dir.join("empty-root");
@@ -3413,7 +3379,11 @@ mod tests {
             );
 
             let ctx = Ctx::at(&home);
-            let scan = run(&ctx, &Options { roots: vec![empty_scan_root], ..Default::default() });
+            let scan = run_with_reg_root(
+                &ctx,
+                &Options { roots: vec![empty_scan_root], ..Default::default() },
+                Some(&test_reg),
+            );
 
             assert!(
                 !scan.installs.iter().any(|i| same_path_ci(&i.root, &sys_comp_dir)),
