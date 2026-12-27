@@ -44,19 +44,21 @@ pub fn init_console() -> ConsoleGuard {
 
 #[cfg(windows)]
 mod win_console {
-    use std::io::IsTerminal;
+    use std::{ffi::c_void, io::IsTerminal};
+
+    type Handle = *mut c_void;
 
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
-    const INVALID_HANDLE_VALUE: isize = -1;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
     const CP_UTF8: u32 = 65001;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetStdHandle(nStdHandle: u32) -> isize;
-        fn GetConsoleMode(hConsoleHandle: isize, lpMode: *mut u32) -> i32;
-        fn SetConsoleMode(hConsoleHandle: isize, dwMode: u32) -> i32;
+        fn GetStdHandle(std_handle: u32) -> Handle;
+        fn GetConsoleMode(console_handle: Handle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console_handle: Handle, mode: u32) -> i32;
         fn GetConsoleOutputCP() -> u32;
         fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
     }
@@ -65,7 +67,7 @@ mod win_console {
     fn probe_handle_vt(std_handle: u32, is_term: bool) -> (bool, bool) {
         // SAFETY: `GetStdHandle` 只读查询进程标准句柄，传入标准常量无内存安全前提。
         let handle = unsafe { GetStdHandle(std_handle) };
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return (false, false);
         }
         let mut mode = 0u32;
