@@ -138,6 +138,7 @@ const WIN_MANAGERS: &[(&str, &str, &str)] = &[
 ];
 
 /// Windows 环境变量可指定的管理器根目录：(名称, 变量名, 相对家目录默认位置)。
+#[cfg(windows)]
 const WIN_HOMES: &[(&str, &str, &str)] = &[
     ("nvm-windows", "NVM_HOME", "AppData/Roaming/nvm"),
     ("pyenv-win", "PYENV", ".pyenv/pyenv-win"),
@@ -148,6 +149,7 @@ const WIN_HOMES: &[(&str, &str, &str)] = &[
 ];
 
 /// Windows 上各管理器惯用的根目录，相对用户目录 `%UserProfile%`。
+#[cfg(windows)]
 const WIN_USUAL: &[&str] = &[
     "AppData/Roaming/nvm",
     "AppData/Local/nvm",
@@ -967,6 +969,21 @@ mod tests {
         classify(rt, &Version::parse(rt, v).unwrap(), Path::new(root), Place { grounds: &grounds, ..place(false) })
     }
 
+    #[test]
+    fn keeper_preserves_root_slash_on_unix_root_and_drive_prefixes() {
+        let nix = Path::new("/nix/store/abc-nodejs-20.11.0");
+        assert!(keeper(nix).is_some_and(|k| k.name == "Nix" && k.fits(nix)));
+        for (raw, want_name) in [
+            ("D:/nvm/v20.11.0", "nvm-windows"),
+            ("C:/scoop/apps/nodejs/22.11.0", "Scoop"),
+            ("D:/pyenv-win/versions/3.12.6", "pyenv-win"),
+        ] {
+            let p = Path::new(raw);
+            assert!(keeper(p).is_some_and(|k| k.name == want_name && k.fits(p)), "{raw}");
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn recognizes_windows_installers_managers_and_store_stubs_while_rejecting_repo_lookalikes() {
         use Runtime::*;
