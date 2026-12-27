@@ -48,7 +48,7 @@
 
 清单写进各家工具的**全局规则文件**，每个新对话一开始就会读到。没有选 MCP 服务或钩子：那要逐个工具配置，而且 AI 得先想到去问，它不知道有清单时是不会去问的。
 
-二十多种工具的位置和规矩各不相同，逐个查过文档或源码，记在 `agents.rs` 的 `TOOLS` 里。有几处容易做错：
+二十多种工具的位置和规矩各不相同，逐个查过文档或源码，记在 `agents/discovery.rs` 的 `TOOLS` 和 `WIN_TOOLS` 里。两个平台共用规则文件的优先级和去重逻辑。有几处容易做错：
 
 - opencode、Kilo Code 自己没有规则文件时会去读 Claude Code 的。替它们新建一个，反而把用户在那边写的规则盖住了。
 - Codex 有 `AGENTS.override.md` 时只读它。
@@ -234,6 +234,7 @@ PATH 里有两个目录：
 | 文件 | 职责 |
 |---|---|
 | `scan.rs` `walk.rs` `owner.rs` | 并行遍历磁盘，识别安装，判断是谁装的、信不信得过 |
+| `scan/registry.rs` `owner/installers.rs` | 前者从 Windows 注册表补充候选路径，后者对照厂商安装记录与包管理器账本，不把路径线索当成使用授权 |
 | `git.rs` | 看一样东西是不是提交在仓库里的 |
 | `probe.rs` `table.rs` | 启动各入口的 shell，算出命令解析表并对比 |
 | `doctor.rs` | 汇总事实，给出诊断。每条有稳定代号，`--json` 供程序读取 |
@@ -243,7 +244,7 @@ PATH 里有两个目录：
 | `journal.rs` | 先记账再改动，撤销 |
 | `shim.rs` `resolve.rs` `project.rs` `version.rs` | 垫片、版本选择、项目声明、版本约束 |
 | `overview.rs` `pkgs.rs` `needs.rs` | 有什么、占多少地方；各处装过的包；各个项目缺什么 |
-| `agents.rs` | 给 AI 的清单，和各家工具从哪里读它 |
+| `agents/discovery.rs` `agents/render.rs` `agents.rs` | 分别负责定位规则文件、生成清单、校验标记并管理写入与撤销。自动刷新时遇到首份可刷新的规则才生成正文 |
 | `web.rs` `web/` | 本地网页：服务、按钮能做的事、给页面的数据；页面本身 |
 | `install.rs` `clean.rs` | 下载安装、回收磁盘 |
 | `refs.rs` | 还有谁写死了某份安装的路径，卸载之前要看 |

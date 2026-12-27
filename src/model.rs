@@ -87,6 +87,7 @@ impl Runtime {
     }
 
     /// 是否为无控制台黑窗口的伴随命令（`pythonw`、`javaw`）。
+    #[cfg(windows)]
     pub fn is_windowless_tool(cmd: &str) -> bool {
         let stem = cmd.strip_suffix(".exe").or_else(|| cmd.strip_suffix(".EXE")).unwrap_or(cmd);
         stem.eq_ignore_ascii_case("pythonw") || stem.eq_ignore_ascii_case("javaw")

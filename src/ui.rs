@@ -6,6 +6,7 @@ use std::{fmt::Write as _, path::Path, sync::OnceLock};
 
 static COLORED: OnceLock<bool> = OnceLock::new();
 
+#[cfg(any(windows, test))]
 fn decide_color(out_vt: bool, err_vt: bool, no_color: bool, term: Option<&str>) -> bool {
     !no_color && !term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) && out_vt && err_vt
 }

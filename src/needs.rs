@@ -1301,7 +1301,9 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
             }
         }
         // 容器里用 root 建的，在外面改不了。
-        (Some(env), _) if !can_write_env(&env.root) => (format!("{text}。它归别的账户所有，这里改不了"), String::new()),
+        (Some(env), _) if !sys::can_write(&env.root) => {
+            (format!("{text}。它归别的账户所有，这里改不了"), String::new())
+        }
         (Some(env), None) => (text, fill(host, dir, env, &what)),
         (Some(_), Some(cmd)) => (text, sync(host, cmd, None, hub.is_some())),
         (None, cmd) => {
@@ -1333,19 +1335,6 @@ fn canonical_existing(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         fs::canonicalize(path).ok().map(sys::strip_verbatim)
-    }
-}
-
-/// 生产编译直接调用 `sys::can_write`；独立工作树跑单测时尚未合入 `win/fs`，仅在 `#[cfg(test)]` 下对 `todo!()` 回退只读属性检查。
-fn can_write_env(dir: &Path) -> bool {
-    #[cfg(all(windows, test))]
-    {
-        std::panic::catch_unwind(|| sys::can_write(dir))
-            .unwrap_or_else(|_| fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly()))
-    }
-    #[cfg(not(all(windows, test)))]
-    {
-        sys::can_write(dir)
     }
 }
 

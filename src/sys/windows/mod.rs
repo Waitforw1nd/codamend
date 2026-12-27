@@ -1,9 +1,10 @@
-//! Windows 平台原语，按文件系统、宿主探针与进程控制拆分子模块。
+//! Windows 平台原语，按文件系统、宿主探针、进程控制与资源读取拆分。
 #![allow(dead_code)]
 
 pub mod fs;
 pub mod host;
 pub mod process;
+mod resources;
 
 use std::{
     collections::BTreeMap,
@@ -15,6 +16,7 @@ use std::{
 pub use fs::*;
 pub use host::*;
 pub use process::*;
+pub use resources::read_pe_rcdata_utf8;
 
 /// 系统 PATH 缺失基本目录时的兜底基准。
 pub const BASE_PATH: &str =
