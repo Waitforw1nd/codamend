@@ -7,20 +7,36 @@ on:
   workflow_dispatch:
 
 jobs:
-  base-probe:
+  probe:
+    name: ${{ matrix.probe }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - probe: base-probe
+            script: ./scripts/ci-probe/probe-base.ps1
+            shell_exe: pwsh
+          - probe: probe-caches
+            script: ./scripts/ci-probe/probe-caches.ps1
+            shell_exe: powershell
+          - probe: probe-mgr-node
+            script: ./scripts/ci-probe/probe-mgr-node.ps1
+            shell_exe: powershell
     steps:
       - name: Checkout ci/win-probe
         uses: actions/checkout@v4
 
-      - name: Run baseline Windows environment probe
+      - name: Execute ${{ matrix.probe }}
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci-probe/probe-base.ps1
+        run: |
+          New-Item -ItemType Directory -Force -Path probe-out | Out-Null
+          & ${{ matrix.shell_exe }} -NoProfile -ExecutionPolicy Bypass -File "${{ matrix.script }}" 2>&1 | Tee-Object -FilePath "probe-out/${{ matrix.probe }}.log"
 
-      - name: Upload probe artifacts
+      - name: Upload ${{ matrix.probe }} artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: base-probe-output
+          name: ${{ matrix.probe }}-output
           path: probe-out/**
