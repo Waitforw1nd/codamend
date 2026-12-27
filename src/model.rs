@@ -396,6 +396,12 @@ impl Install {
     /// 测试用：按当前平台的可执行文件布局放一个空文件，当作一份能用的安装。
     #[cfg(test)]
     pub fn sample(rt: Runtime, version: &str, root: &std::path::Path) -> Self {
+        #[cfg(windows)]
+        assert!(
+            crate::sys::real_path(root).starts_with(crate::sys::real_path(&std::env::temp_dir())),
+            "运行时测试样本必须位于临时目录：{}",
+            root.display()
+        );
         let exe = rt.exe_candidates(root).remove(0);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "").unwrap();

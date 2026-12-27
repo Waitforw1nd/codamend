@@ -2,5 +2,7 @@
 #![allow(dead_code)]
 
 pub mod elevate;
+#[cfg(windows)]
+pub mod orphans;
 pub mod registry;
 pub mod vars;

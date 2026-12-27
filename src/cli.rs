@@ -127,6 +127,14 @@ enum Cmd {
     /// 下载版本；在项目目录里不带参数会按项目声明补齐
     Install {
         specs: Vec<String>,
+        /// 使用已验证的运行时补装包管理器，不改 PATH
+        #[cfg(windows)]
+        #[arg(long, conflicts_with_all = ["specs", "fresh"], value_parser = ["pnpm", "yarn", "uv"])]
+        tool: Option<String>,
+        /// 网页只补用户点名的这一项，不能顺带给同一项目装别的运行时。
+        #[cfg(windows)]
+        #[arg(long, hide = true, conflicts_with_all = ["specs", "tool"], value_parser = ["node", "python", "java", "go"])]
+        only: Option<String>,
         /// 本机有一份合适的、只是没有运行过，也另外下载
         #[arg(long)]
         fresh: bool,
@@ -140,6 +148,14 @@ enum Cmd {
     },
     /// 找出重复、闲置的运行时和大块缓存
     Clean {
+        /// 只清理报告里列出的这一块安全缓存
+        #[cfg(windows)]
+        #[arg(long, conflicts_with_all = ["orphan", "all", "purge", "paths"])]
+        cache: Option<PathBuf>,
+        /// 将原项目已删除的独立虚拟环境移入隔离区
+        #[cfg(windows)]
+        #[arg(long, conflicts_with_all = ["all", "purge", "paths"])]
+        orphan: Option<PathBuf>,
         /// 要合并的副本
         paths: Vec<PathBuf>,
         /// 合并全部可合并的副本
@@ -288,21 +304,11 @@ macro_rules! say {
 }
 
 #[cfg(windows)]
-fn ensure_windows_step1_supported(cmd: Option<&Cmd>) -> Result<()> {
+fn ensure_windows_supported(cmd: Option<&Cmd>) -> Result<()> {
     match cmd {
         Some(Cmd::Rescue { apply: true, .. }) => {
             bail!(
                 "Windows 版的环境接管与自动修复（rescue --apply）将在后续步骤开放；目前可运行 codamend doctor 查看诊断，或运行 codamend rescue 预览方案"
-            )
-        }
-        Some(Cmd::Install { .. }) => {
-            bail!(
-                "Windows 版的运行时下载安装（install）将在后续步骤开放；目前可运行 codamend have <运行时> 查看本机已有位置"
-            )
-        }
-        Some(Cmd::Adopt { .. }) => {
-            bail!(
-                "Windows 版的外部运行时登记（adopt）将在后续步骤开放；确认目录可信后可直接按路径调用，或将其加入用户 Path"
             )
         }
         Some(Cmd::Uninstall { .. }) => {
@@ -314,10 +320,8 @@ fn ensure_windows_step1_supported(cmd: Option<&Cmd>) -> Result<()> {
         Some(Cmd::Exec { .. }) => {
             bail!("Windows 版的指定版本执行（exec）将在后续步骤开放")
         }
-        Some(Cmd::Clean { paths, all, purge, .. }) if *purge || *all || !paths.is_empty() => {
-            bail!(
-                "Windows 版的重复运行时合并与隔离区清理将在后续步骤开放；目前可运行不带参数的 codamend clean 查看重复项与大块缓存"
-            )
+        Some(Cmd::Clean { paths, all, .. }) if *all || !paths.is_empty() => {
+            bail!("Windows 暂不合并重复运行时。运行 codamend clean 查看缓存与可移入隔离区的虚拟环境")
         }
         Some(Cmd::Env { .. }) => {
             bail!("Windows 版无需加载 env.sh / env.fish；环境接管将在后续步骤开放")
@@ -332,7 +336,7 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     #[cfg(windows)]
-    ensure_windows_step1_supported(cmd.as_ref())?;
+    ensure_windows_supported(cmd.as_ref())?;
     // 试跑程序、启动 shell 都要写临时文件。写不了时每个程序看上去都是坏的，不如直接说清楚。
     let light =
         matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Have { .. }));
@@ -389,7 +393,17 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
         Some(Cmd::Ls { json }) => ls(&ctx, json)?,
         Some(Cmd::Use { spec, project }) => use_cmd(&mut ctx, &spec, project)?,
         Some(Cmd::Which { command }) => which(&mut ctx, &command)?,
-        Some(Cmd::Install { specs, fresh }) => install_cmd(&mut ctx, &specs, fresh)?,
+        #[cfg(windows)]
+        Some(Cmd::Install { tool: Some(name), .. }) => {
+            let dir = needs::install_tool(&ctx, &name)?;
+            say!("{name} 已就绪，位置 {}。未改 PATH，调用方式见 codamend have {name}", ctx.show(&dir));
+        }
+        #[cfg(windows)]
+        Some(Cmd::Install { only: Some(name), fresh, .. }) => {
+            let rt = Runtime::parse(&name).context("运行时名称无效")?;
+            install_cmd(&mut ctx, &[], fresh, Some(rt))?;
+        }
+        Some(Cmd::Install { specs, fresh, .. }) => install_cmd(&mut ctx, &specs, fresh, None)?,
         Some(Cmd::Uninstall { spec }) => {
             let (rt, req) = parse_spec(&spec)?;
             let req = req.context("请写明版本，例如 node@20.11.0")?;
@@ -403,7 +417,23 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
             }
         }
         Some(Cmd::Adopt { paths }) => adopt(&mut ctx, &paths)?,
-        Some(Cmd::Clean { paths, all, purge, yes }) => clean_cmd(&mut ctx, paths, all, purge, yes)?,
+        #[cfg(windows)]
+        Some(Cmd::Clean { cache: Some(dir), .. }) => {
+            let facts = doctor::gather(&ctx, &Gather { full: true, ..Default::default() });
+            let _lock = ctx.begin()?;
+            let used = clean::Used::gather(&ctx, &facts);
+            clean::clear_cache(&ctx, &facts, &used, &dir)?;
+            say!("已清理 {}", ctx.show(&dir));
+        }
+        #[cfg(windows)]
+        Some(Cmd::Clean { orphan: Some(dir), .. }) => {
+            let facts = doctor::gather(&ctx, &Gather { full: true, ..Default::default() });
+            let _lock = ctx.begin()?;
+            let used = clean::Used::gather(&ctx, &facts);
+            let id = crate::win::orphans::isolate(&ctx, &facts, &used, &dir)?;
+            say!("已移入隔离区。还原：codamend undo {id}。确认不再需要后运行 codamend clean --purge");
+        }
+        Some(Cmd::Clean { paths, all, purge, yes, .. }) => clean_cmd(&mut ctx, paths, all, purge, yes)?,
         Some(Cmd::Exec { with, command }) => return exec(&ctx, &with, &command),
         Some(Cmd::Env { fish }) => {
             let file = if fish { ctx.layout.env_fish() } else { ctx.layout.env_sh() };
@@ -446,6 +476,9 @@ fn is_place(text: &str) -> bool {
 
 /// 识别用户给出的位置里的安装，并确认可以长期使用。
 fn identify(ctx: &Ctx, path: &Path) -> Result<Vec<Install>> {
+    #[cfg(windows)]
+    let real = scan::adopt_target(ctx, path)?;
+    #[cfg(unix)]
     let real = fs::canonicalize(path).with_context(|| format!("无法访问 {}", path.display()))?;
     let found: Vec<Install> = scan::identify_path(ctx, &real).into_iter().filter(|i| i.health.usable()).collect();
     if found.is_empty() {
@@ -1215,20 +1248,38 @@ fn which(ctx: &mut Ctx, cmd: &str) -> Result<()> {
 /// 合适的本机已经有了，只是没有登记过：说在哪，先不下载。`again` 是另外下载的命令。
 fn at_hand(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool, again: &str) -> Result<()> {
     let fits = |v: &Version| req.matches(rt, v, strict);
-    let ready = ctx.installs_of(rt).any(|i| i.eligible() && i.exe.exists() && fits(&i.version));
     let last = ctx.inventory().installs;
-    let Some(i) = needs::spare(&last, rt, fits).filter(|i| !ready && i.exe.exists()) else { return Ok(()) };
+    #[cfg(unix)]
+    let ready = ctx.installs_of(rt).any(|i| i.eligible() && i.exe.exists() && fits(&i.version));
+    #[cfg(windows)]
+    let ready = install::present(&ctx.sure(), rt, req, strict).is_some()
+        || last.iter().any(|i| ctx.vouched(i) && install::complete(i, rt, req, strict));
+    if ready {
+        return Ok(());
+    }
+    let Some(i) = needs::spares(&last, rt, fits).into_iter().find(|i| {
+        #[cfg(windows)]
+        return i.fresh() && scan::adopt_target(ctx, &i.exe).is_ok_and(|target| target == i.exe);
+        #[cfg(unix)]
+        i.exe.is_file()
+    }) else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    let place = &i.exe;
+    #[cfg(unix)]
+    let place = &i.root;
     bail!(
         "本机有一份 {} {}，没有运行过，说不准来路：{}\n  是你自己放在那里的，就直接用它：codamend adopt {}\n  \
          不是，或者想另外下载一份：{again}",
         rt.label(),
         i.version,
-        ctx.show(&i.root),
-        ctx.arg(&i.root)
+        ctx.show(place),
+        ctx.arg(place)
     );
 }
 
-fn install_cmd(ctx: &mut Ctx, specs: &[String], fresh: bool) -> Result<()> {
+fn install_cmd(ctx: &mut Ctx, specs: &[String], fresh: bool, only: Option<Runtime>) -> Result<()> {
     let mut wanted = Vec::new();
     for s in specs {
         let (rt, req) = parse_spec(s)?;
@@ -1238,46 +1289,68 @@ fn install_cmd(ctx: &mut Ctx, specs: &[String], fresh: bool) -> Result<()> {
         let dir = cwd();
         let mut any = false;
         let strict = ctx.config.matching == Matching::Exact;
-        for rt in Runtime::ALL {
+        for rt in Runtime::ALL.into_iter().filter(|rt| only.is_none_or(|want| *rt == want)) {
             let Some(pin) = project::find(rt, &dir, &ctx.home) else { continue };
             any = true;
+            #[cfg(windows)]
+            wanted.push((rt, pin.req, strict));
+            #[cfg(unix)]
             match resolve::best(&ctx.sure(), rt, &pin.req) {
                 Some(i) => say!("{} 需要 {}，已有 {}", rt.id(), pin.raw, i.version),
                 None => wanted.push((rt, pin.req, strict)),
             }
         }
-        if !any {
+        if !any && let Some(rt) = only {
+            wanted.push((rt, install::default_req(rt), true));
+        } else if !any {
             bail!("当前目录没有声明版本。直接指定：codamend install node@20");
         }
     }
     if !fresh {
+        // 新机器上也先找本地副本，不能等用户先打开网页才防止重复下载。
+        #[cfg(windows)]
+        if !wanted.is_empty() && ctx.inventory().at.is_empty() {
+            let facts = gather(ctx, Vec::new());
+            if let Some(why) = facts.unsaved {
+                bail!("无法保存本机盘点结果，未开始下载：{why}");
+            }
+        }
         let specs: String = specs.iter().map(|spec| format!(" {}", ctx.arg(Path::new(spec)))).collect();
-        let again = format!("codamend install{specs} --fresh");
+        let specific = only.map_or_else(String::new, |rt| format!(" --only {}", rt.id()));
+        let again = format!("codamend install{specs}{specific} --fresh");
         wanted.iter().try_for_each(|(rt, req, strict)| at_hand(ctx, *rt, req, *strict, &again))?;
     }
     for (rt, req, strict) in wanted {
         let (i, new) = install::ensure(ctx, rt, &req, strict)?;
         let how = if new { "已就绪" } else { "本机已有，不重复下载" };
         say!("{} {} {how}  {}", rt.label(), bold(&label(&i)), ctx.show(&i.root));
+        #[cfg(windows)]
+        say!("  未改 PATH。运行：{}", ui::cmd_path(&i.exe, &ctx.home));
+        #[cfg(unix)]
         if !ctx.state.defaults.contains_key(&rt) {
             say!("  {} 现在用的是别处的一份，没有换。要换成它：codamend use {}", rt.command(), i.spec());
         }
     }
+    #[cfg(unix)]
     remind(ctx);
     Ok(())
 }
 
 fn adopt(ctx: &mut Ctx, paths: &[PathBuf]) -> Result<()> {
     let _lock = ctx.begin()?;
+    let _hold = sys::hold();
     let mut good = Vec::new();
     for path in paths {
         good.extend(identify(ctx, path)?);
     }
+    anyhow::ensure!(!sys::stopped(), "已取消登记");
+    ctx.pick(good.clone());
+    ctx.save()?;
     for i in &good {
         say!("已登记 {}  {}", bold(&i.spec()), ctx.show(&i.root));
+        #[cfg(windows)]
+        say!("  未改 PATH。运行：{}", ui::cmd_path(&i.exe, &ctx.home));
     }
-    ctx.pick(good);
-    ctx.save()?;
     if cfg!(unix) {
         shim::refresh(ctx)?;
     }
@@ -1286,6 +1359,13 @@ fn adopt(ctx: &mut Ctx, paths: &[PathBuf]) -> Result<()> {
 
 fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bool) -> Result<()> {
     if purge {
+        #[cfg(windows)]
+        let facts = doctor::gather(ctx, &Gather { full: true, ..Default::default() });
+        #[cfg(windows)]
+        let _lock = ctx.begin()?;
+        #[cfg(windows)]
+        let list = crate::win::orphans::quarantined(ctx, &clean::Used::gather(ctx, &facts))?;
+        #[cfg(unix)]
         let list = clean::quarantined(ctx)?;
         if list.is_empty() {
             say!("隔离区是空的");
@@ -1297,12 +1377,22 @@ fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bo
             say!("\n彻底删除后无法撤销。确认删除这 {total}：codamend clean --purge --yes");
             return Ok(());
         }
+        #[cfg(unix)]
         let _lock = ctx.begin()?;
+        let _hold = sys::hold();
         let journal = Journal::open(ctx.layout.journal());
         for (p, _) in &list {
+            anyhow::ensure!(!sys::stopped(), "清理已停止，剩余目录仍在隔离区");
             // 先从记录里去掉：删到一半被打断，以后撤销也不会把残缺的副本搬回原位。
+            #[cfg(unix)]
             journal.forget(p)?;
+            #[cfg(unix)]
             install::remove(ctx, p)?;
+            // Windows 只整目录改名后才开始删。若占用导致改名失败，撤销记录也要保留。
+            #[cfg(windows)]
+            {
+                journal.purge_one(p, || install::remove(ctx, p))?;
+            }
         }
         say!("已释放 {total}");
         return Ok(());
@@ -1372,6 +1462,18 @@ fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bo
         say!("\n{}", bold("大块缓存"));
         let rows = o.caches.iter().map(|c| vec![human(c.size), c.name.clone(), ctx.show(&c.dir), cyan(&c.fix)]);
         table(2, &rows.collect::<Vec<_>>());
+    }
+    #[cfg(windows)]
+    if used.missing_references() {
+        say!("部分任务、服务或配置无法读取，暂不建议隔离虚拟环境");
+    }
+    #[cfg(windows)]
+    for (root, project) in crate::win::orphans::candidates(ctx, &facts, &used) {
+        say!(
+            "原项目已不在 {}。确认不用这个虚拟环境后移入隔离区：codamend clean --orphan {}",
+            ctx.show(&project),
+            ctx.arg(&root)
+        );
     }
     let sums = o.stores();
     if !sums.is_empty() {
@@ -1622,7 +1724,7 @@ fn home(ctx: &mut Ctx) -> Result<()> {
         #[cfg(unix)]
         let how = format!("codamend adopt {}", ctx.arg(&i.root));
         #[cfg(windows)]
-        let how = format!("codamend have {}", i.runtime.id());
+        let how = format!("codamend adopt {}", ctx.arg(&i.exe));
         add("本机", text, &how);
     }
     let absent = o.wanting();
@@ -1749,7 +1851,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_path_lookup_and_step1_guards_and_gap_commands_work() {
+    fn windows_path_lookup_and_step2_guards_and_gap_commands_work() {
         let dir = sys::temp_dir("run");
         let bin = dir.join("Bin With Spaces");
         fs::create_dir_all(&bin).unwrap();
@@ -1760,16 +1862,14 @@ mod tests {
         assert_eq!(ui::cmd_path(&exe, Path::new(r"C:\Users\u")), format!("& '{}'", exe.display()));
         let _ = fs::remove_dir_all(&dir);
 
-        // 第一步未开放的写入子命令优雅报错，不触发 todo! 崩溃；只读命令与一期开放命令畅通。
-        assert!(ensure_windows_step1_supported(None).is_ok());
-        assert!(ensure_windows_step1_supported(Some(&Cmd::Open { pin: false, no_browser: true })).is_ok());
-        assert!(ensure_windows_step1_supported(Some(&Cmd::Open { pin: true, no_browser: false })).is_ok());
+        // 补缺可以用，接管和合并仍须在分发前拦下。
+        assert!(ensure_windows_supported(None).is_ok());
+        assert!(ensure_windows_supported(Some(&Cmd::Open { pin: false, no_browser: true })).is_ok());
+        assert!(ensure_windows_supported(Some(&Cmd::Open { pin: true, no_browser: false })).is_ok());
+        assert!(ensure_windows_supported(Some(&Cmd::Scan { paths: Vec::new(), quick: true, json: true })).is_ok());
+        assert!(ensure_windows_supported(Some(&Cmd::Doctor { json: true })).is_ok());
         assert!(
-            ensure_windows_step1_supported(Some(&Cmd::Scan { paths: Vec::new(), quick: true, json: true })).is_ok()
-        );
-        assert!(ensure_windows_step1_supported(Some(&Cmd::Doctor { json: true })).is_ok());
-        assert!(
-            ensure_windows_step1_supported(Some(&Cmd::Rescue {
+            ensure_windows_supported(Some(&Cmd::Rescue {
                 apply: false,
                 retire: Vec::new(),
                 defaults: Vec::new(),
@@ -1777,27 +1877,31 @@ mod tests {
             }))
             .is_ok()
         );
-        assert!(
-            ensure_windows_step1_supported(Some(&Cmd::Clean {
-                paths: Vec::new(),
-                all: false,
-                purge: false,
-                yes: false,
-            }))
-            .is_ok()
-        );
+        use clap::Parser;
+        for args in [
+            &["clean"][..],
+            &["clean", "--cache", r"C:\a b"],
+            &["clean", "--orphan", r"C:\app"],
+            &["clean", "--purge"],
+            &["install", "node@20"],
+            &["install", "--tool", "uv"],
+            &["adopt", "python.exe"],
+        ] {
+            let cli = Cli::try_parse_from(["codamend"].into_iter().chain(args.iter().copied())).unwrap();
+            assert!(ensure_windows_supported(cli.cmd.as_ref()).is_ok());
+        }
+        assert!(Cli::try_parse_from(["codamend", "install", "--tool", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["codamend", "install", "node", "--tool", "uv"]).is_err());
+        assert!(Cli::try_parse_from(["codamend", "clean", "--purge", "--cache", "x"]).is_err());
         for blocked in [
             Cmd::Rescue { apply: true, retire: Vec::new(), defaults: Vec::new(), json: false },
-            Cmd::Install { specs: vec!["node@20".into()], fresh: false },
-            Cmd::Adopt { paths: vec![PathBuf::from(r"D:\tool\node")] },
             Cmd::Uninstall { spec: "node@20.0.0".into() },
             Cmd::Use { spec: "node@20".into(), project: false },
             Cmd::Exec { with: vec!["node@20".into()], command: vec![OsString::from("node")] },
-            Cmd::Clean { paths: Vec::new(), all: true, purge: false, yes: false },
-            Cmd::Clean { paths: Vec::new(), all: false, purge: true, yes: true },
+            Cmd::Clean { paths: Vec::new(), all: true, purge: false, yes: false, cache: None, orphan: None },
             Cmd::Env { fish: false },
         ] {
-            let err = ensure_windows_step1_supported(Some(&blocked)).unwrap_err().to_string();
+            let err = ensure_windows_supported(Some(&blocked)).unwrap_err().to_string();
             assert!(err.contains("Windows"), "{err}");
         }
 
@@ -1812,6 +1916,35 @@ mod tests {
             spare: None,
         };
         assert_eq!(command(&ctx, &gap, None), r"Set-Location -LiteralPath 'D:\work\app [v1]'; if ($?) { npm install }");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn unverified_copy_requires_consent_before_download() -> Result<()> {
+        let home = sys::real_path(&sys::temp_dir("run"));
+        let ctx = Ctx::at(&home);
+        let mut local = Install::sample(Runtime::Node, "20.15.0", &home.join("中文 O'Brien"));
+        local.health = Health::Unverified;
+        let mut missing = Install::sample(Runtime::Node, "20.18.0", &home.join("gone"));
+        missing.health = Health::Unverified;
+        fs::remove_file(&missing.exe)?;
+        let mut incomplete = Install::sample(Runtime::Node, "20.16.0", &home.join("incomplete"));
+        incomplete.health = Health::Ok { notes: vec!["no-npm".into()] };
+        let inventory = crate::state::Inventory {
+            at: "20261227-000000".into(),
+            by: "test".into(),
+            installs: vec![missing, local.clone(), incomplete],
+            ..Default::default()
+        };
+        crate::state::write_json(&ctx.layout.inventory(), &inventory)?;
+        let why = at_hand(&ctx, Runtime::Node, &Req::Prefix(vec![20]), true, "codamend install node@20 --fresh")
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains(&format!("codamend adopt {}", ctx.arg(&local.exe))) && why.contains("--fresh"), "{why}");
+        at_hand(&ctx, Runtime::Node, &Req::Prefix(vec![21]), true, "")?;
+        assert!(!ctx.layout.installs().exists() && !ctx.layout.state().exists());
+        fs::remove_dir_all(home)?;
+        Ok(())
     }
 
     #[test]

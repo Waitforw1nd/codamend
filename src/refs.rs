@@ -116,7 +116,7 @@ const LIMIT: u64 = 16 << 20;
 const PROJECT_LIMIT: u64 = 256 << 10;
 
 /// (写着它的文件或链接, 指向的真实位置)
-pub struct Refs(Vec<(PathBuf, PathBuf)>);
+pub struct Refs(Vec<(PathBuf, PathBuf)>, #[cfg(windows)] pub bool);
 
 impl Refs {
     /// `links` 是全盘扫描时见到的、指向某份安装的链接；`bins` 是用户自己放命令的目录。
@@ -150,17 +150,38 @@ impl Refs {
         files.push(ctx.home.join(".ssh/config"));
         #[cfg(unix)]
         files.extend(files_in(SYSTEM.iter().map(|(d, depth)| (d.into(), *depth))));
+        #[cfg(windows)]
+        let mut incomplete = windows_refs(ctx, &mut look).is_err();
+        #[cfg(windows)]
+        files.extend(windows_files(ctx, &mut incomplete));
         // 同一个服务在 /etc/systemd/system 里往往有好几个链接，只看一次，报出最直接的那个。
         files.sort_by_key(|f| f.components().count());
         let mut seen = BTreeSet::new();
         for file in files.into_iter().filter(|f| !is_noise(f)) {
             if seen.insert(sys::real_path(&file)) {
-                look(&file, &read(&file, LIMIT, false));
+                let text = read(&file, LIMIT, false);
+                #[cfg(windows)]
+                if text.is_empty() && critical(&file) && unreadable(&file) {
+                    incomplete = true;
+                }
+                look(&file, &text);
             }
         }
         let inner = projects.iter().flat_map(|dir| IN_PROJECT.iter().map(|(d, depth)| (dir.join(d), *depth)));
-        for file in files_in(inner).into_iter().filter(|f| !is_noise(f) && f.parent() != Some(&ctx.home)) {
-            look(&file, &read(&file, PROJECT_LIMIT, false));
+        #[cfg(unix)]
+        let inner = files_in(inner);
+        #[cfg(windows)]
+        let inner = windows_directories(inner, &mut incomplete);
+        for file in inner.into_iter().filter(|f| !is_noise(f) && f.parent() != Some(&ctx.home)) {
+            let limit = PROJECT_LIMIT;
+            #[cfg(windows)]
+            let limit = if critical(&file) { LIMIT } else { limit };
+            let text = read(&file, limit, false);
+            #[cfg(windows)]
+            if text.is_empty() && critical(&file) && unreadable(&file) {
+                incomplete = true;
+            }
+            look(&file, &text);
         }
         // 用户自己的命令只看脚本，编译好的程序不用读。/usr/local 里的脚本多半是管理员写的，一样要看。
         #[cfg(unix)]
@@ -175,7 +196,23 @@ impl Refs {
         if let Ok(out) = sys::capture(sys::tool("crontab").arg("-l")) {
             look(Path::new("crontab"), &out.stdout);
         }
-        Refs(found)
+        Refs(
+            found,
+            #[cfg(windows)]
+            incomplete,
+        )
+    }
+
+    /// 虚拟环境没有独立的 Install。外部引用即便只指向 Scripts 里的一个工具，也不能把环境清掉。
+    #[cfg(windows)]
+    pub fn directory_user(&self, dir: &Path, origin: &Path) -> Option<&Path> {
+        use crate::win::vars::normalize_win_path;
+        let key = |p: &Path| normalize_win_path(&p.to_string_lossy());
+        let root = key(dir);
+        let inside = |p: &Path| Path::new(&key(p)).starts_with(&root);
+        self.0
+            .iter()
+            .find_map(|(who, to)| (inside(to) && !inside(who) && key(who) != key(origin)).then_some(who.as_path()))
     }
 
     /// 谁指着这份安装。它自己和它的管理器内部的不算，卸载时会一起处理。
@@ -209,7 +246,13 @@ pub fn part_of(install: &Install, real: &Path) -> bool {
 /// 展开其中的目录，单个的文件原样返回。链接也要：管理员常把写好的服务链接到 /etc 里。
 fn files_in(places: impl Iterator<Item = (PathBuf, u16)>) -> Vec<PathBuf> {
     let (dirs, files): (Vec<_>, Vec<_>) = places.partition(|(p, _)| p.is_dir());
-    let out = Mutex::new(files.into_iter().map(|(p, _)| p).collect::<Vec<_>>());
+    let (mut found, _) = checked_files(dirs);
+    found.extend(files.into_iter().map(|(p, _)| p));
+    found
+}
+
+fn checked_files(dirs: Vec<(PathBuf, u16)>) -> (Vec<PathBuf>, bool) {
+    let out = Mutex::new(Vec::new());
     let visit = |dir: &Path, entries: &[walk::Entry]| {
         let files = entries.iter().filter(|e| e.kind != walk::Kind::Dir).map(|e| dir.join(&e.name));
         out.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
@@ -219,12 +262,16 @@ fn files_in(places: impl Iterator<Item = (PathBuf, u16)>) -> Vec<PathBuf> {
         SKIP_DIRS.iter().any(|s| name == *s)
             || name.to_str().is_some_and(|n| n.contains("Cache") || n.contains("cache"))
     };
-    walk::walk(dirs, visit, skip);
-    out.into_inner().unwrap_or_else(|e| e.into_inner())
+    let stats = walk::walk(dirs, visit, skip);
+    (out.into_inner().unwrap_or_else(|e| e.into_inner()), stats.denied > 0)
 }
 
 /// 提到了路径也不表示在用的：历史记录、备份、日志、包管理器的锁文件。放密码的不用看。
 fn is_noise(file: &Path) -> bool {
+    #[cfg(windows)]
+    if file.extension().is_some_and(|e| ["lnk", "cmd", "ps1", "bat", "sh"].iter().any(|s| e.eq_ignore_ascii_case(s))) {
+        return false;
+    }
     let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let secret = [".netrc", ".pgpass", ".my.cnf", ".git-credentials", ".Xauthority", ".ICEauthority"].contains(&name);
     let part = ["history", "hist", "viminfo", ".zcompdump", ".pre-oh-my-zsh"].iter().any(|p| name.contains(p));
@@ -251,23 +298,208 @@ fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
 #[cfg(windows)]
 fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
     let load = || {
-        let meta = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= limit)?;
-        if only_scripts {
-            let ext = path.extension().and_then(OsStr::to_str).unwrap_or_default();
-            let is_win_script = ["cmd", "bat", "ps1", "sh"].iter().any(|s| ext.eq_ignore_ascii_case(s));
-            if !is_win_script && meta.len() < 2 {
+        use std::os::windows::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > limit || meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+        let ext = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+        if only_scripts && !["cmd", "bat", "ps1", "sh", "lnk"].iter().any(|s| ext.eq_ignore_ascii_case(s)) {
+            if meta.len() < 2 || ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll") {
                 return None;
             }
             let bytes = sys::read_file(path)?;
-            if bytes.len() as u64 > limit || (!is_win_script && !bytes.starts_with(b"#!")) {
-                return None;
-            }
-            return String::from_utf8(bytes).ok();
+            return bytes.starts_with(b"#!").then(|| String::from_utf8(bytes).ok())?;
         }
         let bytes = sys::read_file(path)?;
-        (bytes.len() as u64 <= limit).then(|| String::from_utf8(bytes).ok())?
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        if ext.eq_ignore_ascii_case("lnk") {
+            return Some(shortcut(&bytes));
+        }
+        if let Some(wide) =
+            bytes.strip_prefix(&[0xff, 0xfe]).or_else(|| bytes.starts_with(b"<\0").then_some(&bytes[..]))
+        {
+            let wide: Vec<_> = wide.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
+            return String::from_utf16(&wide).ok();
+        }
+        String::from_utf8(bytes).ok()
     };
     load().unwrap_or_default()
+}
+
+/// 只读 Shell Link 的本地路径与参数；不经 Shell 解析快捷方式，避免触发网络或安装器。
+#[cfg(windows)]
+fn shortcut(bytes: &[u8]) -> String {
+    let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+    let number = |n: usize| Some(u32::from_le_bytes(bytes.get(n..n + 4)?.try_into().ok()?) as usize);
+    let mut found = String::new();
+    let mut parse = || -> Option<()> {
+        if number(0)? != 0x4c {
+            return None;
+        }
+        let flags = number(20)?;
+        let mut pos = 0x4c;
+        if flags & 1 != 0 {
+            // LinkTargetIDList
+            pos += 2 + usize::from(word(bytes.get(pos..pos + 2)?));
+        }
+        if flags & 2 != 0 {
+            // LinkInfo
+            let end = pos + number(pos)?;
+            let info = bytes.get(pos..end)?;
+            if number(pos + 8)? & 1 != 0 {
+                let utf16 = if number(pos + 4)? >= 0x24 { number(pos + 28)? } else { 0 };
+                let text = if utf16 > 0 {
+                    let units: Vec<_> = info
+                        .get(utf16..)?
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| u16::from_le_bytes(*p))
+                        .take_while(|u| *u != 0)
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    let local = info.get(number(pos + 16)?..)?.split(|b| *b == 0).next()?;
+                    String::from_utf8_lossy(local).into_owned()
+                };
+                found.push_str(&text);
+                found.push('\n');
+            }
+            pos = end;
+        }
+        for bit in [4, 8, 16, 32] {
+            // 名称、相对路径、起始位置、参数
+            if flags & bit == 0 {
+                continue;
+            }
+            let n = usize::from(word(bytes.get(pos..pos + 2)?));
+            pos += 2;
+            let wide = flags & 0x80 != 0;
+            let end = pos + if wide { n * 2 } else { n };
+            let data = bytes.get(pos..end)?;
+            if wide {
+                let units: Vec<_> = data.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
+                found.push_str(&String::from_utf16_lossy(&units));
+            } else {
+                found.push_str(&String::from_utf8_lossy(data));
+            }
+            found.push('\n');
+            pos = end;
+        }
+        Some(())
+    };
+    let _ = parse();
+    found
+}
+
+#[cfg(windows)]
+fn unreadable(file: &Path) -> bool {
+    match fs::symlink_metadata(file) {
+        Ok(m) => m.is_file() && m.len() > 0,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(windows)]
+fn critical(file: &Path) -> bool {
+    file.ancestors().any(|p| p.ends_with("System32/Tasks"))
+        || file.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+            ["ps1", "bat", "cmd", "json", "toml", "yaml", "yml", "ini", "xml"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+}
+
+#[cfg(windows)]
+fn windows_files(ctx: &Ctx, incomplete: &mut bool) -> Vec<PathBuf> {
+    let real = sys::is_real_profile_home(&ctx.home);
+    let roaming = real
+        .then(|| sys::env("APPDATA"))
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|p| sys::is_local_drive_path(p))
+        .unwrap_or_else(|| ctx.home.join("AppData/Roaming"));
+    let mut dirs = vec![
+        (ctx.home.join("Desktop"), 0),
+        (ctx.home.join("Documents/WindowsPowerShell"), 0),
+        (ctx.home.join("Documents/PowerShell"), 0),
+        (roaming.join("Microsoft/Windows/Start Menu/Programs"), 6),
+        (roaming.join("JetBrains"), 2),
+        (roaming.join("jupyter/kernels"), 1),
+    ];
+    for app in ["Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium", "Qoder", "Antigravity"] {
+        dirs.push((roaming.join(app).join("User"), 1));
+    }
+    if real {
+        if let Some(dir) = Path::new(sys::tool("cmd.exe").get_program()).parent() {
+            dirs.push((dir.join("Tasks"), 8));
+        }
+        if let Some(base) = sys::env("ProgramData").map(PathBuf::from).filter(|p| sys::is_local_drive_path(p)) {
+            dirs.push((base.join("Microsoft/Windows/Start Menu/Programs"), 6));
+        }
+    }
+    let desktop = ctx.home.join("Desktop");
+    windows_directories(dirs, incomplete)
+        .into_iter()
+        .filter(|p| {
+            p.parent() != Some(&desktop)
+                || p.extension().is_some_and(|e| ["lnk", "cmd", "bat", "ps1"].iter().any(|s| e.eq_ignore_ascii_case(s)))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_directories(dirs: impl IntoIterator<Item = (PathBuf, u16)>, incomplete: &mut bool) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for (dir, depth) in dirs {
+        match fs::metadata(&dir) {
+            Ok(m) if m.is_dir() => roots.push((dir, depth)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Ok(_) => (),
+            Err(_) => *incomplete = true,
+        }
+    }
+    let (files, skipped) = checked_files(roots);
+    *incomplete |= skipped;
+    files
+}
+
+#[cfg(windows)]
+fn windows_refs(ctx: &Ctx, look: &mut impl FnMut(&Path, &str)) -> std::io::Result<()> {
+    use crate::win::registry::{
+        self,
+        RegHive::{Hkcu, Hklm},
+        RegRoot,
+    };
+    let root = RegRoot::from_env()?;
+    if !root.is_redirected() && !sys::is_real_profile_home(&ctx.home) {
+        return Ok(());
+    }
+    for (hive, path, values) in [
+        (Hklm, r"SYSTEM\CurrentControlSet\Services", &["ImagePath"][..]),
+        (Hklm, r"Software\Microsoft\Windows\CurrentVersion\App Paths", &["", "Path"]),
+        (Hklm, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths", &["", "Path"]),
+        (Hkcu, r"Software\Microsoft\Windows\CurrentVersion\App Paths", &["", "Path"]),
+    ] {
+        for name in registry::list_subkeys(&root, hive, path)? {
+            let key = format!(r"{path}\{name}");
+            let who = PathBuf::from(format!(r"{}\{key}", hive.short_name()));
+            for value in values {
+                if let Some(v) = registry::read_value(&root, hive, &key, value)? {
+                    look(&who, &v.text);
+                }
+            }
+        }
+    }
+    for hive in [Hkcu, Hklm] {
+        if let Some(v) = registry::read_value(&root, hive, registry::CMD_AUTORUN_SUBKEY, "AutoRun")? {
+            look(Path::new("cmd AutoRun"), &v.text);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -337,11 +569,25 @@ fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
             continue;
         }
         let mut line = raw_line.trim_start_matches("#!").to_owned();
-        for marker in
-            ["%USERPROFILE%", "$env:USERPROFILE", "${env:USERPROFILE}"].into_iter().chain(HOME_NAMES.iter().copied())
-        {
-            if line.contains(marker) {
-                line = line.replace(marker, &home_str);
+        if line.contains(['%', '$']) {
+            for marker in ["%USERPROFILE%", "$env:USERPROFILE", "${env:USERPROFILE}"]
+                .into_iter()
+                .chain(HOME_NAMES.iter().copied())
+            {
+                let lower = line.to_ascii_lowercase();
+                let marker = marker.to_ascii_lowercase();
+                if !lower.contains(&marker) {
+                    continue;
+                }
+                let mut next = String::new();
+                let mut start = 0;
+                for (at, _) in lower.match_indices(&marker) {
+                    next.push_str(&line[start..at]);
+                    next.push_str(&home_str);
+                    start = at + marker.len();
+                }
+                next.push_str(&line[start..]);
+                line = next;
             }
         }
         if line.contains(&home_json) && home_json != home_str {
@@ -350,8 +596,12 @@ fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
         if line.contains(r"\\") {
             line = line.replace(r"\\", r"\");
         }
+        // PowerShell 单引号字面量用两个单引号表示路径中的撇号。
+        for piece in line.split_once('\'').and_then(|(_, right)| right.rsplit_once('\'')).map(|p| p.0).into_iter() {
+            collect_win_drive_candidates(&piece.replace("''", "'"), &home_str, &fixed, &mut candidates);
+        }
         // 提取引号包裹段（支持 `C:\Program Files\...` 带空格路径）与普通空白/分隔符切分段（不按 `:` 切分，保留盘符 `C:\`）。
-        for piece in line.split(['"', '\'']) {
+        for piece in line.split(['"', '<', '>']).chain(line.split('\'')) {
             collect_win_drive_candidates(piece, &home_str, &fixed, &mut candidates);
             for token in piece.split(|c: char| c.is_whitespace() || "`=,;()[]{}<>|&".contains(c)) {
                 collect_win_drive_candidates(token, &home_str, &fixed, &mut candidates);
@@ -361,7 +611,9 @@ fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
 
     candidates
         .into_iter()
-        .filter(|p| is_on_fixed_drive(p, &fixed) && fs::metadata(p).is_ok())
+        .filter(|p| {
+            is_on_fixed_drive(p, &fixed) && (fs::metadata(p).is_ok() || p.starts_with(home.join(".virtualenvs")))
+        })
         .map(|p| sys::real_path(&p))
         .collect()
 }
@@ -489,6 +741,10 @@ mod win_tests {
         assert!(found.contains(&sys::real_path(&py)), "{found:?}");
         assert!(found.contains(&sys::real_path(&node)), "{found:?}");
         assert_eq!(found.len(), 2, "{found:?}");
+        for var in ["%UserProfile%", "$Env:UserProfile", "${env:userProfile}"] {
+            let quoted = format!(r#""{var}\.virtualenvs\lost\Scripts\python.exe""#);
+            assert!(paths(&quoted, &home).contains(&home.join(r".virtualenvs\lost\Scripts\python.exe")));
+        }
         fs::remove_dir_all(home).unwrap();
     }
 }

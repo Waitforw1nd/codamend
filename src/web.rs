@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     agents,
-    clean::{self, Used},
+    clean::Used,
     cli, doctor,
     journal::{Journal, Status, Step},
     model::{Health, Install, Owner, OwnerKind, Runtime},
@@ -66,6 +66,9 @@ struct Running {
     port: u16,
     token: String,
     version: String,
+    // 两个 Windows 预览阶段的包版本相同，旧服务还不认识补缺按钮。
+    #[serde(default)]
+    supplement: bool,
 }
 
 impl Running {
@@ -117,7 +120,7 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     let noted = |note: &Path| state::read_json::<Running>(note, "").ok().flatten();
     let mut patience = 0;
     if let Some(old) = noted(&note).filter(Running::ours) {
-        if old.version == env!("CARGO_PKG_VERSION") {
+        if old.version == env!("CARGO_PKG_VERSION") && (cfg!(unix) || old.supplement) {
             present(&old, quiet);
             #[cfg(windows)]
             if !quiet && sys::is_double_clicked() {
@@ -140,7 +143,8 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     }
     let listener = listener.or_else(|_| TcpListener::bind(("127.0.0.1", 0))).context("无法在本机打开网页服务")?;
     let port = listener.local_addr()?.port();
-    let me = Running { port, token: sys::random()?, version: env!("CARGO_PKG_VERSION").into() };
+    let me =
+        Running { port, token: sys::random()?, version: env!("CARGO_PKG_VERSION").into(), supplement: cfg!(windows) };
     // 按了 Ctrl-C 也要先把记着令牌的文件删掉，见下面的线程。
     let _hold = sys::hold();
     sys::write_private(&note, &serde_json::to_string(&me)?)?;
@@ -152,7 +156,8 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
         hub.publish(ctx, &last);
     }
     let stale = fs::metadata(ctx.layout.overview()).ok().and_then(|m| m.modified().ok()?.elapsed().ok());
-    let weigh = last.weighed.is_empty() || stale.is_none_or(|age| age.as_secs() > FRESH);
+    // Windows 的旧缓存可能还保存着第一步的手工删除提示，必须用本次核对结果替换。
+    let weigh = cfg!(windows) || last.weighed.is_empty() || stale.is_none_or(|age| age.as_secs() > FRESH);
     let first = if weigh { Ask::all() } else { Ask { full: true, ..Ask::default() } };
     {
         let hub = hub.clone();
@@ -779,10 +784,16 @@ fn look(hub: &Hub, ask: Ask, rest: &mut BTreeSet<Part>) -> Result<()> {
     let _ = o.save(&ctx);
     agents::refresh(&ctx, &o);
     hub.publish(&ctx, &o);
+    #[cfg(unix)]
     if ask.weigh.is_empty() {
         return Ok(());
     }
     let used = Used::gather(&ctx, &facts);
+    #[cfg(windows)]
+    {
+        o.orphans = crate::win::orphans::candidates(&ctx, &facts, &used);
+        hub.publish(&ctx, &o);
+    }
     *rest = ask.weigh;
     while let Some(part) = rest.first().copied() {
         let tell = |what: &str| {
@@ -992,19 +1003,35 @@ fn me(ctx: &Ctx, attached: bool) -> String {
     }
 }
 
+fn adoption_path(i: &Install) -> &Path {
+    if cfg!(windows) { &i.exe } else { &i.root }
+}
+
+// 同一项目可能同时缺 Node 和 Python，按钮不能只用目录来区分。
+fn install_target(g: &Gap) -> String {
+    if cfg!(windows) { format!("{}|{}", g.dir.display(), g.what) } else { g.dir.display().to_string() }
+}
+
+fn supported_action(action: &str) -> bool {
+    cfg!(unix) || !matches!(action, "plan" | "rescue" | "merge" | "purge")
+}
+
 /// 网页上的按钮能做的事，只有这些。参数必须是盘点结果里已有的，不接受别的。
 fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
     let ctx = Ctx::load()?;
     ctx.refuse_sudo()?;
     let (act, arg) = (body["act"].as_str().unwrap_or_default(), body["arg"].as_str().unwrap_or_default());
-    #[cfg(windows)]
-    if matches!(act, "plan" | "rescue" | "install" | "fresh" | "adopt" | "merge" | "purge" | "cache" | "tool") {
-        bail!("Windows 第一步为只读版本，暂未开放此操作");
+    if !supported_action(act) {
+        bail!("Windows 暂不开放自动修复和重复运行时合并，清空隔离区请用命令行确认");
     }
     let (o, env) = {
         let s = hub.lock();
         (s.overview.clone(), s.env.clone())
     };
+    #[cfg(windows)]
+    if env.is_empty() && matches!(act, "install" | "fresh" | "adopt" | "cache" | "tool") {
+        bail!("正在核对本机环境，请稍后再试");
+    }
     let place = Path::new(arg);
     let own = |args: &[&str]| {
         let mut cmd = Command::new(ctx.layout.program());
@@ -1012,19 +1039,10 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
         cmd
     };
     // 别的工具自己的命令，在用户终端的环境里运行。有的工具发现没人在看，就会等着确认。
+    #[cfg(unix)]
     let shell = |text: &str| {
-        #[cfg(unix)]
-        let mut cmd = {
-            let mut c = sys::tool("sh");
-            c.args(["-c", text]);
-            c
-        };
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = sys::tool("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", text]);
-            c
-        };
+        let mut cmd = sys::tool("sh");
+        cmd.args(["-c", text]);
         cmd.env_clear().envs(&env).env("NO_COLOR", "1").env("CI", "1");
         // 有的命令要看在哪里运行，不能是启动网页时碰巧所在的那个项目。
         cmd.current_dir(&ctx.home);
@@ -1039,9 +1057,17 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
             let (title, mut cmd) = match Runtime::ALL.into_iter().find(|rt| rt.id() == arg) {
                 Some(rt) => (format!("安装 {}", rt.label()), own(&["install", rt.id()])),
                 None => {
-                    let wanted = |g: &&Gap| g.kind == Miss::Runtime && g.dir == place;
+                    let wanted = |g: &&Gap| g.kind == Miss::Runtime && install_target(g) == arg;
                     let gap = o.projects.iter().flat_map(|p| &p.gaps).find(wanted).context("没有这个项目")?;
                     let mut cmd = own(&["install"]);
+                    #[cfg(windows)]
+                    {
+                        let rt = Runtime::ALL
+                            .into_iter()
+                            .find(|rt| gap.what.split_whitespace().next() == Some(rt.label()))
+                            .context("没有这个运行时")?;
+                        cmd.args(["--only", rt.id()]);
+                    }
                     cmd.current_dir(&gap.dir);
                     (format!("安装 {}", gap.what), cmd)
                 }
@@ -1050,9 +1076,14 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
             (title, cmd)
         }
         "adopt" => {
-            let i = o.installs.iter().find(|i| i.root == place && needs::idle(i)).context("没有这份安装")?;
+            let i = o.installs.iter().find(|i| adoption_path(i) == place && needs::idle(i)).context("没有这份安装")?;
             let mut cmd = own(&["adopt", "--"]);
-            cmd.arg(&i.root);
+            #[cfg(windows)]
+            anyhow::ensure!(
+                scan::adopt_target(&ctx, &i.exe)? == i.exe && i.fresh(),
+                "这份程序有变化，请重新扫描并确认"
+            );
+            cmd.arg(adoption_path(i));
             (format!("登记 {} {}", i.runtime.label(), i.version), cmd)
         }
         "undo" => {
@@ -1075,13 +1106,31 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
             again.weigh.insert(Part::Runtimes);
             ("清空隔离区".to_owned(), own(&["clean", "--purge", "--yes"]))
         }
+        #[cfg(windows)]
+        "orphan" => {
+            let (root, _) = o.orphans.iter().find(|(dir, _)| dir == place).context("没有这个可隔离的环境")?;
+            let mut cmd = own(&["clean", "--orphan"]);
+            cmd.arg(root);
+            again = Ask::all();
+            ("隔离虚拟环境".to_owned(), cmd)
+        }
         "cache" => {
             let cache = o.caches.iter().find(|c| c.dir == place).context("没有这块缓存")?;
-            // 命令现查，不信缓存文件里写着的。
-            let fix = clean::command(&ctx, &cache.dir, &env, &|cmd| o.call(&ctx, &env, cmd));
-            let fix = fix.filter(|_| cache.safe).context("这块缓存不能一键清理")?;
+            anyhow::ensure!(cache.safe, "这块缓存不能一键清理");
+            // 永远不执行缓存文件里写着的文本。Windows 命令行会全盘复查并重新判断占用。
+            #[cfg(windows)]
+            let cmd = {
+                let mut cmd = own(&["clean", "--cache"]);
+                cmd.arg(&cache.dir);
+                cmd
+            };
+            #[cfg(unix)]
+            let cmd = {
+                let fix = crate::clean::command(&ctx, &cache.dir, &env, &|cmd| o.call(&ctx, &env, cmd));
+                shell(&fix.context("这块缓存不能一键清理")?)
+            };
             again.weigh.insert(Part::Caches);
-            (format!("清理 {}", cache.name), shell(&fix))
+            (format!("清理 {}", cache.name), cmd)
         }
         "tool" => {
             let wanted = |g: &&Gap| g.kind == Miss::Tool && g.what == arg;
@@ -1089,7 +1138,15 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
             if !needs::simple(&gap.fix) {
                 bail!("它要你自己来装");
             }
-            (format!("安装 {}", gap.what), shell(&gap.fix))
+            #[cfg(windows)]
+            let cmd = {
+                let name = needs::simple_tool(&gap.fix).context("不支持一键安装这个工具")?;
+                anyhow::ensure!(gap.what.eq_ignore_ascii_case(name), "工具名称不一致，请重新扫描");
+                own(&["install", "--tool", name])
+            };
+            #[cfg(unix)]
+            let cmd = shell(&gap.fix);
+            (format!("安装 {}", gap.what), cmd)
         }
         "tell" | "untell" => {
             let flag = if act == "tell" { "--write" } else { "--remove" };
@@ -1240,7 +1297,7 @@ fn runtimes_view(ctx: &Ctx, o: &Overview) -> Vec<Value> {
                 json!({
                     "version": i.version, "flavor": i.flavor, "owner": owner_label(&i.owner), "ownerKind": i.owner.kind,
                     "root": show(&i.root), "size": i.size, "note": note, "broken": broken, "usable": i.eligible(),
-                    "live": o.current.get(&rt) == Some(&i.exe), "idle": needs::idle(i).then_some(&i.root),
+                    "live": o.current.get(&rt) == Some(&i.exe), "idle": needs::idle(i).then_some(adoption_path(i)),
                 })
             };
             let live = o.current.contains_key(&rt);
@@ -1252,7 +1309,7 @@ fn runtimes_view(ctx: &Ctx, o: &Overview) -> Vec<Value> {
         .collect()
 }
 
-fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_ready: bool) -> Value {
+fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, can_rescue: bool) -> Value {
     let show = |path: &Path| ctx.show(path);
     let me = me(ctx, o.attached);
     let spell = |text: &str| cli::spell(text, &me);
@@ -1274,16 +1331,13 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
         })
         .collect();
     let gap = |g: &Gap| {
-        let fix = if !step2_and_3_ready && g.kind == Miss::Runtime {
-            String::new()
-        } else {
-            spell(&cli::command(ctx, g, None))
-        };
-        let easy = step2_and_3_ready && needs::simple(&g.fix);
-        let spare = g.spare.as_ref().filter(|_| step2_and_3_ready);
+        let fix = spell(&cli::command(ctx, g, None));
+        let easy = g.kind == Miss::Tool && needs::simple(&g.fix);
+        let spare =
+            g.spare.as_ref().filter(|path| o.installs.iter().any(|i| needs::idle(i) && adoption_path(i) == *path));
         json!({
             "kind": g.kind, "what": g.what, "text": g.text, "dir": g.dir, "place": show(&g.dir),
-            "fix": fix, "easy": easy, "spare": spare,
+            "fix": fix, "easy": easy, "spare": spare, "target": install_target(g),
         })
     };
     let projects: Vec<Value> = o
@@ -1303,13 +1357,17 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
             json!({ "gap": gap(&l.gap), "projects": names })
         })
         .collect();
+    #[cfg(windows)]
+    let orphans = &o.orphans;
+    #[cfg(unix)]
+    let orphans: &[(PathBuf, PathBuf)] = &[];
     let caches: Vec<Value> = o
         .caches
         .iter()
         .map(|c| {
             json!({
                 "dir": c.dir, "place": show(&c.dir), "name": c.name, "size": c.size,
-                "fix": c.fix, "safe": step2_and_3_ready && c.safe,
+                "fix": spell(&c.fix), "safe": c.safe,
                 "copyable": (c.copyable || c.safe) && !c.fix.is_empty(),
             })
         })
@@ -1320,7 +1378,7 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
         .map(|s| {
             json!({
                 "spec": s.spec, "dir": s.root, "place": show(&s.root), "size": s.size, "why": s.why,
-                "fix": spell(&s.fix), "merge": step2_and_3_ready && s.merge,
+                "fix": spell(&s.fix), "merge": can_rescue && s.merge,
             })
         })
         .collect();
@@ -1338,7 +1396,7 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
             json!({ "name": name, "file": file, "place": show(&file), "on": agents::is_on(&file), "note": note })
         })
         .collect();
-    let (healthy_text, problems_desc) = if step2_and_3_ready {
+    let (healthy_text, problems_desc) = if can_rescue {
         (
             "终端、SSH 和 AI 代理用的版本一致，没有发现问题",
             "终端、SSH、AI 代理各自用到的版本对不对，启动脚本有没有互相打架。",
@@ -1351,12 +1409,12 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
     };
     json!({
         "version": env!("CARGO_PKG_VERSION"), "me": me, "attached": o.attached, "at": o.at, "weighed": o.weighed,
-        "canInstall": step2_and_3_ready, "canRescue": step2_and_3_ready,
-        "canClean": step2_and_3_ready, "canAdopt": step2_and_3_ready,
+        "canInstall": true, "canRescue": can_rescue,
+        "canClean": true, "canAdopt": true, "canPurge": can_rescue,
         "healthyText": healthy_text, "problemsDesc": problems_desc,
         "runtimes": runtimes, "wanting": o.wanting(), "have": o.have, "lack": o.lack, "envs": envs,
         "hidden": o.hidden().into_iter().map(|(name, path)| json!([name, show(path)])).collect::<Vec<_>>(),
-        "projects": projects, "lacks": lacks, "caches": caches, "spares": spares, "quarantine": o.quarantine,
+        "projects": projects, "lacks": lacks, "caches": caches, "orphans": orphans, "spares": spares, "quarantine": o.quarantine,
         "findings": findings, "env_vars": env_vars,
         "tools": tools, "paste": agents::paste_only(&ctx.home), "prompt": agents::prompt(ctx, o), "history": history(ctx),
     })
@@ -2473,7 +2531,7 @@ mod tests {
         let serve = |reply: fn(&Arc<Hub>, TcpStream)| -> Result<(Running, Running, thread::JoinHandle<()>)> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
-            let at = |token: &str| Running { port, token: token.into(), version: String::new() };
+            let at = |token: &str| Running { port, token: token.into(), version: String::new(), supplement: false };
             let server = thread::spawn(move || {
                 if let Ok((stream, _)) = listener.accept() {
                     reply(&hub(), stream);
@@ -2500,6 +2558,28 @@ mod tests {
         assert!(!me.ours());
         let _ = server.join();
         Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn step_two_does_not_enable_rescue_or_merge() {
+        for act in ["rescue", "plan", "merge", "purge"] {
+            assert!(!supported_action(act));
+        }
+        for act in ["adopt", "install", "fresh", "cache", "tool", "orphan"] {
+            assert!(supported_action(act));
+        }
+        let mut gap = Gap {
+            kind: Miss::Runtime,
+            dir: r"D:\中文 目录".into(),
+            what: "Node.js 22".into(),
+            text: String::new(),
+            fix: "codamend install node@22".into(),
+            spare: None,
+        };
+        let target = install_target(&gap);
+        gap.what = "Python 3.12".into();
+        assert_ne!(install_target(&gap), target);
     }
 
     #[test]
@@ -2753,11 +2833,16 @@ mod tests {
         let s_32600 = ev_32600.to_string();
         assert!(s_32600.contains("触及 32600 进程崩溃线"), "{s_32600}");
 
-        // 校验完整视图 JSON 序列化（含 Windows 第一步只读能力门禁与 Linux 零退步）。
+        // 补缺与接管分开，Windows 只允许在命令行复核隔离区。
         let data = view_with_env(&ctx, &o, Some(ev.clone()), false);
         let linux_data = view_with_env(&ctx, &o, None, true);
-        for flag in ["canInstall", "canRescue", "canClean", "canAdopt"] {
+        for flag in ["canInstall", "canClean", "canAdopt"] {
+            assert_eq!(data[flag], true, "{flag}");
+            assert_eq!(linux_data[flag], true, "{flag}");
+        }
+        for flag in ["canRescue", "canPurge"] {
             assert_eq!(data[flag], false, "{flag}");
+            assert_eq!(linux_data[flag], true, "{flag}");
         }
         assert_eq!(data["env_vars"], ev);
         assert_eq!(data["runtimes"], Value::Array(runtimes));
@@ -2847,6 +2932,7 @@ mod tests {
         let record = Record {
             id: "20261227-153000".to_owned(),
             title: "放进开始菜单".to_owned(),
+            purging: false,
             status: Status::Done,
             steps: vec![step],
             defaults: BTreeMap::new(),
@@ -2937,7 +3023,7 @@ mod tests {
         assert_eq!(aligned["keyVars"][0]["badge"]["text"], "正常");
         assert_eq!(aligned["keyVars"][0]["badge"]["tone"], "success");
 
-        // 2) Windows Step 1 空间页缓存按钮：可执行命令 `copyable=true, safe=false`，Maven `Purge::Ask` 提示文案 `copyable=false, safe=false`。
+        // 安全缓存可清理，Maven 只显示原因。
         let sandbox = sys::temp_dir("web-cache-lock");
         let ctx = Ctx::at(&sandbox);
         let o = Overview {
@@ -2946,7 +3032,7 @@ mod tests {
                     dir: sandbox.join("bun-cache"),
                     name: "Bun 下载缓存".into(),
                     fix: "if (Test-Path -LiteralPath '\\\\?\\C:\\c') { Remove-Item -LiteralPath '\\\\?\\C:\\c' -Recurse -Force }".into(),
-                    safe: false,
+                    safe: true,
                     copyable: true,
                     size: 100 << 20,
                 },
@@ -2961,11 +3047,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        let v_step1 = view_with_env(&ctx, &o, None, false);
-        assert_eq!(v_step1["caches"][0]["safe"], false);
-        assert_eq!(v_step1["caches"][0]["copyable"], true);
-        assert_eq!(v_step1["caches"][1]["safe"], false);
-        assert_eq!(v_step1["caches"][1]["copyable"], false);
+        let v_step2 = view_with_env(&ctx, &o, None, false);
+        assert_eq!(v_step2["caches"][0]["safe"], true);
+        assert_eq!(v_step2["caches"][0]["copyable"], true);
+        assert_eq!(v_step2["caches"][1]["safe"], false);
+        assert_eq!(v_step2["caches"][1]["copyable"], false);
 
         // 3) `open.lock` 文件锁：一个实例持有时，另一方尝试非阻塞获取立即失败，释放后立即可重新获取。
         fs::create_dir_all(&ctx.layout.root)?;

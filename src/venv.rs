@@ -306,28 +306,36 @@ impl Venv {
     pub fn repair(&self, base: &Install) -> Option<Vec<Step>> {
         let why = format!("虚拟环境接回 Python {}", base.version);
         let mut steps = Vec::new();
-        let bin = self.root.join("bin");
-        let link = |path: PathBuf, before| Step::Link { path, before, after: Some(base.exe.clone()), why: why.clone() };
-        for entry in fs::read_dir(&bin).ok()?.flatten() {
-            let path = entry.path();
-            // 环境内部互相指向的相对链接不用动，只改伸到外面去的那一个。
-            if entry.file_name().to_string_lossy().starts_with("python")
-                && let Ok(old) = fs::read_link(&path)
-                && old.is_absolute()
-                && !old.starts_with(&self.root)
-            {
-                steps.push(link(path, Some(old)));
-            }
+        #[cfg(windows)]
+        if !python(&self.root).is_file() || is_rigged(&self.root) || carries(&self.root) {
+            return None;
         }
-        // 清理工具常把断掉的链接直接删了，补回来就行。
-        for name in ["python", "python3"] {
-            let path = bin.join(name);
-            if fs::symlink_metadata(&path).is_err() {
-                steps.push(link(path, None));
+        #[cfg(unix)]
+        {
+            let bin = self.root.join("bin");
+            let link =
+                |path: PathBuf, before| Step::Link { path, before, after: Some(base.exe.clone()), why: why.clone() };
+            for entry in fs::read_dir(&bin).ok()?.flatten() {
+                let path = entry.path();
+                // 环境内部互相指向的相对链接不用动，只改伸到外面去的那一个。
+                if entry.file_name().to_string_lossy().starts_with("python")
+                    && let Ok(old) = fs::read_link(&path)
+                    && old.is_absolute()
+                    && !old.starts_with(&self.root)
+                {
+                    steps.push(link(path, Some(old)));
+                }
+            }
+            // 清理工具常把断掉的链接直接删了，补回来就行。
+            for name in ["python", "python3"] {
+                let path = bin.join(name);
+                if fs::symlink_metadata(&path).is_err() {
+                    steps.push(link(path, None));
+                }
             }
         }
         let cfg = self.root.join("pyvenv.cfg");
-        let before = fs::read_to_string(&cfg).ok()?;
+        let before = String::from_utf8(sys::read_file(&cfg)?).ok()?;
         let after = rewrite(&before, base);
         if after != before {
             steps.push(Step::Write { path: cfg, before: Some(before), after: Some(after), why });
@@ -353,7 +361,9 @@ impl Venv {
 fn rewrite(cfg: &str, base: &Install) -> String {
     let mut out = String::with_capacity(cfg.len());
     for line in cfg.split_inclusive('\n') {
-        let (body, end) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));
+        let (body, end) = line
+            .strip_suffix("\r\n")
+            .map_or_else(|| line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n")), |b| (b, "\r\n"));
         // Python 认这些名字时不分大小写。
         let key = body.split('=').next().unwrap_or_default().trim().to_ascii_lowercase();
         let value = match key.as_str() {
@@ -457,10 +467,16 @@ mod win_tests {
         assert_eq!(inspected.minor, vec![3, 12]);
         assert_eq!(inspected.damage, None);
 
+        let next = Install::sample(Runtime::Python, "3.12.8", &dir.join("新 Python"));
+        let steps = inspected.repair(&next).unwrap();
+        assert!(matches!(steps.as_slice(), [Step::Write { path, after: Some(after), .. }]
+            if *path == root.join("pyvenv.cfg") && after.contains("新 Python") && after.contains("version = 3.12.8")));
+        assert_eq!(rewrite("home = old\r\n", &next), format!("home = {}\r\n", next.bin().display()));
         // Scripts 下植入 ._pth 必须判为 rigged 拒绝启动
         let pth = root.join("Scripts").join("python312._pth");
         fs::write(&pth, "..\\..\\evil\n").unwrap();
         assert!(is_rigged(&root));
+        assert!(inspected.repair(&next).is_none());
         fs::remove_file(&pth).unwrap();
         assert!(!is_rigged(&root));
 

@@ -90,12 +90,12 @@ function fill(el, kids) {
 }
 
 /** 按钮，点了之后做什么见 ACTS。 */
-function button(label, act, { arg, look = "fill", size = "", lead, tip, off } = {}) {
+function button(label, act, { arg, target, look = "fill", size = "", lead, tip, off } = {}) {
   const bare = !label;
   const props = { type: "button", class: `btn ${look} ${size} ${bare ? "icon" : ""}`, disabled: off };
   return h(
     "button",
-    { ...props, "data-act": act, "data-arg": arg, "data-tip": tip, "aria-label": bare && tip },
+    { ...props, "data-act": act, "data-arg": arg, "data-target": target, "data-tip": tip, "aria-label": bare && tip },
     lead && icon(lead, size === "lg" ? 18 : 16),
     label,
   );
@@ -347,7 +347,7 @@ function haveCard(d) {
 }
 
 /** 本机已经有、只是没有运行过的，用户点个头就能用，不用下载。 */
-const adopt = (root) => button("用它", "adopt", { arg: root, lead: "check", off: busy() });
+const adopt = (root, target) => button("用它", "adopt", { arg: root, target, lead: "check", off: busy() });
 
 /** 一种运行时：先说正在用的那份，展开是全部。 */
 function runtimeRow(rt, d) {
@@ -395,8 +395,8 @@ function runtimeRow(rt, d) {
 
 /** 缺的东西怎么补：能直接装的给按钮，有命令的给命令，都没有就让 AI 去装。 */
 function remedy(gap, names, d) {
-  if (gap.spare && d.canAdopt) return adopt(gap.spare);
-  if (gap.kind === "runtime" && d.canInstall) return button("安装", "install", { arg: gap.dir, lead: "download", off: busy() });
+  if (gap.spare && d.canAdopt) return adopt(gap.spare, gap.target);
+  if (gap.kind === "runtime" && d.canInstall) return button("安装", "install", { arg: gap.target, lead: "download", off: busy() });
   if (gap.easy && d.canInstall) return button("安装", "tool", { arg: gap.what, lead: "download", off: busy() });
   if (gap.fix) return button("复制命令", "copy", { arg: gap.fix, lead: "copy", tip: gap.fix });
   const text = `请在这台机器上装好 ${gap.what}，${names}要用它，现在没有。装之前先看看本机已有的 Java、Node.js、Python 能不能直接用，不要重复安装。`;
@@ -461,7 +461,7 @@ function usage(d) {
   };
   const spare = sum(d.spares, (s) => s.size);
   return [
-    ["下载缓存", d.caches[0] || d.weighed ? sum(d.caches, (c) => c.size) : null, d.caches[0] && `可以清，最大的是 ${d.caches[0].name}`],
+    ["下载缓存", d.caches[0] || d.weighed ? sum(d.caches, (c) => c.size) : null, d.caches[0] && `最大的是 ${d.caches[0].name}`],
     modules.length > 0 && ["node_modules", total(modules, taken), twice(modules)],
     python.length > 0 && ["Python 环境", total(python, taken), twice(python)],
     ["运行时", total(d.runtimes.flatMap((rt) => rt.installs.filter((i) => i.flavor !== "conda")), (i) => i.size), spare > 0 && `其中 ${size(spare)} 重复或闲置`],
@@ -756,8 +756,10 @@ function spacePage(d) {
     card(null, null, rows.map(([name, bytes, note]) => meter(name, bytes, most, note))),
     d.caches.length > 0 && card("下载缓存", h("span", { class: "quiet small" }, "清掉之后，用到时会重新下载或编译"), d.caches.map(cache)),
     d.spares.length > 0 && card("重复或闲置的运行时", null, d.spares.map(spare)),
+    d.orphans.length > 0 && card("原项目已移走的虚拟环境", "移入隔离区后可以撤销。确认不再使用后，到命令行清空隔离区。", d.orphans.map(([dir, project]) =>
+      row({ title: dir, desc: `原项目位置：${project}`, side: button("移入隔离区", "orphan", { arg: dir, off: busy() }), key: dir }))),
     d.quarantine > 0 &&
-      d.canClean &&
+      d.canPurge &&
       card(
         "隔离区",
         null,
@@ -1121,23 +1123,24 @@ const ACTS = {
   handOver: (text) => copy(text, "已复制，粘贴给 AI 就行"),
   tell: () => run("tell", ""),
   install: (arg) => run("install", arg),
-  adopt: (root) => {
+  adopt: (root, target) => {
     const rt = app.data.runtimes.find((rt) => rt.installs.some((i) => i.idle === root));
+    if (!rt) return toast("这份程序有变化，请重新扫描");
     const i = rt.installs.find((i) => i.idle === root);
-    const lack = app.data.lacks.find(({ gap }) => gap.spare === root);
-    const need = lack ? lack.gap.dir : rt.installs.some((i) => i.usable) ? null : rt.id;
-    const text = `它在 ${i.root}，codamend 没有运行过它，说不准来路。是你自己放在那里的就用它，要用 ${rt.name} 的项目都能用上，不必再下载。`;
+    const need = target ?? (rt.installs.some((i) => i.usable) ? null : rt.id);
+    const text = `登记时会试运行 ${root}。请先确认来源可信。登记不会更改 PATH，也不会切换默认版本。`;
     ask(`用这份 ${rt.name} ${i.version}？`, text, "是我放的，用它", "adopt", root, "check", need && ["另外下载一份", `fresh ${need}`]);
   },
   tool: (what) => {
     const { fix } = app.data.lacks.concat(app.data.projects.flatMap((p) => p.gaps.map((gap) => ({ gap })))).find(({ gap }) => gap.what === what).gap;
-    ask(`安装 ${what}？`, `会运行 ${fix}。以后不要了，运行 ${fix.replace("install", "uninstall")}`, "安装", "tool", what, "download");
+    ask(`安装 ${what}？`, `会运行 ${fix}。`, "安装", "tool", what, "download");
   },
   run: (arg) => run(...arg.split(/ (.*)/, 2)),
   undo: (id) => {
     const record = app.data.history.find((r) => r.id === id);
     ask("撤销这次改动？", `“${record.title}”改过的地方会恢复成原来的样子。`, "撤销", "undo", id);
   },
+  orphan: (dir) => ask("移入隔离区？", `请确认没有其他项目使用 ${dir}。移走后原路径将不可用，可在改动记录中撤销。`, "移入隔离区", "orphan", dir),
   cache: (dir) => {
     const c = app.data.caches.find((c) => c.dir === dir);
     ask(`清理 ${c.name}？`, `会运行 ${c.fix}，腾出大约 ${size(c.size)}。以后用到时会重新下载或重新编译。`, "清理", "cache", dir);
@@ -1172,7 +1175,7 @@ const ACTS = {
 
 document.addEventListener("click", (event) => {
   const target = event.target.closest("[data-act]");
-  if (target) ACTS[target.dataset.act](target.dataset.arg ?? "");
+  if (target) ACTS[target.dataset.act](target.dataset.arg ?? "", target.dataset.target);
   // 点了左边的栏目，就是不想再查了。
   else if (event.target.closest("a[href^='#']")) setQuery("");
 });

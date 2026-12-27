@@ -16,10 +16,22 @@ env:
   AWS_LC_SYS_PREBUILT_NASM: "1"
 
 jobs:
+  linux:
+    name: Linux 单测与补缺回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: sh scripts/build-static.sh
+      - run: sh tests/e2e/run.sh overview needs advice
+
   windows:
     name: Windows Build, Unit & E2E Tests
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout repository
@@ -64,7 +76,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          foreach ($scriptName in @('overview.ps1', 'needs.ps1')) {
+          foreach ($scriptName in @('overview.ps1', 'needs.ps1', 'supplement.ps1')) {
             $scriptPath = (Resolve-Path "tests\e2e\windows\$scriptName").Path
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $psExe
@@ -100,7 +112,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests (cargo test)
-        run: cargo test
+        run: |
+          $env:CODAMEND_TEST_REG_ROOT = "Software\codamend-test\ci-$PID"
+          cargo test --locked
 
       - name: Build static-CRT release binary (codamend.exe)
         shell: powershell
@@ -173,6 +187,17 @@ jobs:
           $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
           & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "tests\e2e\windows\needs.ps1" 2>&1 |
             Tee-Object -FilePath "e2e-logs\needs.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Windows 补缺、登记与隔离清理验收
+        shell: powershell
+        env:
+          BIN: ${{ github.workspace }}\dist\codamend-windows-x64.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "tests\e2e\windows\supplement.ps1" 2>&1 |
+            Tee-Object -FilePath "e2e-logs\supplement.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run standard non-admin user regression

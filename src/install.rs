@@ -16,11 +16,16 @@ use sha2::{Digest, Sha256};
 use crate::{
     clean, doctor,
     model::{Health, Install, OwnerKind, Runtime},
-    rescue, scan, shim,
+    scan, shim,
     state::Ctx,
     sys, ui,
     version::{Req, Version},
 };
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{remove, stage, sweep};
 
 /// Java 的版本信息与校验和始终来自这里，镜像只负责提供文件。
 const ADOPTIUM: &str = "https://api.adoptium.net";
@@ -126,16 +131,14 @@ fn text(url: &str) -> Result<String> {
     let get = || agent().get(url).call()?.body_mut().with_config().limit(64 << 20).read_to_string();
     let mut failed = 0;
     loop {
+        #[cfg(windows)]
+        anyhow::ensure!(!sys::stopped(), "安装已中断");
         failed += 1;
         match get() {
             Err(e) if failed < TRIES && passing(&e) => pause(failed),
             got => return got.map_err(|e| anyhow!("无法访问 {url}（{e}）\n  {hint}")),
         }
     }
-}
-
-fn json(url: &str) -> Result<Value> {
-    serde_json::from_str(&text(url)?).with_context(|| format!("{url} 返回的不是预期内容"))
 }
 
 /// 在 SHA256SUMS 清单里找某个文件的校验和。
@@ -148,7 +151,20 @@ fn checksum(list: &str, file: &str) -> Result<String> {
 }
 
 fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
-    let target = Target::detect()?;
+    locate_for(ctx, rt, req, strict, &Target::detect()?, &text)
+}
+
+fn locate_for(
+    ctx: &Ctx,
+    rt: Runtime,
+    req: &Req,
+    strict: bool,
+    target: &Target,
+    get: &dyn Fn(&str) -> Result<String>,
+) -> Result<Package> {
+    let json = |url: &str| -> Result<Value> {
+        serde_json::from_str(&get(url)?).with_context(|| format!("{url} 返回的不是预期内容"))
+    };
     let mirror = ctx.config.mirror.get(&rt).map(|m| m.trim_end_matches('/'));
     let official = SOURCES.iter().find(|(r, ..)| *r == rt).map_or("", |(_, url, _)| url);
     let base = mirror.unwrap_or(official);
@@ -163,7 +179,9 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 Some(m) => m,
             };
             // (源, 平台名, 只要 17 及以前)。老系统上那些官方版照常能用。
-            let places = if target.musl {
+            let places = if cfg!(windows) {
+                vec![(base, format!("win-{arch}-zip"), false)]
+            } else if target.musl {
                 vec![(extra, format!("linux-{arch}-musl"), false)]
             } else if sys::glibc().is_some_and(|v| v < (2, 28)) {
                 vec![(extra, format!("linux-{arch}-glibc-217"), false), (base, format!("linux-{arch}"), true)]
@@ -183,18 +201,42 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                     .filter(|v| v.pre.is_none() && (*req == Req::Lts(None) || fits(v)) && (!early || v.major() < 18))
                     .max();
                 let Some(version) = version else { continue };
-                let file = format!("node-v{version}-{plat}.tar.gz");
-                let sums = text(&format!("{base}/v{version}/SHASUMS256.txt"))?;
+                // Windows 索引写 win-x64-zip，文件名却是 win-x64.zip。
+                let file = if cfg!(windows) {
+                    format!("node-v{version}-win-{arch}.zip")
+                } else {
+                    format!("node-v{version}-{plat}.tar.gz")
+                };
+                let sums = get(&format!("{base}/v{version}/SHASUMS256.txt"))?;
                 let sha256 = checksum(&sums, &file)?;
                 return Ok(Package { url: format!("{base}/v{version}/{file}"), sha256, version });
             }
             bail!(none())
         }
         Runtime::Python => {
+            let mut latest = None;
             let tag = if mirror.is_some() {
                 let list = json(&format!("{base}/"))?;
                 let names = list.as_array().into_iter().flatten().filter(|e| e["type"] == "dir");
-                names.filter_map(|e| e["name"].as_str()).max().unwrap_or_default().trim_end_matches('/').to_owned()
+                names
+                    .filter_map(|e| e["name"].as_str())
+                    .map(|n| n.trim_end_matches('/'))
+                    .filter(|tag| release_date(tag))
+                    .max()
+                    .context("镜像没有列出 Python 发布日期")?
+                    .to_owned()
+            } else if cfg!(windows) {
+                // 最新清单已经包含发布日期。按它锁定下载地址，不依赖另一个域名的 latest-release.json。
+                let sums =
+                    get("https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS")?;
+                let tag = sums
+                    .lines()
+                    .filter_map(|l| l.split_once('+')?.1.split_once('-').map(|p| p.0))
+                    .find(|tag| release_date(tag))
+                    .context("Python 校验清单缺少发布日期")?
+                    .to_owned();
+                latest = Some(sums);
+                tag
             } else {
                 const LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
                 json(LATEST)?["tag"].as_str().unwrap_or_default().to_owned()
@@ -204,20 +246,23 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
             // 2024 年的 musl 版不能加载动态库，建不了虚拟环境，也用不了带 C 扩展的包，不如不装。
             let retired = PYTHON_RETIRED.iter().copied().filter(|t| !target.musl || !t.starts_with("2024"));
             for tag in [tag.as_str()].into_iter().chain(retired) {
-                let sums = match text(&format!("{base}/{tag}/SHA256SUMS")) {
+                let sums = match latest.take().map_or_else(|| get(&format!("{base}/{tag}/SHA256SUMS")), Ok) {
                     Ok(sums) => sums,
                     // 自建的镜像不一定有旧发布。
                     Err(_) if PYTHON_RETIRED.contains(&tag) => continue,
                     Err(e) => return Err(e),
                 };
-                let tail = format!(
-                    "+{tag}-{}-unknown-linux-{libc}-install_only_stripped.tar.gz",
-                    target.pick("x86_64", "aarch64")
-                );
+                let arch = target.pick("x86_64", "aarch64");
+                let platform = if cfg!(windows) { "pc-windows-msvc".into() } else { format!("unknown-linux-{libc}") };
+                let tail = format!("+{tag}-{arch}-{platform}-install_only_stripped.tar.gz");
+                let full = format!("+{tag}-{arch}-{platform}-install_only.tar.gz");
                 let all = sums.lines().filter_map(|l| {
-                    let file = l.split_whitespace().last()?;
-                    let v = file.strip_prefix("cpython-")?.strip_suffix(&tail)?;
-                    Some((Version::parse(rt, v)?, file))
+                    let file = l.split_whitespace().last()?.trim_start_matches('*');
+                    let rest = file.strip_prefix("cpython-")?;
+                    let v = rest.strip_suffix(&tail).or_else(|| rest.strip_suffix(&full).filter(|_| cfg!(windows)))?;
+                    let version = Version::parse(rt, v)?;
+                    // 不选自由线程等特殊变体，文件名中的版本字段只认标准数字。
+                    (!cfg!(windows) || v == version.to_string()).then_some((version, file))
                 });
                 let all: BTreeMap<Version, &str> = all.collect();
                 if let Some((version, file)) = all.iter().rfind(|(v, _)| fits(v)) {
@@ -248,7 +293,14 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                     other => other.matches(rt, &Version { nums: vec![*m], pre: None }, false),
                 })
                 .with_context(none)?;
-            let (os, arch) = (if target.musl { "alpine-linux" } else { "linux" }, target.pick("x64", "aarch64"));
+            let os = if cfg!(windows) {
+                "windows"
+            } else if target.musl {
+                "alpine-linux"
+            } else {
+                "linux"
+            };
+            let arch = target.pick("x64", "aarch64");
             let query = format!("architecture={arch}&image_type=jdk&os={os}&vendor=eclipse");
             let found = json(&format!("{ADOPTIUM}/v3/assets/latest/{major}/hotspot?{query}"))?;
             let asset = &found[0];
@@ -260,6 +312,8 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 "Java {major} 只提供最新的 {version}。不限补丁版本时写 java@{major}"
             );
             let (name, official) = (field(&package["name"])?, field(&package["link"])?);
+            #[cfg(windows)]
+            windows::check_jdk(major, arch, &version, &name, &official)?;
             // 下载地址和校验和出自同一个接口，它被人动了手脚的话两者会一起变，所以还要认准官方的发布页。
             anyhow::ensure!(
                 official.starts_with("https://github.com/adoptium/"),
@@ -273,6 +327,7 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
         Runtime::Go => {
             let index = json(&format!("{base}/?mode=json&include=all"))?;
             let arch = target.pick("amd64", "arm64");
+            let os = if cfg!(windows) { "windows" } else { "linux" };
             // 更早的官方版要靠 glibc 启动。
             let runs = |v: &Version| !target.musl || v.nums >= vec![1, 21];
             let (version, file) = index
@@ -283,8 +338,12 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
                 .filter_map(|e| {
                     let v = Version::parse(rt, e["version"].as_str()?)?;
                     let list = e["files"].as_array()?;
-                    let file =
-                        list.iter().find(|f| f["os"] == "linux" && f["arch"] == arch && f["kind"] == "archive")?;
+                    let file = list.iter().find(|f| {
+                        f["os"] == os
+                            && f["arch"] == arch
+                            && f["kind"] == "archive"
+                            && (!cfg!(windows) || f["filename"] == format!("go{v}.windows-{arch}.zip"))
+                    })?;
                     (fits(&v) && runs(&v)).then_some((v, file))
                 })
                 .max_by(|a, b| a.0.cmp(&b.0))
@@ -297,6 +356,10 @@ fn locate(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Package> {
     }
 }
 
+fn release_date(tag: &str) -> bool {
+    tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// 没写版本时的默认选择：有长期支持概念的取 LTS，其余取最新稳定版。
 pub fn default_req(rt: Runtime) -> Req {
     match rt {
@@ -307,17 +370,23 @@ pub fn default_req(rt: Runtime) -> Req {
 
 /// 本机已有的、功能完整的一份，取最高版本。缺 pip、npm 或编译器的不算。
 pub fn present<'a>(ctx: &'a Ctx, rt: Runtime, req: &Req, strict: bool) -> Option<&'a Install> {
-    let whole = |i: &Install| {
-        matches!(&i.health, Health::Ok { notes } if notes.is_empty())
-            && !i.flavor.as_deref().is_some_and(|f| f.contains("JRE"))
-    };
-    ctx.installs_of(rt)
-        .filter(|i| i.eligible() && i.exe.exists() && whole(i) && req.matches(rt, &i.version, strict))
-        .max_by(|a, b| a.version.cmp(&b.version))
+    ctx.installs_of(rt).filter(|i| complete(i, rt, req, strict)).max_by(|a, b| a.version.cmp(&b.version))
+}
+
+pub fn complete(i: &Install, rt: Runtime, req: &Req, strict: bool) -> bool {
+    i.runtime == rt
+        && i.eligible()
+        && i.exe.exists()
+        && (!cfg!(windows) || i.fresh())
+        && matches!(&i.health, Health::Ok { notes } if notes.is_empty())
+        && !i.flavor.as_deref().is_some_and(|f| f.contains("JRE"))
+        && req.matches(rt, &i.version, strict)
 }
 
 /// 保证本机有这个版本：已经有就直接用，没有才下载。第二个返回值表示是不是新下载的。
 pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(Install, bool)> {
+    #[cfg(windows)]
+    let _hold = sys::hold();
     let known = |ctx: &mut Ctx| -> Result<_> {
         let lock = ctx.begin()?;
         // 刚用 nvm、uv 等装好的可能还没登记。
@@ -338,7 +407,10 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
                 Some(i) => i.clone(),
                 None => {
                     drop(lock);
+                    #[cfg(unix)]
                     let install = obtain(ctx, rt, req, strict)?;
+                    #[cfg(windows)]
+                    let install = windows::obtain(ctx, rt, &locate(ctx, rt, req, strict)?)?;
                     lock = ctx.begin()?;
                     install
                 }
@@ -347,6 +419,16 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
     };
     let _lock = lock;
     ctx.adopt([install.clone()]);
+    #[cfg(unix)]
+    set_default(ctx, rt, &install);
+    ctx.save()?;
+    #[cfg(unix)]
+    shim::refresh(ctx)?;
+    Ok((install, had.is_none()))
+}
+
+#[cfg(unix)]
+fn set_default(ctx: &mut Ctx, rt: Runtime, install: &Install) {
     // 一有默认版本就会接管这条命令。用户可能正用着别处的一份，不能换成刚装的。
     let attached = doctor::attached(ctx);
     let default = if ctx.state.defaults.contains_key(&rt) {
@@ -354,7 +436,7 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
         let only = ctx.installs_of(rt).filter(|i| i.eligible() && i.exe.exists()).count() == 1;
         (ctx.missing_default(rt).is_some() && (only || !attached)).then(|| install.clone())
     } else if attached {
-        rescue::first_default(ctx, rt, &install)
+        crate::rescue::first_default(ctx, rt, install)
     } else {
         // 还没接入时先占个位置，救援时再按各个入口的实际情况定。
         Some(install.clone())
@@ -363,11 +445,9 @@ pub fn ensure(ctx: &mut Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<(In
         ctx.state.defaults.insert(rt, i.exe.clone());
         ctx.adopt([i]);
     }
-    ctx.save()?;
-    shim::refresh(ctx)?;
-    Ok((install, had.is_none()))
 }
 
+#[cfg(unix)]
 fn obtain(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Install> {
     let package = locate(ctx, rt, req, strict)?;
     let dest = ctx.layout.installs().join(rt.id()).join(package.version.to_string());
@@ -395,6 +475,7 @@ fn obtain(ctx: &Ctx, rt: Runtime, req: &Req, strict: bool) -> Result<Install> {
 }
 
 /// 启动不了最常见的原因是精简系统缺库：Node 25 起要 libatomic，musl 版要 libstdc++。
+#[cfg(unix)]
 fn missing_library(stderr: &str) -> Option<String> {
     let error = stderr.lines().next()?.trim();
     let lib = error.split([' ', ':']).find_map(|w| w.split_once(".so."));
@@ -423,6 +504,7 @@ fn missing_library(stderr: &str) -> Option<String> {
 }
 
 /// 删掉一整个目录。先改名再删：删到一半被打断，剩下的才不会被当成还能用的。
+#[cfg(unix)]
 pub fn remove(ctx: &Ctx, root: &Path) -> Result<()> {
     let gone = ctx.layout.partial().join(format!("{}-gone", std::process::id()));
     let moved = fs::create_dir_all(ctx.layout.partial()).and_then(|()| fs::rename(root, &gone)).is_ok();
@@ -435,6 +517,7 @@ pub fn remove(ctx: &Ctx, root: &Path) -> Result<()> {
 }
 
 /// 清掉装到一半、删到一半就停了的，例如下载时按了 Ctrl-C。
+#[cfg(unix)]
 pub fn sweep(ctx: &Ctx) {
     // 0.1.0 放在每种运行时自己的目录里。
     let old = Runtime::ALL.iter().filter_map(|rt| fs::read_dir(ctx.layout.installs().join(rt.id())).ok());
@@ -449,6 +532,7 @@ pub fn sweep(ctx: &Ctx) {
     left.iter().for_each(|dir| _ = fs::remove_dir_all(dir));
 }
 
+#[cfg(unix)]
 fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest.parent().context("目标目录无效")?)?;
     // 全部就绪后再改名放过去，中途失败不留残骸。
@@ -457,15 +541,7 @@ fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
     fs::create_dir_all(&work)?;
     let result = (|| {
         let archive = work.join("archive.tar.gz");
-        let label = format!("{} {}", rt.label(), package.version);
-        let actual = download(&package.url, &archive, &label).map_err(|e| match e.downcast::<Cut>() {
-            Ok(cut) if ctx.config.mirror.contains_key(&rt) => anyhow!("{cut}，请稍后再试"),
-            Ok(cut) => anyhow!("{cut}，请稍后再试，或者换国内镜像：codamend mirror cn"),
-            Err(e) => e,
-        })?;
-        if !actual.eq_ignore_ascii_case(&package.sha256) {
-            bail!("{label} 校验和不符，已丢弃\n  应为 {}\n  实际 {actual}", package.sha256);
-        }
+        fetch_verified(ctx, rt, package, &archive)?;
         let out = work.join("out");
         let file = fs::File::open(&archive)?;
         tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
@@ -478,6 +554,23 @@ fn fetch(ctx: &Ctx, rt: Runtime, package: &Package, dest: &Path) -> Result<()> {
     })();
     let _ = fs::remove_dir_all(&work);
     result
+}
+
+fn fetch_verified(ctx: &Ctx, rt: Runtime, package: &Package, archive: &Path) -> Result<()> {
+    let label = format!("{} {}", rt.label(), package.version);
+    anyhow::ensure!(
+        package.sha256.len() == 64 && package.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{label} 的 SHA-256 校验信息不完整，没有下载"
+    );
+    let actual = download(&package.url, archive, &label).map_err(|e| match e.downcast::<Cut>() {
+        Ok(cut) if ctx.config.mirror.contains_key(&rt) => anyhow!("{cut}，请稍后再试"),
+        Ok(cut) => anyhow!("{cut}，请稍后再试，或者换国内镜像：codamend mirror cn"),
+        Err(e) => e,
+    })?;
+    if !actual.eq_ignore_ascii_case(&package.sha256) {
+        bail!("{label} 校验和不符，已丢弃\n  应为 {}\n  实际 {actual}", package.sha256);
+    }
+    Ok(())
 }
 
 /// 下载时一再断线。
@@ -560,6 +653,8 @@ impl Partial<'_> {
         let mut shown = self.done;
         let live = std::io::stderr().is_terminal();
         let why = loop {
+            #[cfg(windows)]
+            anyhow::ensure!(!sys::stopped(), "安装已中断");
             let n = match reader.read(&mut buf) {
                 Ok(0) => break total.filter(|t| self.done < *t).map(|_| "断线了".into()),
                 Ok(n) => n,
@@ -642,7 +737,7 @@ mod tests {
     }
 
     /// 依次用这些回答应付每一次连接，返回网址和收到的各个请求。
-    fn serve(answers: &[&str]) -> (String, thread::JoinHandle<Vec<String>>) {
+    pub(super) fn serve(answers: &[&str]) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/a.tar.gz", listener.local_addr().unwrap());
         let answers: Vec<String> = answers.iter().map(|a| a.replace('\n', "\r\n")).collect();

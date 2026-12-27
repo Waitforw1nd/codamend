@@ -515,6 +515,10 @@ fn finish_scan(
     let roots: Vec<&Path> = installs.iter().filter(|i| i.exclusive()).map(|i| i.root.as_path()).collect();
     links.retain(|link| {
         let real = canonical_existing(link).unwrap_or_default();
+        #[cfg(windows)]
+        if venvs.iter().any(|root| path_starts_with(&real, root) && !path_starts_with(link, root)) {
+            return true;
+        }
         roots.iter().any(|root| path_starts_with(&real, root) && !path_starts_with(link, root))
     });
     // 全局安装的那个 `node_modules` 属于运行时，不是项目。
@@ -799,6 +803,53 @@ fn is_other_windows_user_dir(norm_dir: &str, home: &Path) -> bool {
         || (norm_dir.starts_with(&own_home) && norm_dir.as_bytes().get(own_home.len()) == Some(&b'/')))
 }
 
+/// 显式登记只试跑点名的文件。混装目录要用户选定其中一份，不能一起运行。
+#[cfg(windows)]
+pub fn adopt_target(ctx: &Ctx, path: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::{Context, ensure};
+
+    let path = std::path::absolute(path)?;
+    ensure!(sys::is_local_drive_path(&path) && readable(&path), "请选择本地运行时");
+    let path = sys::strip_verbatim(fs::canonicalize(&path).with_context(|| format!("无法访问 {}", path.display()))?);
+    let exe = if path.is_dir() {
+        let choices: Vec<_> =
+            Runtime::ALL.into_iter().flat_map(|rt| rt.exe_candidates(&path)).filter(|p| p.is_file()).collect();
+        let [exe] = choices.as_slice() else {
+            anyhow::bail!("{} 中没有唯一的运行时，请写明要登记的 .exe 文件", path.display());
+        };
+        ensure!(same_path_ci(exe, &sys::real_path(exe)), "程序指向别处，请确认真实路径后指定 .exe 文件");
+        exe.clone()
+    } else {
+        path
+    };
+    ensure!(sys::is_local_drive_path(&exe) && readable(&exe) && !pending(ctx, &exe), "不能登记安装中或已隔离的文件");
+    let rt = exe.file_name().and_then(OsStr::to_str).and_then(runtime_of).context("请指定运行时的 .exe 文件")?;
+    let root = rt.root_from_exe(&exe).context("安装布局不完整")?;
+    ensure!(!owner::stray(&root, &ctx.home) && !git::tracks(&exe), "不能登记跟随项目分发的程序");
+    ensure!(!exe.ancestors().any(is_venv), "不能登记虚拟环境里的程序");
+    ensure!(rt != Runtime::Python || !has_rigged_pth(&root, &exe), "检测到 ._pth 或额外的 pyvenv.cfg，不能试跑并登记");
+    if rt == Runtime::Java
+        && root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("jre"))
+        && let Some(outer) = root.parent().map(|parent| parent.join("bin/java.exe")).filter(|p| p.is_file())
+    {
+        anyhow::bail!("这是 JDK 内置的 JRE，确认后请指定外层程序 {}", outer.display());
+    }
+    Ok(exe)
+}
+
+#[cfg(windows)]
+pub fn can_verify(i: &Install) -> bool {
+    (i.runtime != Runtime::Python || i.version.major() >= 3 && !has_rigged_pth(&i.root, &i.exe))
+        && !i.exe.ancestors().any(is_venv)
+        && !git::tracks(&i.exe)
+}
+
+#[cfg(windows)]
+fn pending(ctx: &Ctx, exe: &Path) -> bool {
+    // 除遍历外，旧登记表、PATH 和显式扫描起点也会提供候选文件。
+    path_starts_with_ci(exe, &ctx.layout.partial()) || path_starts_with_ci(exe, &ctx.layout.quarantine())
+}
+
 /// 只看常见位置，找出某个运行时可以登记的安装。
 pub fn known(ctx: &Ctx, rt: Runtime, path_dirs: Vec<PathBuf>) -> Vec<Install> {
     let opts = Options { quick: true, only: Some(rt), path_dirs, ..Default::default() };
@@ -1057,6 +1108,7 @@ fn identify_all(
 
         let Some(mut real) = canonical_existing(&resolved_candidate) else { continue };
         if !readable(&real)
+            || pending(ctx, &real)
             || ctx.layout.owns(&real)
             || is_excluded_win_shim(&real)
             || check_uv_trampoline(&real).is_some()
@@ -1948,7 +2000,7 @@ pub fn version_of(rt: Runtime, exe: &Path, env: Option<&BTreeMap<String, String>
     out.ok.then(|| self_report(rt, &out)).flatten()
 }
 
-fn self_report(rt: Runtime, out: &Captured) -> Option<Version> {
+pub(crate) fn self_report(rt: Runtime, out: &Captured) -> Option<Version> {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let raw = match rt {
         Runtime::Node => out.stdout.lines().next(),
@@ -2777,6 +2829,34 @@ mod tests {
         ] {
             assert!(runtime_of(bad).is_none(), "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_adoption_is_one_file_outside_partial_quarantine_and_repositories() {
+        let dir = sys::real_path(&sys::temp_dir("run"));
+        let ctx = Ctx::at(&dir);
+        let root = dir.join("tools");
+        let node = Install::sample(Runtime::Node, "20.1.0", &root);
+        assert_eq!(adopt_target(&ctx, &root).unwrap(), node.exe);
+        let _other = Install::sample(Runtime::Java, "17", &root);
+        let inner = Install::sample(Runtime::Java, "8", &root.join("jre"));
+        assert!(adopt_target(&ctx, &inner.exe).is_err());
+        let mut embedded = Install::sample(Runtime::Python, "3.12", &dir.join("embedded"));
+        embedded.health = Health::Unverified;
+        fs::write(embedded.root.join("python312._pth"), "lib").unwrap();
+        assert!(!crate::needs::idle(&embedded));
+        assert!(adopt_target(&ctx, &embedded.exe).is_err());
+        assert!(adopt_target(&ctx, &root).is_err());
+        assert_eq!(adopt_target(&ctx, &node.exe).unwrap(), node.exe);
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(adopt_target(&ctx, &node.exe).is_err());
+        for work in [ctx.layout.partial(), ctx.layout.quarantine()] {
+            let item = Install::sample(Runtime::Node, "22", &work.join("node"));
+            assert!(adopt_target(&ctx, &item.exe).is_err());
+            assert!(identify_path(&ctx, &item.exe).is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]

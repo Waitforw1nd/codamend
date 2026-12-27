@@ -1341,7 +1341,7 @@ pub fn hide_console_window() {
     unsafe { _ = FreeConsole() };
 }
 
-fn query_process_image(pid: u32) -> Option<PathBuf> {
+pub(crate) fn query_process_image(pid: u32) -> Option<PathBuf> {
     // SAFETY: 请求 `PROCESS_QUERY_LIMITED_INFORMATION` 以查询父进程完整镜像路径。
     let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     let proc_handle = OwnedHandle::new(raw_proc)?;
@@ -1355,7 +1355,7 @@ fn query_process_image(pid: u32) -> Option<PathBuf> {
 }
 
 /// 全系统进程快照：(进程号, 父进程号, 程序文件名)。
-fn snapshot_processes() -> Option<Vec<(u32, u32, OsString)>> {
+pub(crate) fn snapshot_processes() -> Option<Vec<(u32, u32, OsString)>> {
     // SAFETY: 创建全系统进程快照，句柄由 `OwnedHandle` 关闭。
     let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     let snap = OwnedHandle::new(raw_snap)?;

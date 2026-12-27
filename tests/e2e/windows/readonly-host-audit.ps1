@@ -70,6 +70,34 @@ function Resolve-TargetBin([string]$ExplicitBin) {
     throw "未找到 codamend.exe，请传入 -Bin <路径> 或设置 `$env:BIN"
 }
 
+# 单看 FullName 会保留祖先目录的联接名。逐层解析，只比较本地磁盘上的实际落点。
+function Resolve-AuditLocalPath([string]$Path) {
+    $current = $Path
+    for ($pass = 0; $pass -lt 32; $pass++) {
+        if ($current -notmatch '^[A-Za-z]:\\') { return $Path }
+        $probe = $current
+        $changed = $false
+        while ($probe.Length -gt 3) {
+            $entry = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $next = [string](@($entry.Target)[0])
+                if ($next.StartsWith('\\?\')) { $next = $next.Substring(4) }
+                if ([string]::IsNullOrWhiteSpace($next)) { return $Path }
+                if (-not [IO.Path]::IsPathRooted($next)) {
+                    $next = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $next))
+                }
+                if ($next -notmatch '^[A-Za-z]:\\') { return $Path }
+                $current = $next.TrimEnd('\') + $current.Substring($probe.Length)
+                $changed = $true
+                break
+            }
+            $probe = [IO.Path]::GetDirectoryName($probe)
+        }
+        if (-not $changed) { return $current }
+    }
+    return $Path
+}
+
 function Normalize-AuditPath([string]$RawPath) {
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return '' }
     $p = $RawPath.Trim().Trim('"')
@@ -79,6 +107,7 @@ function Normalize-AuditPath([string]$RawPath) {
         if (Test-Path -LiteralPath $p) {
             $p = (Get-Item -LiteralPath $p -Force -ErrorAction Stop).FullName
             if ($p.StartsWith('\\?\', [System.StringComparison]::Ordinal)) { $p = $p.Substring(4) }
+            $p = Resolve-AuditLocalPath $p
         }
     } catch {}
     if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
@@ -173,6 +202,7 @@ function Invoke-ReadOnlyPs51([string]$CommandText, [int]$TimeoutMs = 240000) {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $psi.EnvironmentVariables['NO_COLOR'] = '1'
+    $psi.EnvironmentVariables['CODAMEND_NO_REFRESH'] = '1'
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi

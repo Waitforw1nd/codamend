@@ -68,6 +68,10 @@ pub struct Record {
     /// 默认版本写在登记表里，这里只记下换了什么，由 `rescue::undo` 换回去。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: Swaps,
+    /// Windows 隔离目录仅能整份移走。已确认清空且目录已移走时，不能再撤销。
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purging: bool,
 }
 
 impl Record {
@@ -260,6 +264,7 @@ impl Step {
                     Ok(()) => Outcome::Restored,
                     Err(e) => Outcome::Conflict(format!("{path} 搬不回来（{e}），内容完好，在 {}", to.display())),
                 },
+                #[cfg(unix)]
                 (true, true) if remains(from, to) => {
                     fs::remove_dir_all(from)?;
                     sys::move_dir(to, from)?;
@@ -276,11 +281,9 @@ impl Step {
 /// `part` 里的每个文件，`whole` 里都有一模一样的。
 ///
 /// 搬到另一块磁盘是先复制、再删原来的，删到一半断电，留下的就是这样。
+#[cfg(unix)]
 fn remains(part: &Path, whole: &Path) -> bool {
-    #[cfg(unix)]
     let stamp = |m: &fs::Metadata| Some(m.mtime());
-    #[cfg(windows)]
-    let stamp = |m: &fs::Metadata| m.modified().ok();
     let look = |path| fs::symlink_metadata(path).map(|m| (m.file_type(), m.is_file().then(|| (m.len(), stamp(&m)))));
     let (Ok(a), Ok(b)) = (look(part), look(whole)) else { return false };
     let inner = || {
@@ -353,7 +356,41 @@ impl Journal {
     /// 从旧到新。
     pub fn list(&self) -> Result<Vec<Record>> {
         let remedy = "这次改动没法再自动撤销了；把它移到别处，其余的照常可用";
-        self.ids()?.iter().filter_map(|id| state::read_json(&self.file(id), remedy).transpose()).collect()
+        let mut records = Vec::new();
+        for id in self.ids()? {
+            let Some(record) = state::read_json::<Record>(&self.file(&id), remedy)? else { continue };
+            anyhow::ensure!(record.id == id, "改动记录的编号与文件名不符：{id}");
+            #[cfg(windows)]
+            if record.purging
+                && record.status == Status::Done
+                && let [Step::Move { to, .. }] = record.steps.as_slice()
+                && fs::symlink_metadata(to).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                // 已原子移出，只差删除记录时断电。不能把正在清除的残片搬回去。
+                continue;
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    #[cfg(windows)]
+    pub fn purge_one(&self, dir: &Path, remove: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut record = self
+            .list()?
+            .into_iter()
+            .find(|r| r.status == Status::Done && matches!(r.steps.as_slice(), [Step::Move { to, .. }] if to == dir))
+            .context("没有这份隔离记录")?;
+        record.purging = true;
+        self.save(&record)?;
+        let result = remove();
+        if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            fs::remove_file(self.file(&record.id))?;
+        } else {
+            record.purging = false;
+            self.save(&record)?;
+        }
+        result
     }
 
     /// 做到一半就停了的那一笔。
@@ -365,7 +402,15 @@ impl Journal {
     pub fn apply(&self, title: &str, steps: Vec<Step>) -> Result<Record> {
         let _hold = sys::hold();
         let mut record = self.begin(title, steps, Swaps::new())?;
-        match self.run(&mut record).and_then(|()| self.finish(&mut record)) {
+        let run = |record: &mut Record| -> Result<()> {
+            #[cfg(windows)]
+            anyhow::ensure!(!sys::stopped(), "已取消改动");
+            self.run(record)?;
+            #[cfg(windows)]
+            anyhow::ensure!(!sys::stopped(), "已取消改动");
+            self.finish(record)
+        };
+        match run(&mut record) {
             Ok(()) => Ok(record),
             Err(e) => Err(match self.discard(record) {
                 Ok(()) => e.context("没有做成，已全部还原"),
@@ -392,7 +437,15 @@ impl Journal {
             Some((time, n)) if time >= now.as_str() => format!("{time}-{}", n + 1),
             _ => now,
         };
-        let record = Record { id, title: title.to_owned(), status: Status::Applying, steps, defaults };
+        let record = Record {
+            id,
+            title: title.to_owned(),
+            status: Status::Applying,
+            steps,
+            defaults,
+            #[cfg(windows)]
+            purging: false,
+        };
         self.save(&record)?;
         // 磁盘可能恰好在中途写满，而还原和收尾也要写文件。先占住一块，到时候让出来。
         let need = fs::metadata(self.file(&record.id))?.len() + 64 * 1024;
@@ -442,6 +495,7 @@ impl Journal {
     /// 隔离的副本已经彻底删除：对应的步骤不再可撤销，从记录里去掉。
     ///
     /// 留着的话，以后撤销会先摘掉原位的链接，再发现副本没了，反而弄坏还能用的路径。
+    #[cfg(unix)]
     pub fn forget(&self, purged: &Path) -> Result<()> {
         for mut record in self.list()? {
             let hit = record.steps.iter().find_map(|s| match s {
@@ -504,6 +558,29 @@ mod tests {
     #[cfg(unix)]
     fn write(path: PathBuf, before: Option<&str>, after: &str) -> Step {
         Step::Write { path, before: before.map(Into::into), after: Some(after.into()), why: String::new() }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn interrupted_purge_keeps_only_complete_recoverable_moves() -> Result<()> {
+        let dir = sys::temp_dir("run");
+        let j = Journal::open(dir.join("journal"));
+        let from = dir.join("before");
+        let to = dir.join("isolated");
+        fs::create_dir(&from)?;
+        let mut rec = j.apply("隔离", vec![Step::Move { from: from.clone(), to: to.clone(), why: "测试".into() }])?;
+        assert!(j.purge_one(&to, || anyhow::bail!("占用")).is_err());
+        assert!(!j.list()?[0].purging);
+        fs::create_dir(&from)?;
+        assert!(matches!(rec.steps[0].revert(false)?, Outcome::Conflict(_)));
+        assert!(from.is_dir() && to.is_dir());
+        rec.purging = true;
+        j.save(&rec)?;
+        assert_eq!(j.list()?.len(), 1);
+        fs::rename(&to, dir.join("gone"))?;
+        assert!(j.list()?.is_empty());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 移植到 Windows 和 macOS
 
-目前已有 Linux 版与 Windows 第一步只读版；Windows 第二步（补缺）、第三步（修复）与 macOS 版待完成。这份文档写给在真机上做移植的人：哪些能直接用，哪些要重写，每个平台有哪些坑。先读 [design.md](design.md)，三条不变量在任何平台都不能放松。
+目前已有 Linux 版，Windows 已实现看清和补缺，真实下载与清理仍待一次性环境验收。Windows 第三步（修复）与 macOS 版待完成。这份文档写给在真机上做移植的人：哪些能直接用，哪些要重写，每个平台有哪些坑。先读 [design.md](design.md)，三条不变量在任何平台都不能放松。
 
 Windows 的真机只读实测与各工具源码核查已写回本文；第三步修复及受限于一次性环境尚未动态跑过的环节仍标明“未验证”。macOS 方案还没有在真机上验证过。
 
@@ -12,7 +12,7 @@ Windows 版可以直接用 [windows-prompt.md](windows-prompt.md) 里写好的�
 
 1. **（Windows 已完成）** 拆分平台层并在目标机器上打通编译。`sys.rs` 已拆分为 `sys/mod.rs`、`sys/unix.rs`（与原 Linux 版零差异）和 `sys/windows/`（`fs.rs`、`host.rs`、`process.rs`），并新增 `win/`（`registry.rs`、`vars.rs`），在 Windows MSVC + 静态 CRT 下全目标零警告编译通过。
 2. **（Windows 已完成）** 先把只读的部分做扎实并单独可发布：`open`（含双击 `FreeConsole` 零黑框、`open --pin` 开始菜单快捷方式、只读“环境变量”页）、不带参数的 `codamend`、`have`、`agents`、`scan`、`doctor` 与 `clean` 只读报告。已在真实 Windows 机器上与独立 PowerShell 磁盘/注册表枚举脚本逐项对账验收。
-3. 再做 `install` 和清缓存。
+3. **（Windows 已实现，待一次性环境验收）** `install`、`adopt`、包管理器补装、按目录清缓存和孤立环境隔离，见下方“补缺”。
 4. 最后做 `rescue`。先写“改完不对就还原”，后写“怎么改”。
 5. 照着 `tests/e2e/` 搭一个能反复弄乱、反复重置的环境。Windows 11 家庭版原生没有 Windows Sandbox，公开仓库在 GitHub 账号存在账单锁定时也无法分配 `windows-latest` 运行器，因此 Windows 测试分两层：本地单测强制通过参数或环境变量（如 `CODAMEND_TEST_REG_ROOT`）把注册表根换到 `HKCU\Software\codamend-test\...`，文件实验限在 `%TEMP%` 临时目录；改真实 `HKLM`/`HKCU\Environment`、装卸 `.msi`、提权、新建普通账户的破坏性端到端测试只在一次性虚拟机快照、Sandbox 或解锁后的 `windows-latest` 中运行，脚本首行必须检查一次性环境哨兵，发现开发机工作区立即拒绝退出。macOS 用虚拟机快照。
 
@@ -25,16 +25,16 @@ Windows 版可以直接用 [windows-prompt.md](windows-prompt.md) 里写好的�
 | `pkgs.rs` | 读元数据的部分可以用，`RECORD` 无论 `CRLF`（pip）还是 `LF`（uv）内部路径都用 `/`。Windows 上 Python 全局、虚拟环境以及 conda 的基础环境和所有命名子环境，包都在 `<root>\Lib\site-packages`（均无 `lib/pythonX.Y`；conda 在 Python 3.15+ 另支持 `lib\python\site-packages`；`pip --user` 在 `%AppData%\Python\PythonXY\site-packages`，无点号）。npm 全局包不止一处：只有官方 `.msi` 写了内置 `npmrc` 才在 `%AppData%\npm\node_modules`；官方 `.zip` 及 `nvm-windows`、`fnm`、`mise` 默认直接在 `<node_root>\node_modules`（无 `lib\` 和 `bin\`）；Scoop 在 `persist\<pkg>\bin\node_modules`；Volta 在 `%LocalAppData%\Volta\tools\image\packages`；pnpm 全局默认在 `%LocalAppData%\pnpm\global`。`pkgs::born` 不能只找 `/`，要从 `Scripts\activate` 或 `activate.bat` 读盘符路径（跳过含 `$VIRTUAL_ENV` 的转换行），并与展开 8.3 短名、剥去 `\\?\` 后的真实路径比较。共用文件和实际占用大小见下面“包、硬链接与体积测速” |
 | `needs.rs` | 判断可以用。给出的命令要换：Windows 官方 Python 没有 `python3.exe`（敲 `python3` 会落到 `WindowsApps` 商店占位程序），一律用 `python`，虚拟环境里是 `Scripts\python.exe`；装包直接调 `python.exe -m pip` 或 `uv.exe`（`uv` 和 `mise` 的 Python 初始没有 `Scripts\pip.exe`，且经 `.cmd` 传 `>=`、`<`、`=` 会被 `cmd.exe` 当成文件重定向）；串联命令与临时前置 PATH 见“命令写给谁” |
 | `agents.rs` | 清单可以用。`agents::clean` 必须按 `['/', '\\']` 切分路径（只按 `'/'` 会把长 Windows 路径和所有含中文路径误判丢弃）；清坏变量改写 `$env:VAR = $null`。各工具规则文件位置见下面“AI 工具从哪里读规则” |
-| `web.rs` `web/` | 可以用。`sys::peer_uid` 靠 `/proc/net/tcp` 认出连接的主人，macOS 用 `proc_pidfdinfo`，Windows 用 `GetExtendedTcpTable`（端口取低 16 位大端，匹配 `local == client && remote == server` 行）查到进程再比对用户 SID，`OpenProcess` 返回 `ERROR_ACCESS_DENIED (5)` 时必须按非本人连接拒绝（Fail-Closed）；`sys::browse` 换成 `open` 和 `ShellExecuteW`；`add_to_menu` 在另外两个平台做成 `.app` 和开始菜单快捷方式（走 `conhost.exe --headless` 零闪窗）；Windows 下 `act` 调 `powershell.exe -NoProfile -NonInteractive -Command` |
+| `web.rs` `web/` | 可以用。`sys::peer_uid` 靠 `/proc/net/tcp` 认出连接的主人，macOS 用 `proc_pidfdinfo`，Windows 用 `GetExtendedTcpTable`（端口取低 16 位大端，匹配 `local == client && remote == server` 行）查到进程再比对用户 SID，`OpenProcess` 返回 `ERROR_ACCESS_DENIED (5)` 时必须按非本人连接拒绝（Fail-Closed）；`sys::browse` 换成 `open` 和 `ShellExecuteW`；`add_to_menu` 在另外两个平台做成 `.app` 和开始菜单快捷方式（走 `conhost.exe --headless` 零闪窗）；Windows 下 `act` 只转交参数给命令行版自己，不把网页文本交给 PowerShell |
 | `walk.rs` `scan.rs` | 遍历和识别可以用。Windows 上 `node.exe`、`python.exe` 直接在安装根目录（无 `bin`），Java 和 Go 在 `bin`；Python 静态版本读 `<root>\include\patchlevel.h`，Node 扫二进制内嵌的 `nodejs.org/download/release/v<VER>`。必须跳过 `WindowsApps` 商店占位程序及各处垫片和跳板（Oracle `javapath*`、含 `volta-shim.exe` 的 `C:\Program Files\Volta`、`mise\shims`、`fnm_multishells`、`<scoop>\shims`、`chocolatey\bin`、`C:\Program Files\PyManager`、伴 `*.__target__` 的 `%LocalAppData%\Python\bin`、`.local\bin` 下的 `uv.Trampoline`），并对 `pyenv-win` 单版本目录下的 4 个 `python*.exe` 副本按 `(root, Python)` 归并 |
 | `owner.rs` | 判断方式可以用，路径特征要补。`USUAL`、`HOMES`、`MOVED`、`SHELVES`、`SYSTEM`、`packaged`、`COMMON`（各盘根目录、`C:\Users`、`C:\Program Files*`）和 `TEMP`（必含 `\AppData\Local\Temp\`，防误认 `%Temp%\bun-node-*\node.exe`）都要换成这个平台的，另把 `C:\Python*`、CI 预装的 `C:\hostedtoolcache\windows` 和 `C:\Miniconda` 纳入可信范围。`behind` 从 PATH 往上找管理器时，Node/Python 往上一层、Java/Go 往上两层；Scoop 的 `current`、`fnm`、`mise` 是目录联接（Junction），`nvm-windows` 的 `%NVM_SYMLINK%` 是目录符号链接（SymbolicLink），`uv` 跳板读 PE 资源 `UV_PYTHON_PATH` 反推。`maker` 读 `conda-meta/history` 的 `# cmd:` 须兼容 `Scripts\conda-script.py`、`Scripts\conda`、`Library\bin\mamba.exe`、`_conda.exe` 和 `constructor` 五种写法；`conda_envs` 读 `environments.txt` 改用 `Path::is_absolute` |
 | `journal.rs` | 流程可以用。Windows 新增注册表步骤：记下改动前的内容和**真实类型**（实测用户 `HKCU` 乃至 `windows-latest` 出厂 `HKLM` 的 `Path` 常已是 `REG_SZ`），撤销时严格按原类型恢复，不能硬编码 `REG_EXPAND_SZ` |
 | `venv.rs` | macOS 直接可用。Windows 虚拟环境的 `Scripts\python.exe` 是普通 PE 启动器（非符号链接，`carries` 不适用），只需改 `pyvenv.cfg`；`Lib\site-packages` 路径不含版本号，`sites` 从 `pyvenv.cfg` 的 `version_info` / `version` 取次版本号；`is_rigged` 改为检查 `Scripts\` 下的 `python*._pth`、多余 `pyvenv.cfg` 或篡改的 `python3*.dll` |
-| `install.rs` | 源的地址不变，文件名和压缩格式要换。目前写死了 `linux`。`remove` 改名失败时会退回去直接删，Windows 上不能这样：目录里有文件被占用时改名就会失败，这时应当停下来说明谁在用 |
+| `install.rs`、`install/windows.rs` | 按系统选发行文件。Windows 解压后先试跑，再整目录放入。已存在的目标不覆盖，移走失败不回退原地删除 |
 | `sys.rs` | 整个重写。`only_root_writes` 和 `is_ours` 在 Windows 要看访问控制列表：`C:\` 根目录下新建的文件夹（含 Server 2025 开启继承的 `C:\`）普通用户可能可写，不能因为路径像就当成管理员放的。`path_dirs` 和 `tool` 只认 PATH 里的绝对路径。`binary_arch` 在 macOS 认 Mach-O 和通用二进制，在 Windows 认 PE（遇到 `0x8000001B` `APPEXECLINK` 先用 `FSCTL_GET_REPARSE_POINT` 取目标路径再读 PE）。`disk_usage` 在 Windows 用目录级 `FileIdExtdDirectoryInfo` 取 `AllocationSize` 与 128 位 `FileId`。`foreign_mounts`、`account`、`other_user`、`reserve` 要换实现；`crowding` 在 macOS 用 `getloadavg`，Windows 看 CPU 使用率。`run_apart`（及 Windows 的 `capture`）用带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的作业对象，主进程退出或中断时子进程跟着结束；macOS 没有 `PR_SET_PDEATHSIG`。`hold` 在 Windows 用 `SetConsoleCtrlHandler`；`run_on_screen` 在 macOS 用 `openpty`，Windows 用 ConPTY。`lineage` 在 macOS 用 `proc_pidinfo`，Windows 用 `CreateToolhelp32Snapshot`；`given_env` 在另外两个平台返回空；`typed` 在 macOS 用 `KERN_PROCARGS2`（系统自带的 shell 可能不给看，要实测），Windows 返回假。`scratch` 在另外两个平台没有 `/dev/shm`。Windows 内部调 `cmd.exe` 一律带 `/d` 跳过损坏的 `AutoRun` |
 | `probe.rs` `rc.rs` | macOS 可用，但 `probe.rs` 里认 `exec` 换掉 shell 的那一段靠 `/proc` 找父进程，见上一行。Windows 上基准 PATH 来自注册表，这两块用来核对并处理 PowerShell 5.1（`WindowsPowerShell`）与 7（`PowerShell`）下的 `profile.ps1`（`AllHosts`）和 `Microsoft.PowerShell_profile.ps1`（`CurrentHost`），“文档”目录必须经 `FOLDERID_Documents` 解析以兼容 OneDrive 重定向 |
 | `shim.rs` | 选版本的规则可以用。macOS 除 `typed` 外可直接用；Windows 在 PowerShell 配置里实现同一套规则，其中 `fnm use system` 的会话联接指向哨兵 `Z:\_fnm_\Nothing\Should\Be\Here\installation`（无 `bin` 层），`pyenv-win` 的 `PYENV_VERSION` 多版本以空格分隔，`conda` 激活后在 `CONDA_PREFIX` 根、`Scripts\`、`Library\bin\` 下找命令（Windows `conda run` 不设 `CONDA_ROOT`） |
-| `clean.rs` | `CACHES` 里的位置和清理命令要换，见下面“缓存在哪”。`in_use` 靠 `/proc` 判断目录是否正被使用，两个平台都要换实现。换好之前不要开放合并和删除 |
+| `clean.rs`、`clean/windows.rs` | Windows 按真实目录去重，复核入口、进程映像和静态引用。允许清理有把握的缓存，孤立环境另走 `win/orphans.rs`。不合并或卸载运行时 |
 | `refs.rs` | 判断方式可以用，要看的地方得换：Windows 是计划任务、服务、快捷方式、`.cmd` 脚本、`App Paths` 注册表项和各编辑器在 `%AppData%` 里的配置；macOS 是 `~/Library/LaunchAgents`、`/Library/LaunchDaemons` 和 `~/Library/Application Support`。没看过的地方要写进提示里，不能说“没人用” |
 
 ---
@@ -168,6 +168,14 @@ Windows 上各家 AI 工具调用的默认 Shell 分成两派：主力 IDE 与�
 - **扩展 IDE / 插件与手动粘贴（`PASTE`）：** VS Code `GitHub Copilot Chat` 插件读 **`%AppData%\Code\User\prompts\codamend.instructions.md`**（标志 `globalStorage\github.copilot-chat`；顶部**必须带 `---\napplyTo: "**"\n---`** 才会每次对话自动注入，撤销拔除后若只剩该头部应整文件删掉）；`Windsurf` 读 `%UserProfile%\.codeium\windsurf\memories\global_rules.md`（有 **6,000 字符静默截断上限**，合并后超长则跳过并说明）；`Roo Code`（`.roo\rules\codamend.md`）与 `Continue`（`.continue\rules\codamend.md`，`CONTINUE_GLOBAL_DIR`）可兼查对应 VS Code `globalStorage`；`Cursor`（全局 User Rules 存于 `%AppData%\Cursor\User\globalStorage\state.vscdb`）与 `Trae` IDE（`.trae\user_rules` / `.trae-cn`）无全局磁盘 Markdown 文件，维持 `PASTE`；`Aider` 全局只读 `.aider.conf.yml` 不自动加载 Markdown，不入 `TOOLS`。
 - *未验证项*：本机未安装的 AI 工具（Zed、Goose、Cline 插件、Kilo/Roo/Copilot/Augment/Continue 插件、Gemini CLI、Copilot CLI、opencode、Qwen、TRAE CLI、Amp、Crush、AWS Kiro IDE、Trae IDE）均据官方文档与源码核定，实装后的首次目录生成与 UI 注入**未在本机实装验证**。
 
+### 补缺
+
+- 按当前程序的 x64 或 arm64 架构选包。Node 的 `win-x64-zip` 索引项对应 `win-x64.zip`。Go 取 `windows-amd64.zip` 或 `windows-arm64.zip`，Temurin 只接受 Adoptium 对应仓库的 Windows JDK ZIP。Python 取 python-build-standalone 的 `pc-windows-msvc-install_only[_stripped].tar.gz`。
+- 沿用 `mirror cn` 和自定义镜像。下载先验 SHA-256，解压只认单一顶层目录里的普通文件和目录。禁止设备名、数据流、绝对路径、父目录跳转和链接。下载和首次试跑都在 `installs\.partial\stage-<随机数>`，首启给 120 秒。试跑版本符合、目标不存在才整目录改名。扫描、登记和查询不能采用半成品。
+- `install --tool pnpm|yarn|uv` 按白名单用已有 npm 或 pip 安装到数据目录的 `tools`。不运行远程安装脚本，不改全局 PATH。npm 禁用生命周期脚本，pnpm 取 10 系列，旧锁另选兼容版本。uv 只装 wheel。工具缺失时先补工具，重新盘点再给项目依赖命令。
+- `clean --orphan` 只处理家目录 `.virtualenvs` 下能用激活记录和 `.project` 确认来历的独立环境。原项目父目录必须仍在固定磁盘上，权限错误、断链、来源不明、夹带源码或正在使用都保留。隔离后复核目录标识、文件名、长度和修改时间，清空前检查引用。无法穷尽动态生成的命令或受保护进程内部的使用情况。Windows 虚拟环境接回方案只涉及 `pyvenv.cfg`，本阶段不执行自动修复。
+- 已在 Windows x64 用模拟索引、测试归档、临时目录和新进程验证。真实源站完整下载与安装、杀毒软件占用、arm64 启动及标准账户验收仍待一次性系统，见 `tests/e2e/windows/supplement.ps1`。
+
 ### 缓存在哪
 
 Windows 缓存分布在四处，扫描后要按 `canonicalize` 真实路径去重（如 `%UserProfile%\go` 是指向 `D:\gopath` 的联接时避免算两遍）：
@@ -177,11 +185,11 @@ Windows 缓存分布在四处，扫描后要按 `canonicalize` 真实路径去�
 - **各本地固定磁盘根目录 `<Drive>:\.pnpm-store`：** 因 NTFS 硬链接不能跨卷，项目在 `D:`、`E:` 盘时 pnpm 自动建 `D:\.pnpm-store\v11`、`E:\.pnpm-store\v11`。调 `pnpm store prune` 时必须把工作目录设到对应盘根（否则只清 `C:` 盘）；且 **`v11\projects\<hash>` 是指向用户真实项目源码根目录的目录符号链接**，删除时绝不能跟随重解析点。
 - **`nvm-windows`：** 无持久 `.cache`，仅安装中断时在 `%NVM_HOME%\temp` 残留临时压缩包。
 
-清理命令与孤儿缓存规则：
+Windows 清理按以下边界执行。
 
-- Windows 默认 `LongPathsEnabled = 0`，Go、Gradle、pnpm 缓存常超 260 字符且 Go 模块带 `ReadOnly` 属性。直接删除统一用带 **`\\?\`** 前缀的 PowerShell 单命令：**`if (Test-Path -LiteralPath '\\?\<ABS>') { Remove-Item -LiteralPath '\\?\<ABS>' -Recurse -Force }`**（`-Force` 自动剥除只读属性，460+ 字符深层目录一次删净，遇到被占用的锁文件时删完其余文件并返回退出码 `1`，优于 `cmd rmdir` 的假 `0`）；若缓存目录**自身**是挪到大盘的 Junction / Symlink，改用 **`if (Test-Path -LiteralPath '\\?\<ABS>') { Get-ChildItem -LiteralPath '\\?\<ABS>' -Force | Remove-Item -Recurse -Force }`** 清空内容并保留原位链接。
-- 工具已卸载时：除纯副本缓存外，`uv`、`Bun`、无活跃 `toolchain` 的 `Go mod`、无 `v*\links` 的 `pnpm`、全盘已无任何残存 conda 环境的 `conda pkgs`（底层均为 NTFS 硬链接或复制）也可直接安全删除。
-- *未验证项*：普通权限下已实测 Junction 不被跟随误删，提权创建的 `IO_REPARSE_TAG_SYMLINK` 目录符号链接在 `Remove-Item -LiteralPath '\\?\...' -Recurse -Force` 下的回归及本机未装 CLI（pnpm/yarn/bun/poetry/conda/gradle/nvm-windows）在 `windows-latest` 上的命令回显**未验证**。
+- 清理入口是 `codamend clean --cache <目录>`。网页仅传位置。命令行重新读取已知位置并且复查占用，按真实目录核对用途，直接用长路径和文件句柄预检，先把顶层项挪入临时目录再删除。保留根目录联接，子联接不跟随。只读文件与硬链接分别有回归测试。
+- Maven、自定义绝对目录、可能在用的 conda 包、含自动工具链的 Go 模块、Yarn Berry 等只给提示。pnpm 仍有工具或 links 时不自动清，uv 有可用程序时限定 `--cache-dir` 执行 prune。任何入口看不到使用者时保留。
+- 进程按可见映像路径检查，脚本、配置、计划任务、服务、App Paths 和快捷方式做静态检查。受限进程及无法解读的命令行仍有盲区，运行时卸载与合并未开放。
 
 ### 编译环境
 

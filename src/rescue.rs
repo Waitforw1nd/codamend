@@ -483,6 +483,7 @@ fn follows(after: &Ctx, facts: &Facts) -> Vec<(PathBuf, Install)> {
 /// 已经接入、却还没有默认版本的运行时，刚装好 `fresh` 之后该由哪一份接管命令。
 ///
 /// 规则与救援相同：现在用哪个就是哪个，本来没有才用刚装的。正在用的那份不能登记时返回 None，换不换由用户决定。
+#[cfg(unix)]
 pub fn first_default(ctx: &Ctx, rt: Runtime, fresh: &Install) -> Option<Install> {
     let facts = doctor::gather(ctx, &Gather::default());
     if left_alone(ctx, &facts, rt).is_some() {

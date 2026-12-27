@@ -1016,7 +1016,7 @@ mod win {
             || norm.contains(r"\windows\temp\")
     }
 
-    fn is_in_cloned_repo(dir: &Path) -> bool {
+    pub(super) fn is_in_cloned_repo(dir: &Path) -> bool {
         let home = sys::home_dir().unwrap_or_default();
         if crate::owner::stray(dir, &home) {
             return true;
@@ -2263,12 +2263,12 @@ mod tests {
         assert!(!win::is_genuine_pwsh(&fake_pwsh), "缺少同目录 pwsh.dll 或位于临时目录的 pwsh.exe 必须拒绝");
         assert!(!win::is_genuine_pwsh(Path::new(r"\\192.0.2.1\share\bin\pwsh.exe")), "UNC 路径绝不发起文件探测");
 
-        // 非 %TEMP% 路径下若位于克隆仓库（带 `.git` 或 `package.json`）中，即使同时带 `pwsh.exe` 与 `pwsh.dll` 也必须拒绝执行。
-        let non_temp_parent = std::env::current_dir().expect("当前工作区");
-        let repo_pwsh_dir = non_temp_parent.join(format!("target/codamend-test-forged-pwsh-{}", std::process::id()));
+        // 单独核对仓库判断，避免临时目录拦截掩盖这条检查。
+        let repo_pwsh_dir = dir.join("repo-pwsh");
         fs::create_dir_all(repo_pwsh_dir.join(".git")).expect("创建伪造仓库 .git");
         fs::write(repo_pwsh_dir.join("pwsh.exe"), b"MZ").expect("写伪 pwsh.exe");
         fs::write(repo_pwsh_dir.join("pwsh.dll"), b"MZ").expect("写伪 pwsh.dll");
+        assert!(win::is_in_cloned_repo(&repo_pwsh_dir));
         let forged_ok = win::is_genuine_pwsh(&repo_pwsh_dir.join("pwsh.exe"));
         let _ = fs::remove_dir_all(&repo_pwsh_dir);
         assert!(!forged_ok, "克隆仓库内的伪造 pwsh.exe + pwsh.dll 绝不可被信任执行");
@@ -2319,6 +2319,9 @@ mod tests {
     #[test]
     fn probes_real_host_readonly_quickly_without_inheriting_dirty_env() {
         if std::env::var_os(SUBPROC_REAL_HOST).is_none() {
+            let reg = TestRegSandbox::new("host");
+            reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "Path", RegType::Sz, sys::BASE_PATH);
+            let home = sys::temp_dir("probe");
             let orig_path = std::env::var("PATH").unwrap_or_default();
             let out = Command::new(std::env::current_exe().expect("测试可执行文件"))
                 .args([
@@ -2326,12 +2329,13 @@ mod tests {
                     "probe::tests::probes_real_host_readonly_quickly_without_inheriting_dirty_env",
                     "--nocapture",
                 ])
-                .env_remove(ENV_TEST_REG_ROOT)
-                .env(SUBPROC_REAL_HOST, "1")
+                .env(ENV_TEST_REG_ROOT, reg.root_arg())
+                .env(SUBPROC_REAL_HOST, &home)
                 .env("VIRTUAL_ENV", r"C:\CodamendFakeDirtyVenv_99999")
                 .env("PATH", format!(r"C:\CodamendFakeDirtyVenv_99999\Scripts;{orig_path}"))
                 .output()
                 .expect("启动真机只读探测子进程");
+            let _ = fs::remove_dir_all(&home);
             assert!(
                 out.status.success(),
                 "真机只读探测子进程失败:\nstdout:\n{}\nstderr:\n{}",
@@ -2341,7 +2345,7 @@ mod tests {
             return;
         }
 
-        let home = sys::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"));
+        let home = PathBuf::from(std::env::var_os(SUBPROC_REAL_HOST).unwrap());
         let ctx = Ctx::at(&home);
         let began = Instant::now();
         let probes = win::collect_with(&ctx, &RegRoot::Real);

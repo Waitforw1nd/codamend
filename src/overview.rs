@@ -57,6 +57,10 @@ pub struct Overview {
     /// 有多少个目录的名字不是 UTF-8，没法列出来。
     pub odd: usize,
     pub caches: Vec<Cache>,
+    /// 只允许对本次确认没有项目的环境提出清理建议，不能从磁盘缓存沿用。
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub orphans: Vec<(PathBuf, PathBuf)>,
     pub spares: Vec<Spare>,
     /// 合并时换下来、还放在隔离区里的副本有多大。
     pub quarantine: u64,
@@ -246,14 +250,14 @@ impl Overview {
         let found = |cmd: &str| aliases(cmd).iter().find(|name| table.contains_key(**name)).map(|n| (*n).to_owned());
         let have: Vec<String> = COMMANDS.iter().filter_map(|cmd| found(cmd)).collect();
         let lack: Vec<String> = COMMANDS.iter().filter(|cmd| found(cmd).is_none()).map(|c| (*c).to_owned()).collect();
-        let elsewhere = |cmd: String| Some((beside(&ctx.home, &scan.installs, &cmd)?, cmd));
+        let elsewhere = |cmd: String| Some((beside(ctx, &scan.installs, &cmd)?, cmd));
         let aside: BTreeMap<String, PathBuf> =
             lack.iter().cloned().filter_map(elsewhere).map(|(p, c)| (c, p)).collect();
         let lack = lack.into_iter().filter(|cmd| !aside.contains_key(cmd)).collect();
         let uneven = uneven(facts, &table, &have);
-        let node = beside(&ctx.home, &scan.installs, "node");
+        let node = beside(ctx, &scan.installs, "node");
         let call = |cmd: &str| {
-            let elsewhere = aside.get(cmd).cloned().or_else(|| beside(&ctx.home, &scan.installs, cmd));
+            let elsewhere = aside.get(cmd).cloned().or_else(|| beside(ctx, &scan.installs, cmd));
             spell(ctx, &|name| table.contains_key(name), elsewhere, node.as_deref(), cmd)
         };
 
@@ -281,7 +285,13 @@ impl Overview {
         for i in installs.iter_mut().filter(|i| i.size.is_none()) {
             i.size = last.installs.iter().find(|old| old.exe == i.exe).and_then(|old| old.size);
         }
-        let caches = last.caches.into_iter().filter(|c| c.dir.is_dir()).collect();
+        let caches = last
+            .caches
+            .into_iter()
+            .filter(|c| {
+                c.dir.is_dir() && (!cfg!(windows) || !c.copyable || c.fix.starts_with("codamend clean --cache "))
+            })
+            .collect();
         let spares = last.spares.into_iter().filter(|s| installs.iter().any(|i| i.root == s.root)).collect();
         let (at, attached) = (ctx.inventory().at, facts.attached);
         let (weighed, quarantine, findings) = (last.weighed, last.quarantine, last.findings);
@@ -300,6 +310,8 @@ impl Overview {
             projects,
             odd: scan.odd,
             caches,
+            #[cfg(windows)]
+            orphans: Vec::new(),
             spares,
             quarantine,
             findings,
@@ -361,7 +373,7 @@ impl Overview {
         }
         let path = env_get(env, "PATH").unwrap_or_default();
         let live = |name: &str| sys::path_dirs(path).any(|dir| exe_in_dir(&dir, name).is_some());
-        let place = |cmd: &str| beside(&ctx.home, &self.installs, cmd);
+        let place = |cmd: &str| beside(ctx, &self.installs, cmd);
         spell(ctx, &live, place(cmd), place("node").as_deref(), cmd)
     }
 
@@ -373,6 +385,12 @@ impl Overview {
         };
         let place = aliases(cmd).iter().find_map(|name| self.uneven.get(*name).or_else(|| self.aside.get(*name)));
         let node = self.current.get(&Runtime::Node).cloned();
+        #[cfg(windows)]
+        let node = if matches!(cmd, "pnpm" | "yarn") && needs::managed_tool(ctx, cmd).is_some() {
+            beside(ctx, &self.installs, "node")
+        } else {
+            node
+        };
         let node = node.or_else(|| self.usable(Runtime::Node).first().map(|i| i.exe.clone()));
         spell(ctx, &live, place.cloned(), node.as_deref(), cmd)
     }
@@ -658,6 +676,10 @@ fn spell(
     {
         let dialect = ui::CommandDialect::PowerShell;
         let call = dialect.call_program(&program, &ctx.home);
+        if matches!(cmd, "pnpm" | "yarn") && program.starts_with(ctx.layout.root.join("tools").join(cmd)) {
+            let node_dir = node?.parent()?;
+            return Some(dialect.with_path_prefix(&[node_dir], &call, &ctx.home));
+        }
         // Node 目录下的 `npm.cmd` 自带 `%~dp0\node.exe` 查找，直接调用即可；
         // 仅 `%AppData%\npm\*.cmd` 等目录内无 `node.exe` 且 `node` 不在 PATH 时，才前置 `$env:PATH = '...;' + $env:PATH;`。
         if live("node") || !runs_node(&program) || exe_in_dir(dir, "node").is_some() {
@@ -697,7 +719,8 @@ fn npm_open(ctx: &Ctx, facts: &Facts) -> bool {
 }
 
 /// 不在 PATH 里，但常见的地方有。
-fn beside(home: &Path, installs: &[Install], cmd: &str) -> Option<PathBuf> {
+fn beside(ctx: &Ctx, installs: &[Install], cmd: &str) -> Option<PathBuf> {
+    let home = &ctx.home;
     #[cfg(unix)]
     {
         let known = BINS.iter().map(|dir| home.join(dir));
@@ -706,8 +729,15 @@ fn beside(home: &Path, installs: &[Install], cmd: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        win_beside(home, installs, cmd)
+        needs::managed_tool(ctx, cmd).or_else(|| win_beside(home, installs, cmd))
     }
+}
+
+/// 网页显示缺少工具后，用户可能已经在另一个窗口装好。动手之前再核一次。
+#[cfg(windows)]
+pub fn existing_tool(ctx: &Ctx, installs: &[Install], name: &str) -> Option<PathBuf> {
+    let path = sys::env("PATH").unwrap_or_default();
+    sys::path_dirs(&path).find_map(|dir| exe_in_dir(&dir, name)).or_else(|| beside(ctx, installs, name))
 }
 
 /// 盘点一遍，不量大小。`full` 遍历整块磁盘，否则只看常见位置和上次见过的。
@@ -756,9 +786,9 @@ pub fn find(ctx: &Ctx, text: &str, env: &Vars) -> Vec<Place> {
         if let Some(program) = live(name) {
             let (place, how) = (place(&program, ""), format!("直接运行 {name}"));
             out.push(Place { place, how, ..Place::default() });
-        } else if let Some(program) = beside(&ctx.home, installs, name) {
+        } else if let Some(program) = beside(ctx, installs, name) {
             let place = place(&program, "，不在 PATH 里");
-            let node = beside(&ctx.home, installs, "node");
+            let node = beside(ctx, installs, "node");
             let there = |name: &str| live(name).is_some();
             let copy = spell(ctx, &there, Some(program), node.as_deref(), name).unwrap_or_default();
             out.push(Place { place, how: format!("这样运行 {copy}"), copy, ..Place::default() });
@@ -769,7 +799,8 @@ pub fn find(ctx: &Ctx, text: &str, env: &Vars) -> Vec<Place> {
         out.clear();
         let mut list: Vec<&Install> = installs.iter().filter(|i| i.runtime == rt && i.eligible()).collect();
         list.sort_by(|a, b| b.version.cmp(&a.version));
-        let wanted = |v: &Version| spec.is_empty() || Req::parse(rt, spec).is_none_or(|req| req.matches(rt, v, false));
+        let wanted =
+            |v: &Version| spec.is_empty() || Req::parse(rt, spec).is_none_or(|req| req.matches(rt, v, cfg!(windows)));
         out.extend(list.into_iter().map(|i| {
             let copy = call_program_text(ctx, &i.exe);
             Place {
@@ -790,8 +821,8 @@ pub fn find(ctx: &Ctx, text: &str, env: &Vars) -> Vec<Place> {
                 };
                 #[cfg(windows)]
                 let (how, copy) = {
-                    let exe = call_program_text(ctx, &i.exe);
-                    (format!("未经用户同意不得运行；确认可信后可用 {exe}"), String::new())
+                    let copy = format!("codamend adopt {}", ctx.arg(&i.exe));
+                    (format!("未经用户同意不得运行，确认可信后登记：{copy}"), copy)
                 };
                 out.push(Place { version, place, how, copy, ..Place::default() });
             }
@@ -1294,10 +1325,11 @@ mod tests {
 
     #[test]
     fn a_copy_that_was_never_run_is_neither_missing_nor_usable() {
+        let home = sys::temp_dir("unproven");
         let mut o = Overview { lack: vec!["pnpm".into(), "uv".into()], ..Default::default() };
         assert_eq!(o.wanting(), ["Node.js", "Python", "Java", "Go"]);
         let add = |o: &mut Overview, version: &str, health| {
-            let i = Install::sample(Runtime::Node, version, &Path::new("/home/u").join(version));
+            let i = Install::sample(Runtime::Node, version, &home.join(version));
             o.installs.push(Install { health, ..i });
         };
         add(&mut o, "20.1.0", Health::Unverified);
@@ -1308,6 +1340,7 @@ mod tests {
         add(&mut o, "18.1.0", Health::Ok { notes: Vec::new() });
         assert!(o.unproven(Runtime::Node).is_none());
         assert_eq!(o.wanting(), ["Python", "Java", "Go", "pnpm"]);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1419,9 +1452,9 @@ mod tests {
         fs::write(jabba_bin.join("mvn.cmd"), "@echo off\r\n").unwrap();
         fs::write(&store_stub, "").unwrap();
 
-        assert_eq!(beside(&home, &[], "poetry"), Some(py_scripts.join("poetry.exe")));
-        assert_eq!(beside(&home, &[], "node"), Some(fnm_inst.join("node.exe")));
-        assert_eq!(beside(&home, &[], "mvn"), Some(jabba_bin.join("mvn.cmd")));
+        assert_eq!(beside(&ctx, &[], "poetry"), Some(py_scripts.join("poetry.exe")));
+        assert_eq!(beside(&ctx, &[], "node"), Some(fnm_inst.join("node.exe")));
+        assert_eq!(beside(&ctx, &[], "mvn"), Some(jabba_bin.join("mvn.cmd")));
         // WindowsApps 下的占位 python.exe 绝不能被当作有效可执行文件返回
         assert_eq!(exe_in_dir(store_stub.parent().unwrap(), "python"), None);
 
@@ -1502,6 +1535,37 @@ mod tests {
         )])];
         assert!(npm_open(&ctx, &facts));
 
+        // 5. 上一次只看到缺口，这次即使 PATH 没变也应看到完整的工具，不能把半份当成可用。
+        let mut custom = Ctx::at(&home);
+        custom.layout.root = home.join("我的数据 [v1]");
+        let tools = custom.layout.root.join("tools");
+        let pnpm = tools.join(r"pnpm\pnpm.cmd");
+        let main = tools.join(r"pnpm\node_modules\pnpm\bin\pnpm.cjs");
+        let uv = tools.join(r"uv\Scripts\uv.exe");
+        for file in [&pnpm, &main, &uv] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        fs::write(&pnpm, "@echo off\r\nset \"_prog=node\"\r\n").unwrap();
+        assert!(needs::managed_tool(&custom, "pnpm").is_none());
+        fs::write(&main, "").unwrap();
+        fs::write(&uv, "MZ").unwrap();
+        custom.pick(vec![msi_node.clone()]);
+        let o = Overview::new(&custom, &facts);
+        for (cmd, path) in [("pnpm", &pnpm), ("uv", &uv)] {
+            assert_eq!(o.aside.get(cmd), Some(path));
+            assert!(!o.lack.iter().any(|c| c == cmd));
+            let how = o.anywhere(&custom, cmd).unwrap();
+            assert!(how.contains(&path.display().to_string()), "{how}");
+            let place = find(&custom, cmd, &Vars::new());
+            assert!(place.iter().any(|p| p.copy.contains(&path.display().to_string())));
+        }
+        let prompt = agents::prompt(&custom, &o);
+        for part in ["pnpm/bin/pnpm.cjs", "uv/Scripts/uv.exe"] {
+            assert!(prompt.contains(part), "{prompt}");
+        }
+        fs::create_dir_all(tools.join("uv/.git")).unwrap();
+        assert!(needs::managed_tool(&custom, "uv").is_none());
+
         let _ = fs::remove_dir(&multishell);
         fs::remove_dir_all(home).unwrap();
     }
@@ -1574,7 +1638,7 @@ mod tests {
             "含反引号或提示词注入段名的通配目录绝不能进入 aside/清单"
         );
 
-        // 5. `codamend have node` 列出全部找到的未验证副本（浅层独立目录优先），且不输出第一步报错的 `codamend adopt`
+        // 5. 浅层独立目录优先，只给出登记这个可执行文件的命令。
         let ctx = Ctx::at(&home);
         let d_node_dir = dir.join("tool").join("node");
         let e_node_dir = dir.join("CodaRemoteMobile").join("devtools").join("node");
@@ -1603,7 +1667,11 @@ mod tests {
             "浅层非 devtools 目录应排第一: {places:?}"
         );
         assert!(places[1].place.contains(&e_node_dir.display().to_string()), "{places:?}");
-        assert!(!places[0].how.contains("codamend adopt") && places[0].how.contains("未经用户同意不得运行"));
+        assert!(places[0].how.contains("未经用户同意不得运行"));
+        assert_eq!(places[0].copy, format!("codamend adopt {}", ctx.arg(&d_node_dir.join("node.exe"))));
+        let mut ctx = ctx;
+        ctx.pick(vec![Install::sample(Runtime::Node, "24.22.0", &home.join("newer"))]);
+        assert!(find(&ctx, "node@24.21.0", &Vars::new())[0].copy.contains("adopt"));
 
         fs::remove_dir_all(dir).unwrap();
     }

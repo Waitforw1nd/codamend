@@ -1078,7 +1078,7 @@ fn win_is_shared_ancestor(dir: &Path, home: &Path) -> bool {
 /// 严格要求本地盘符绝对路径（`[A-Za-z]:\` 或 `[A-Za-z]:/`），拦截 `/proc/self/cwd`、设备路径 `\\.\` / `\\?\`、
 /// UNC 网络路径 `\\server\share` 与相对路径，并经 `sys::noted_path` 展开 8.3 短名（如 `ADMINI~1`）。
 #[cfg(windows)]
-fn win_born(root: &Path) -> Option<PathBuf> {
+pub(crate) fn win_born(root: &Path) -> Option<PathBuf> {
     let local_drive_path = |raw: &str| -> Option<PathBuf> {
         let trimmed = raw.trim();
         let bytes = trimmed.as_bytes();

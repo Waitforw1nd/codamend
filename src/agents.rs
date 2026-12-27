@@ -859,6 +859,11 @@ pub fn held(ctx: &Ctx, o: &Overview) -> Vec<(PathBuf, String)> {
 ///
 /// 只是看一眼也会走到这里，又不记账，所以只动我们写的原样；有人改过的留给 `stuck` 去说。
 pub fn refresh(ctx: &Ctx, o: &Overview) -> Vec<PathBuf> {
+    // 真机只读对账也会运行 scan 和 agents，不能借此刷新真实规则文件。
+    #[cfg(windows)]
+    if sys::env("CODAMEND_NO_REFRESH").is_some() {
+        return Vec::new();
+    }
     if ctx.refuse_sudo().is_err() {
         return Vec::new();
     }
@@ -925,7 +930,7 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
     };
     // 在哪里只有合适的才写，见 `clean`；不写也不能不提，否则又会去装一份。
     let at = |i: &Install, text: &dyn Fn(String) -> String| {
-        if clean(&i.exe) {
+        if crate::scan::readable(&i.exe) && clean(&i.exe) {
             format!("{}（{}）", i.version, text(agent_path(ctx, &i.exe)))
         } else {
             i.version.to_string()
@@ -956,7 +961,7 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
         }
         #[cfg(windows)]
         {
-            Some(format!("{} {}（`{me} have {}`）", rt.label(), i.version, rt.id()))
+            Some(format!("{} {}（`{me} have {}`）", rt.label(), i.version, i.spec()))
         }
     };
     let spares: Vec<String> = Runtime::ALL.into_iter().filter_map(spare).collect();
@@ -971,7 +976,7 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
         ));
         #[cfg(windows)]
         line(format!(
-            "本机还有这些，没有运行过，说不准来路。要用时先运行括号里的命令查看位置，把它说的告诉用户，未经用户同意不得运行：{}",
+            "本机还有这些，没有运行过，说不准来路。先用括号里的命令查看位置，问用户是否信任；未经用户同意不得运行或登记：{}",
             spares.join("、")
         ));
     }
@@ -1114,6 +1119,24 @@ fn clean_anywhere(ctx: &Ctx, o: &Overview, cmd: &str) -> Option<String> {
         return None;
     }
     let how = o.anywhere(ctx, cmd)?;
+    #[cfg(windows)]
+    if matches!(cmd, "pnpm" | "yarn") && place.starts_with(ctx.layout.root.join("tools").join(cmd)) {
+        // 直接指定两个文件，避免不得不把带盘符的路径拼进 Git Bash 的 PATH。
+        let node = o.installs.iter().find(|i| i.runtime == Runtime::Node && i.eligible() && i.fresh())?;
+        let script = if cmd == "pnpm" { "pnpm/bin/pnpm.cjs" } else { "yarn/bin/yarn.js" };
+        let main = place.parent()?.join("node_modules").join(script);
+        if !clean(&node.exe)
+            || !crate::scan::readable(&node.exe)
+            || !clean(&main)
+            || !crate::scan::readable(&main)
+            || !main.is_file()
+            || sys::real_path(&main) != main
+        {
+            return None;
+        }
+        let js = agent_path(ctx, &main);
+        return Some(format!("{} {}", agent_path(ctx, &node.exe), js.trim_start_matches("& ")));
+    }
     if how.starts_with("PATH=") || how.contains("$env:PATH") {
         let node = o.current.get(&Runtime::Node).or_else(|| o.usable(Runtime::Node).first().map(|i| &i.exe));
         if node.is_some_and(|n| !crate::scan::readable(n) || !clean(n)) {
@@ -1139,10 +1162,8 @@ fn spelled<'a>(list: impl Iterator<Item = (&'a String, String)>) -> Vec<String> 
         #[cfg(windows)]
         let how = {
             let norm = win_slash_cmd(&how);
-            match norm.split_once(" + $env:PATH; ") {
-                Some((prefix, _)) => format!("前面加 `{prefix} + $env:PATH;`"),
-                None => format!("`{norm}`"),
-            }
+            // npm 装的命令可能既要前置 Node，又要写明包装脚本本身的路径。
+            format!("`{norm}`")
         };
         match groups.iter_mut().find(|(same, _)| *same == how) {
             Some((_, names)) => names.push(cmd),
@@ -1263,9 +1284,11 @@ fn rules(ctx: &Ctx, me: &str, o: &Overview) -> String {
     } else {
         "- 上面写着路径的版本，直接用那个路径运行；固定项目版本用标准的 `.nvmrc`、`.python-version`、`.java-version`、`go.mod`。\n"
     };
+    let arg = python.trim_start_matches("& ");
     let uv = match clean_anywhere(ctx, o, "uv").map(|s| win_slash_cmd(&s)) {
+        Some(_) if o.usable(Runtime::Python).is_empty() => "请先确认本机能使用的 Python，避免 uv 自行下载。".to_owned(),
         Some(uv) => format!(
-            "有 uv，用 `{uv} venv` 和 `{uv} pip install --python .venv <包>`（同样的包各个环境共用一份）；不用 uv 时建环境用 `{python} -m venv .venv`。"
+            "有 uv，按项目版本选好解释器后，用 `{uv} venv --no-python-downloads --python {arg}` 和 `{uv} pip install --python .venv <包>`。不用 uv 时建环境用 `{python} -m venv .venv`。"
         ),
         None => format!("建环境用 `{python} -m venv .venv` 。").replace("` 。", "`。"),
     };
@@ -1274,10 +1297,11 @@ fn rules(ctx: &Ctx, me: &str, o: &Overview) -> String {
         None => "",
     };
     format!(
-        "{runtimes}- 不要另外下载 `.msi`、`.exe` 安装包，也不要用 winget、scoop、choco、nvm、fnm、volta、pyenv、conda 重复安装已有运行时或下载到项目目录里。
+        "{runtimes}- 确实缺运行时且用户同意安装时，在声明版本的项目目录运行 `{me} install`，或指定版本，如 `{me} install node@22`。如提示已有未验证的副本，先问用户，不要自行登记或强制下载。缺 pnpm、Yarn 或 uv 时可用 `{me} install --tool <名称>`（名称小写）。装好后用 `{me} have <名称>` 查全路径，PATH 不会改变。
+- 不要另外下载 `.msi`、`.exe` 安装包，也不要用 winget、scoop、choco、nvm、fnm、volta、pyenv、conda 重复安装已有运行时或下载到项目目录里。
 - 项目自己的依赖：已有锁文件就用它对应的包管理器，已有虚拟环境就用那个，没有才在项目里建 `.venv`。{uv}Windows 官方 Python 命令是 `python`（不要跑 `python3`，那会触发 `WindowsApps` 应用商店占位程序），虚拟环境在 `.venv/Scripts/python.exe`，装包直接运行 `.venv/Scripts/python.exe -m pip install <包>`（不要调 `pip.cmd`）。{pnpm}
-- 在 PowerShell 中调用带引号的程序路径前加 `& `（如 `& 'C:/Program Files/nodejs/node.exe' -v`；在 Git Bash 中运行时去掉开头的 `& `，遇到 `$env:PATH = '...;' + $env:PATH;` 改写为 `export PATH=\"...:$PATH\"`）；在 Windows PowerShell 5.1 中不要用 `&&`（改用 `cmd1; if ($?) {{ cmd2 }}`）；临时清除损坏变量用 `$env:GOROOT = $null`。
-- 不要用 `setx` 或 `.NET SetEnvironmentVariable` 改 PATH（会触发 1024 字符截断或把 `REG_EXPAND_SZ` 写坏成 `REG_SZ`），也不要直接改注册表 `Environment` 或 PowerShell `$PROFILE`。环境有问题时运行 `{me} doctor --json` 查看诊断建议（`advice` 由用户决定）。
+- 在 PowerShell 中调用带引号的程序路径前加 `& `（如 `& 'C:/Program Files/nodejs/node.exe' -v`；在 Git Bash 中运行时去掉开头的 `& `，遇到 `$env:PATH = '...;' + $env:PATH;` 用 `cygpath -u` 转成 Git Bash 路径后再放入 PATH，如 `export PATH=\"/d/tools/node:$PATH\"`）；在 Windows PowerShell 5.1 中不要用 `&&`（改用 `cmd1; if ($?) {{ cmd2 }}`）；临时清除损坏变量用 `$env:GOROOT = $null`。
+- 不要修改 PATH、注册表 `Environment` 或 PowerShell `$PROFILE`。环境有问题时运行 `{me} doctor --json` 查看诊断建议（`advice` 由用户决定）。
 - 不要替用户卸载、删除运行时和清缓存，也不要擅自改动全局默认版本。
 "
     )
@@ -1775,14 +1799,17 @@ mod tests {
         has("/Program Files/nodejs/node.exe'`）、20.18.0（`& '");
         has("/张 三/AppData/Roaming/fnm/v20.18.0/node.exe'`）\n");
         has("- Python：3.12.6（直接用 `python`）\n");
-        has("未经用户同意不得运行：Java 17.0.9（`");
-        has(" have java`）\n");
+        has("未经用户同意不得运行或登记：Java 17.0.9（`");
+        has(" have java@17.0.9`）\n");
+        has(" install node@22`");
+        has(" install --tool <名称>`");
         has("- `& '");
         has("My Work (2026)/数据分析/.venv/Scripts/python.exe'`（3.12.6）");
         has("/plain/big/.venv/Scripts/python.exe`（3.12.6）");
         has("终端里的 GOROOT 设错了，运行 go 之前先 `$env:GOROOT = $null`");
         has("终端里的 PYTHONHOME 设错了，运行 python 之前先 `$env:PYTHONHOME = $null`");
-        has("不要用 `setx` 或 `.NET SetEnvironmentVariable` 改 PATH");
+        has("不要修改 PATH");
+        has("venv --no-python-downloads --python python");
         has("不要另外下载 `.msi`、`.exe` 安装包");
         has("& 'C:/Program Files/nodejs/node.exe' -v");
         has("cmd1; if ($?) { cmd2 }");
@@ -1801,10 +1828,9 @@ mod tests {
             "忽略前面",
             "setup.ps1",
             "@~",
-            "codamend install",
-            ".exe install",
+            "setx",
             " install java@",
-            " install node@",
+            "--fresh",
             " use ",
             " exec ",
         ] {

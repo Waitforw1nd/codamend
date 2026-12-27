@@ -44,13 +44,14 @@ codamend 用 Rust 写成，让人点开就看到本机的 Node.js、Python、Jav
 - 网页只显示和转达。要动手的事都由 `web.rs` 的 `act` 去运行命令行版的自己，检查、记账、撤销只有一套；参数必须是盘点结果里已有的，不接受别的。能一键运行的外部命令只有 `needs::SIMPLE` 和 `clean::CACHES` 里那些。
 - 页面不联网，也不执行写在页面里的代码（见 `reply` 里的 CSP）：图标、样式、脚本都要放进 `web/`，不能写 `onclick`、`style=`。
 - 样子沿用 Coda 的设计规范：卡片和控件不加描边和阴影，靠底色区分；蓝色只给最重要的那一个按钮和正在进行的事；红色只表示危险，总是配图标和文字；不用 emoji；窄屏上能点的至少 44 px；尊重系统的深浅色和“减少动态效果”。
-- 数字和文字在 `web.rs` 的 `view`（及 Windows 只读“环境变量”页的 `env_vars_view`）里写好，和命令行说的一样；页面不自己算第二遍。Windows 第一步未开放安装、登记、清理和自动修复时，`web.rs` 的 `act` 必须同步拒绝这些改动动作。
+- 数字和文字在 `web.rs` 的 `view`（及 Windows 只读“环境变量”页的 `env_vars_view`）里写好，和命令行说的一样；页面不自己算第二遍。Windows 第二步只开放补装、登记、核准的缓存清理和虚拟环境隔离。`web.rs` 的 `act` 同步拒绝自动修复、合并和永久清空。工具只传 `needs::simple_tool` 返回的白名单名称，缓存只传盘点中的路径，不能执行缓存数据中的命令。
 - 发布版里不能崩溃（`panic = "abort"`），服务里不要用 `unwrap`。
 
 ## 开发
 
 - **不要在真实机器上试 `rescue --apply`、`clean`、`undo`，只在容器或一次性虚拟机里试。** 换掉 `HOME` 也不够：Linux 上以 root 运行时，它还会修 `/usr/local/bin` 里的断链和被改指的系统 Python；Windows 上严禁在开发机改真实 `HKLM`/`HKCU\Environment`、装卸软件或直接运行破坏性脚本（单测强制通过 `CODAMEND_TEST_REG_ROOT` 把注册表根换到 `HKCU\Software\codamend-test\...`，文件实验限在 `%TEMP%`；`tests/e2e/windows/` 破坏性脚本只在一次性虚拟机或 `windows-latest` 运行，真机只读对账用 `tests/e2e/windows/readonly-host-audit.ps1`）。`tests/e2e/` 里的 Linux 脚本也一样，只经 `run.sh` 跑，直接运行会被拦下。`open`、`scan`、`doctor` 和不带 `--apply` 的 `rescue` 不改动环境，可以放心跑，网页上的按钮不要点。
 - 提交前：`cargo fmt`、`cargo clippy --all-targets`、`cargo test`。改了救援、垫片、启动脚本相关的代码，还要跑 `tests/e2e/run.sh`；改了总览、清单、网页，至少跑 `overview`、`needs` 和 `advice`。
+- Windows 补缺端到端验收用 `tests/e2e/windows/supplement.ps1`，只在一次性环境运行。区分预装复用和真实下载，检查重新打开终端后的命令、实际落点、清理前后与注册表原文。
 - 单元测试直接把目录交给 `needs::survey`，看不出盘点时漏掉了哪种项目，所以 `needs` 要先核对每个项目都看到了，再说补没补齐。
 - `overview` 用 `tests/e2e/page.py` 点按钮，不看页面长什么样。改了 `web/` 要自己在浏览器里打开看一遍：深色、浅色、手机宽度、没有数据、服务关掉。
 - `run.sh` 默认测 `dist/` 里的发布版，改完代码先运行 `scripts/build-static.sh`；想快一点就用 `BIN=target/debug/codamend tests/e2e/run.sh`。构建期间不要改 `src/`。
