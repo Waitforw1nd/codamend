@@ -1198,7 +1198,7 @@ fn win_born(root: &Path) -> Option<PathBuf> {
 mod win_fs {
     use std::{
         collections::HashSet,
-        ffi::{OsStr, OsString},
+        ffi::{OsStr, OsString, c_void},
         os::windows::ffi::{OsStrExt, OsStringExt},
         path::{Path, PathBuf},
         ptr::{null, null_mut},
@@ -1207,9 +1207,9 @@ mod win_fs {
 
     use crate::{sys, walk};
 
-    type Handle = isize;
+    type Handle = *mut c_void;
 
-    const INVALID_HANDLE_VALUE: Handle = -1;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
     const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
     const OPEN_EXISTING: u32 = 3;
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
@@ -1224,19 +1224,19 @@ mod win_fs {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 
-    const FILE_STANDARD_INFO_CLASS: i32 = 1;
-    const FILE_ID_INFO_CLASS: i32 = 18;
-    const FILE_ID_EXTD_DIR_INFO_CLASS: i32 = 19;
-    const FILE_ID_EXTD_DIR_RESTART_INFO_CLASS: i32 = 20;
+    const FILE_STANDARD_INFO_CLASS: u32 = 1;
+    const FILE_ID_INFO_CLASS: u32 = 18;
+    const FILE_ID_EXTD_DIR_INFO_CLASS: u32 = 19;
+    const FILE_ID_EXTD_DIR_RESTART_INFO_CLASS: u32 = 20;
 
     const FIND_EX_INFO_BASIC: i32 = 1;
     const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
     const FIND_FIRST_EX_LARGE_FETCH: u32 = 0x0000_0002;
 
-    const SE_FILE_OBJECT: i32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
-    const TOKEN_USER_CLASS: i32 = 1;
-    const TOKEN_OWNER_CLASS: i32 = 4;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_OWNER_CLASS: u32 = 4;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -1301,13 +1301,13 @@ mod win_fs {
 
     #[repr(C)]
     struct SidAndAttributes {
-        sid: *mut u8,
+        sid: *mut c_void,
         attributes: u32,
     }
 
     #[repr(C)]
     struct TokenOwner {
-        owner: *mut u8,
+        owner: *mut c_void,
     }
 
     #[derive(Copy, Clone)]
@@ -1319,47 +1319,47 @@ mod win_fs {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CloseHandle(h: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
         fn CreateFileW(
             name: *const u16,
             access: u32,
             share: u32,
-            sa: *const u8,
+            sa: *const c_void,
             disp: u32,
             flags: u32,
             template: Handle,
         ) -> Handle;
-        fn GetFileInformationByHandleEx(h: Handle, class: i32, buf: *mut u8, size: u32) -> i32;
+        fn GetFileInformationByHandleEx(file: Handle, class: u32, buf: *mut c_void, size: u32) -> i32;
         fn FindFirstFileExW(
             name: *const u16,
             info_level: i32,
-            find_data: *mut Win32FindDataW,
+            find_data: *mut c_void,
             search_op: i32,
-            filter: *const u8,
+            filter: *const c_void,
             flags: u32,
         ) -> Handle;
-        fn FindNextFileW(h: Handle, find_data: *mut Win32FindDataW) -> i32;
+        fn FindNextFileW(h: Handle, find_data: *mut c_void) -> i32;
         fn FindClose(h: Handle) -> i32;
         fn GetCurrentProcess() -> Handle;
-        fn LocalFree(hmem: *mut u8) -> *mut u8;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-        fn GetTokenInformation(token: Handle, class: i32, info: *mut u8, info_len: u32, ret_len: *mut u32) -> i32;
+        fn GetTokenInformation(token: Handle, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
         fn GetSecurityInfo(
             handle: Handle,
-            object_type: i32,
-            security_info: u32,
-            owner: *mut *mut u8,
-            group: *mut *mut u8,
-            dacl: *mut *mut u8,
-            sacl: *mut *mut u8,
-            security_descriptor: *mut *mut u8,
+            obj_type: u32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            sd: *mut *mut c_void,
         ) -> u32;
-        fn EqualSid(sid1: *mut u8, sid2: *mut u8) -> i32;
-        fn IsValidSid(sid: *mut u8) -> i32;
+        fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        fn IsValidSid(sid: *mut c_void) -> i32;
     }
 
     /// 转换为带 `\\?\` 前缀的扩展长度宽字符路径，突破 260 字符 `MAX_PATH` 限制。
@@ -1425,10 +1425,10 @@ mod win_fs {
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                0,
+                null_mut(),
             )
         };
-        if h == INVALID_HANDLE_VALUE {
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
             return None;
         }
         let mut sinfo = FileStandardInfo::default();
@@ -1436,7 +1436,7 @@ mod win_fs {
             GetFileInformationByHandleEx(
                 h,
                 FILE_STANDARD_INFO_CLASS,
-                (&raw mut sinfo).cast::<u8>(),
+                (&raw mut sinfo).cast::<c_void>(),
                 size_of::<FileStandardInfo>() as u32,
             )
         };
@@ -1447,7 +1447,7 @@ mod win_fs {
                 GetFileInformationByHandleEx(
                     h,
                     FILE_ID_INFO_CLASS,
-                    (&raw mut id_info).cast::<u8>(),
+                    (&raw mut id_info).cast::<c_void>(),
                     size_of::<FileIdInfo>() as u32,
                 )
             };
@@ -1502,16 +1502,16 @@ mod win_fs {
                 null(),
                 OPEN_EXISTING,
                 open_flags,
-                0,
+                null_mut(),
             )
         };
-        if hd != INVALID_HANDLE_VALUE {
+        if !hd.is_null() && hd != INVALID_HANDLE_VALUE {
             let mut vol_info = FileIdInfo::default();
             let vol = unsafe {
                 if GetFileInformationByHandleEx(
                     hd,
                     FILE_ID_INFO_CLASS,
-                    (&raw mut vol_info).cast::<u8>(),
+                    (&raw mut vol_info).cast::<c_void>(),
                     size_of::<FileIdInfo>() as u32,
                 ) != 0
                 {
@@ -1527,7 +1527,9 @@ mod win_fs {
             let head_size = size_of::<FileIdExtdDirInfoHead>();
 
             loop {
-                let ok = unsafe { GetFileInformationByHandleEx(hd, class, buf.0.as_mut_ptr(), buf.0.len() as u32) };
+                let ok = unsafe {
+                    GetFileInformationByHandleEx(hd, class, buf.0.as_mut_ptr().cast::<c_void>(), buf.0.len() as u32)
+                };
                 if ok == 0 {
                     break;
                 }
@@ -1590,13 +1592,13 @@ mod win_fs {
             FindFirstFileExW(
                 wpat.as_ptr(),
                 FIND_EX_INFO_BASIC,
-                &raw mut fdata,
+                (&raw mut fdata).cast::<c_void>(),
                 FIND_EX_SEARCH_NAME_MATCH,
                 null(),
                 FIND_FIRST_EX_LARGE_FETCH,
             )
         };
-        if fh == INVALID_HANDLE_VALUE {
+        if fh.is_null() || fh == INVALID_HANDLE_VALUE {
             return;
         }
         loop {
@@ -1617,7 +1619,7 @@ mod win_fs {
                     files.push(RawFileItem { name, alloc_bytes: eof, eof_bytes: eof, folded_id: None });
                 }
             }
-            if unsafe { FindNextFileW(fh, &raw mut fdata) } == 0 {
+            if unsafe { FindNextFileW(fh, (&raw mut fdata).cast::<c_void>()) } == 0 {
                 break;
             }
         }
@@ -1799,14 +1801,14 @@ mod win_fs {
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                0,
+                null_mut(),
             )
         };
-        if hd == INVALID_HANDLE_VALUE {
+        if hd.is_null() || hd == INVALID_HANDLE_VALUE {
             return false;
         }
-        let mut file_owner: *mut u8 = null_mut();
-        let mut sd: *mut u8 = null_mut();
+        let mut file_owner: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
         let status = unsafe {
             GetSecurityInfo(
                 hd,
@@ -1832,10 +1834,8 @@ mod win_fs {
         }
 
         let matched = current_process_sids().into_iter().any(|my_sid| unsafe {
-            !my_sid.is_empty()
-                && IsValidSid(file_owner) != 0
-                && IsValidSid(my_sid.as_ptr().cast_mut()) != 0
-                && EqualSid(file_owner, my_sid.as_ptr().cast_mut()) != 0
+            let sid = my_sid.as_ptr().cast_mut().cast::<c_void>();
+            !my_sid.is_empty() && IsValidSid(file_owner) != 0 && IsValidSid(sid) != 0 && EqualSid(file_owner, sid) != 0
         });
         unsafe {
             LocalFree(sd);
@@ -1844,7 +1844,7 @@ mod win_fs {
     }
 
     fn current_process_sids() -> Vec<Vec<u8>> {
-        let mut token: Handle = 0;
+        let mut token: Handle = null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
             return Vec::new();
         }
@@ -1858,7 +1858,9 @@ mod win_fs {
                 continue;
             }
             let mut buf = vec![0u8; needed as usize];
-            let ok = unsafe { GetTokenInformation(token, class, buf.as_mut_ptr(), needed, &raw mut needed) };
+            let ok = unsafe {
+                GetTokenInformation(token, class, buf.as_mut_ptr().cast::<c_void>(), needed, &raw mut needed)
+            };
             if ok == 0 {
                 continue;
             }
@@ -1871,9 +1873,10 @@ mod win_fs {
             };
             if !sid_ptr.is_null() && unsafe { IsValidSid(sid_ptr) } != 0 {
                 // SID 结构第 1 字节为 SubAuthorityCount，总字节数 = 8 + 4 * count。
-                let sub_count = unsafe { *sid_ptr.add(1) } as usize;
+                let byte_ptr = sid_ptr.cast::<u8>();
+                let sub_count = unsafe { *byte_ptr.add(1) } as usize;
                 let sid_len = 8 + 4 * sub_count;
-                let raw = unsafe { std::slice::from_raw_parts(sid_ptr, sid_len) }.to_vec();
+                let raw = unsafe { std::slice::from_raw_parts(byte_ptr, sid_len) }.to_vec();
                 sids.push(raw);
             }
         }
@@ -2629,6 +2632,8 @@ mod tests {
         assert_eq!(weigh(&nm).own, weight.own);
         assert_eq!(weigh(&nm).shared.len(), 2);
 
+        let _ = fs::remove_dir(&junc_loop);
+        let _ = fs::remove_dir(&junc_pkg);
         fs::remove_dir_all(dir).unwrap();
     }
 }

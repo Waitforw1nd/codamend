@@ -1133,8 +1133,13 @@ fn win_node_prefix_writable(home: &Path, env: &Vars, node: &Install) -> bool {
 
 #[cfg(windows)]
 fn win_dir_writable(dir: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    const INVALID_HANDLE_VALUE: isize = -1;
+    use std::{
+        ffi::c_void,
+        os::windows::ffi::OsStrExt,
+        ptr::{null, null_mut},
+    };
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
     const FILE_ADD_FILE: u32 = 0x0002;
     const FILE_ADD_SUBDIRECTORY: u32 = 0x0004;
     const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
@@ -1146,12 +1151,12 @@ fn win_dir_writable(dir: &Path) -> bool {
             name: *const u16,
             access: u32,
             share: u32,
-            sa: *const u8,
+            sa: *const c_void,
             disp: u32,
             flags: u32,
-            template: isize,
-        ) -> isize;
-        fn CloseHandle(h: isize) -> i32;
+            template: Handle,
+        ) -> Handle;
+        fn CloseHandle(h: Handle) -> i32;
     }
     let Some(existing) = dir.ancestors().find(|a| a.is_dir()) else { return false };
     let mut wide: Vec<u16> = existing.as_os_str().encode_wide().collect();
@@ -1161,13 +1166,13 @@ fn win_dir_writable(dir: &Path) -> bool {
             wide.as_ptr(),
             FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
             FILE_SHARE_ALL,
-            std::ptr::null(),
+            null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
-            0,
+            null_mut(),
         )
     };
-    if h == INVALID_HANDLE_VALUE {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
         return false;
     }
     unsafe {
@@ -1491,6 +1496,7 @@ mod tests {
         )])];
         assert!(npm_open(&ctx, &facts));
 
+        let _ = fs::remove_dir(&multishell);
         fs::remove_dir_all(home).unwrap();
     }
 
