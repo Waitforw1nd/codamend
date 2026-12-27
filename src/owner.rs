@@ -2077,8 +2077,14 @@ pub fn app_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// 是不是某个应用自己的地盘。项目里的隐藏目录还是项目的，不算；别的用户家里的也一样看待。
+/// Windows 的 `%TEMP%` 物理上位于 `AppData\Local\Temp`，归临时目录（`is_temp`），不算应用私有数据目录。
 pub fn in_app_data(path: &Path, apps: &[PathBuf]) -> bool {
+    #[cfg(unix)]
     if apps.iter().any(|dir| path.starts_with(dir)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if apps.iter().any(|dir| win_in_app_dir(path, dir)) {
         return true;
     }
     let unix_other = path.strip_prefix("/home").ok().and_then(|p| p.components().nth(1)).map(|c| c.as_os_str());
@@ -2088,22 +2094,49 @@ pub fn in_app_data(path: &Path, apps: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
         let norm = path.display().to_string().replace('\\', "/");
-        if norm.as_bytes().get(1) == Some(&b':')
-            && let Some(rest) = norm[2..].trim_start_matches('/').strip_prefix("Users/").or_else(|| {
-                let sub = norm[2..].trim_start_matches('/');
-                (sub.len() >= 6 && sub[..6].eq_ignore_ascii_case("users/")).then(|| &sub[6..])
-            })
-        {
-            let mut parts = rest.split('/');
-            let _user = parts.next();
-            if let Some(second) = parts.next()
-                && (is_hidden(Path::new(second)) || second.eq_ignore_ascii_case("appdata"))
-            {
-                return true;
+        if norm.as_bytes().get(1) == Some(&b':') {
+            let sub = norm[2..].trim_start_matches('/');
+            if sub.len() >= 6 && sub[..6].eq_ignore_ascii_case("users/") {
+                let mut parts = sub[6..].split('/').filter(|s| !s.is_empty());
+                let _user = parts.next();
+                if let Some(second) = parts.next() {
+                    if is_hidden(Path::new(second)) {
+                        return true;
+                    }
+                    if second.eq_ignore_ascii_case("appdata") {
+                        let is_local_temp = parts.next().is_some_and(|third| third.eq_ignore_ascii_case("local"))
+                            && parts.next().is_some_and(|fourth| fourth.eq_ignore_ascii_case("temp"));
+                        if !is_local_temp {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
     false
+}
+
+#[cfg(windows)]
+fn win_in_app_dir(path: &Path, dir: &Path) -> bool {
+    let p_norm = path.display().to_string().replace('\\', "/");
+    let d_norm = dir.display().to_string().replace('\\', "/");
+    let p_trim = p_norm.trim_end_matches('/');
+    let d_trim = d_norm.trim_end_matches('/');
+    if d_trim.is_empty() || p_trim.len() < d_trim.len() || !p_trim[..d_trim.len()].eq_ignore_ascii_case(d_trim) {
+        return false;
+    }
+    let tail = &p_trim[d_trim.len()..];
+    if !tail.is_empty() && !tail.starts_with('/') {
+        return false;
+    }
+    if d_trim.to_ascii_lowercase().ends_with("/appdata/local") {
+        let first_rel = tail.trim_start_matches('/').split('/').next().unwrap_or_default();
+        if first_rel.eq_ignore_ascii_case("temp") {
+            return false;
+        }
+    }
+    true
 }
 
 fn find_matching_installer<'a>(installers: &'a [InstallerEntry], norm_root: &str) -> Option<&'a InstallerEntry> {
@@ -5415,6 +5448,40 @@ mod tests {
         };
         let p = Path::new(&probe_dir);
         assert!(installed(p), "子进程中设置了 RUNNER_TOOL_CACHE 时 owner::installed 应当返回 true");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_app_data_excludes_appdata_local_temp_while_keeping_real_app_dirs() {
+        // 1. 常规家目录下的 `apps`：`AppData\Local\Temp\...` 必为 `false`，同级 `AppData\Local\pipx\...` 为 `true`
+        let real_like_apps =
+            vec![PathBuf::from(r"C:\Users\Alice\AppData\Local"), PathBuf::from(r"C:\Users\Alice\AppData\Roaming")];
+        assert!(!in_app_data(Path::new(r"C:\Users\Alice\AppData\Local\Temp\codamend-run\.venv"), &real_like_apps));
+        assert!(!in_app_data(Path::new(r"c:\users\alice\appdata\local\TEMP\venv"), &real_like_apps));
+        assert!(in_app_data(Path::new(r"c:\users\alice\appdata\local\pipx\venvs\black"), &real_like_apps));
+
+        // 2. 测试 `home` 自身建在 `%TEMP%\codamend-xxx` 下时：
+        //    `<test_home>\work\proj\.venv` 与 `<test_home>\AppData\Local\Temp\...` 均为 `false`，
+        //    而 `<test_home>\AppData\Local\pipx\...` 相对 `<test_home>\AppData\Local` 首段为 `pipx`，仍为 `true`！
+        let test_home = sys::real_path(&sys::temp_dir("win-appdata"));
+        fs::create_dir_all(test_home.join(r"AppData\Local\pipx\venvs\ruff")).unwrap();
+        fs::create_dir_all(test_home.join(r"AppData\Roaming\uv\tools")).unwrap();
+        let test_apps = app_dirs(&test_home);
+        assert!(!in_app_data(&test_home.join(r"work\proj\.venv"), &test_apps));
+        assert!(!in_app_data(&test_home.join(r"AppData\Local\Temp\scratch\.venv"), &test_apps));
+        assert!(in_app_data(&test_home.join(r"AppData\Local\pipx\venvs\ruff"), &test_apps));
+        assert!(in_app_data(&test_home.join(r"appdata\local\pipx\venvs\ruff"), &test_apps));
+        assert!(in_app_data(&test_home.join(r"AppData\Roaming\uv\tools"), &test_apps));
+
+        // 3. `Users/<user>/AppData/...` 分支（无 `apps` 命中，如其他账户路径）：
+        //    `Users\Bob\AppData\Local\Temp\...` 为 `false`，`Users\Bob\AppData\Local\uv\...` 与 `Users\Bob\AppData\Roaming\...` 为 `true`
+        assert!(!in_app_data(Path::new(r"C:\Users\Bob\AppData\Local\Temp\some-venv"), &[]));
+        assert!(!in_app_data(Path::new(r"C:\USERS\BOB\APPDATA\LOCAL\TEMP\some-venv"), &[]));
+        assert!(in_app_data(Path::new(r"C:\Users\Bob\AppData\Local\uv\tools\ruff"), &[]));
+        assert!(in_app_data(Path::new(r"C:\Users\Bob\AppData\Roaming\Python\Python312"), &[]));
+        assert!(in_app_data(Path::new(r"C:\Users\Bob\.claude\venv"), &[]));
+
+        win_test_helpers::cleanup_test_tree(&test_home);
     }
 
     #[cfg(unix)]
