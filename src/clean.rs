@@ -502,8 +502,11 @@ pub struct Cache {
     pub dir: PathBuf,
     pub name: String,
     pub fix: String,
-    /// `fix` 是可以照抄的命令，不是一句说明。
+    /// 可以由网页/命令行一键执行清理（Windows 第一步只读版恒为 `false`）。
     pub safe: bool,
+    /// `fix` 是可以原样复制执行的清理命令（而非“先别清空”或 `Purge::Ask` 这类文字提示）。
+    #[serde(default)]
+    pub copyable: bool,
     pub size: u64,
 }
 
@@ -535,7 +538,7 @@ pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<
             (None, Err(why)) => (why, false),
         };
         // 项目里还链接着的文件，清掉缓存也腾不出地方。
-        Some(Cache { name: (*name).into(), fix, safe, size: pkgs::weigh(&real).own, dir })
+        Some(Cache { name: (*name).into(), fix, safe, copyable: safe, size: pkgs::weigh(&real).own, dir })
     };
     let mut out: Vec<Cache> = CACHES.iter().filter_map(cache).filter(|c| c.size > 50 << 20).collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.size));
@@ -664,11 +667,12 @@ pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<
         }
         let user = used.by.iter().find(|(exe, _)| starts_with_ci(exe, &dir) || starts_with_ci(exe, &real));
         let is_link = sys::is_junction(&dir) || fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink());
-        let fix = match user {
-            Some((_, who)) => format!("先别清空：{} 正在用里面的程序", who.join("、")),
-            None => win_purge_hint(&dir, &how, is_link, env, call),
+        let (fix, copyable) = match (user, win_purge_hint(&dir, &how, is_link, env, call)) {
+            (Some((_, who)), _) => (format!("先别清空：{} 正在用里面的程序", who.join("、")), false),
+            (None, Ok(cmd)) => (cmd, true),
+            (None, Err(why)) => (why, false),
         };
-        out.push(Cache { dir, name: name.into(), fix, safe: false, size });
+        out.push(Cache { dir, name: name.into(), fix, safe: false, copyable, size });
     }
     out.sort_by_key(|c| std::cmp::Reverse(c.size));
     out
@@ -688,7 +692,13 @@ impl Purge {
 }
 
 #[cfg(windows)]
-fn win_purge_hint(dir: &Path, how: &Purge, is_link: bool, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> String {
+fn win_purge_hint(
+    dir: &Path,
+    how: &Purge,
+    is_link: bool,
+    env: &Vars,
+    call: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<String, String> {
     let abs = dir.display().to_string().replace('/', r"\");
     let verbatim = if abs.starts_with(r"\\?\") { abs.clone() } else { format!(r"\\?\{abs}") };
     let esc = verbatim.replace('\'', "''");
@@ -704,20 +714,20 @@ fn win_purge_hint(dir: &Path, how: &Purge, is_link: bool, env: &Vars, call: &dyn
         Some(format!("{} {rest}", call(tool)?))
     };
     match how {
-        Purge::Remove | Purge::Unlock => remove,
-        Purge::Tool(cmd, moved) => by(cmd).filter(|_| win_env_ci(env, moved).is_none()).unwrap_or(remove),
+        Purge::Remove | Purge::Unlock => Ok(remove),
+        Purge::Tool(cmd, moved) => Ok(by(cmd).filter(|_| win_env_ci(env, moved).is_none()).unwrap_or(remove)),
         Purge::Linked(cmd) => match by(cmd) {
             Some(spelled) if cmd.starts_with("pnpm ") && abs.as_bytes().get(1) == Some(&b':') => {
                 let drive_root = &abs[..3];
-                format!("Set-Location -LiteralPath '{drive_root}'; if ($?) {{ {spelled} }}")
+                Ok(format!("Set-Location -LiteralPath '{drive_root}'; if ($?) {{ {spelled} }}"))
             }
-            Some(spelled) => spelled,
+            Some(spelled) => Ok(spelled),
             None => {
                 let tool = cmd.split(' ').next().unwrap_or_default();
-                format!("找不到 {tool} 了。已经装好的包可能还链接着这里的文件，先确认没有人在用")
+                Err(format!("找不到 {tool} 了。已经装好的包可能还链接着这里的文件，先确认没有人在用"))
             }
         },
-        Purge::Ask(why) => (*why).to_owned(),
+        Purge::Ask(why) => Err((*why).to_owned()),
     }
 }
 
@@ -923,9 +933,11 @@ mod win_tests {
             1,
             "联接与 GOPATH 指向同一真实目录时必须按 real_path 去重: {names:?}"
         );
-        // 第一步严格只读，`safe` 均为 false；且正在被使用的 Go 模块缓存提示“先别清空”
+        // 第一步严格只读，`safe` 均为 false；纯命令 `copyable` 为 true，被占用的 Go 模块缓存提示“先别清空”且 `copyable` 为 false
         assert!(found.iter().all(|c| !c.safe), "Windows 第一步只读版本不应将缓存标为可一键删除");
+        assert!(found.iter().find(|c| c.name == "npm 下载缓存").unwrap().copyable);
         let go_item = found.iter().find(|c| c.name == "Go 模块缓存").unwrap();
+        assert!(!go_item.copyable, "被占用的缓存提示文字不应允许显示复制命令按钮");
         assert!(go_item.fix.contains("先别清空"), "活跃工具链所在的 Go 模块缓存必须受保护: {}", go_item.fix);
 
         let _ = fs::remove_dir(home.join("go"));

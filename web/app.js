@@ -731,7 +731,7 @@ function spacePage(d) {
       desc: [c.place, h("div", null, c.fix)],
       side: [
         h("span", { class: "amount" }, size(c.size)),
-        d.canClean ? c.safe && button("清理", "cache", { arg: c.dir, off: busy() }) : c.fix && button("复制命令", "copy", { arg: c.fix, lead: "copy", tip: c.fix }),
+        d.canClean ? c.safe && button("清理", "cache", { arg: c.dir, off: busy() }) : c.copyable && button("复制命令", "copy", { arg: c.fix, lead: "copy", tip: c.fix }),
       ],
       key: c.dir,
     });

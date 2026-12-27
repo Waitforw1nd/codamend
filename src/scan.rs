@@ -368,6 +368,7 @@ fn run_with_reg_root(ctx: &Ctx, opts: &Options, explicit_reg_root: Option<&crate
         path.chain(remote).chain(drives.into_iter().map(|d| (d, u16::MAX))).collect()
     };
 
+    let allow_temp = !opts.roots.is_empty();
     let candidates = Mutex::new(Vec::new());
     let venvs = Mutex::new(Vec::new());
     let projects = Mutex::new(Vec::new());
@@ -397,11 +398,11 @@ fn run_with_reg_root(ctx: &Ctx, opts: &Options, explicit_reg_root: Option<&crate
                     }
                 }
             }
-            if !in_bin && !venv && project && is_project(dir, &ctx.home) {
+            if !in_bin && project && is_project_with_temp(dir, &ctx.home, allow_temp) {
                 push(&projects, dir.to_owned());
             }
             if entries.iter().any(|e| e.kind == Kind::Dir && e.name.eq_ignore_ascii_case("node_modules"))
-                && is_project(dir, &ctx.home)
+                && is_project_with_temp(dir, &ctx.home, allow_temp)
             {
                 push(&modules, dir.to_owned());
             }
@@ -597,7 +598,7 @@ fn win_known_system_roots() -> Vec<(PathBuf, u16)> {
 
 /// 名字能原样写出来。以前用 GBK 解压出来的目录就不能；带换行、终端控制码、改变文字方向的字符的也不能：
 /// 目录名可能是别人起的，会混进清单里冒充别的内容。
-fn readable(path: &Path) -> bool {
+pub(crate) fn readable(path: &Path) -> bool {
     let odd = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     path.to_str().is_some_and(|text| !text.contains(odd))
 }
@@ -660,42 +661,126 @@ fn is_project(dir: &Path, home: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let cached = dir
-            .components()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|w| w[0].as_os_str().eq_ignore_ascii_case("pkg") && w[1].as_os_str().eq_ignore_ascii_case("mod"));
-        let norm = norm_win_key(dir);
-        let slashed = format!("{norm}/");
-        let is_win_temp =
-            ["/appdata/local/temp/", "/windows/temp/", "/downloads/", "/下载/"].iter().any(|m| slashed.contains(m));
-        let is_non_project_tree = [
-            "/resources/app/",
-            "/resources/default_app/",
-            "/npm-cache/",
-            "/_npx/",
-            "/codex-runtimes/",
-            "/codex-runtime/",
-            "/dsh-runtimes/",
-            "/language-servers/",
-            "/sandbox_runtime/",
-        ]
-        .iter()
-        .any(|m| slashed.contains(m));
-        let in_appdata = {
-            let appdata = format!("{}/appdata/", norm_win_key(home));
-            slashed.starts_with(&appdata)
-        };
-        !cached
-            && !is_system(dir)
-            && !in_appdata
-            && !is_non_project_tree
-            && !owner::is_hidden(dir)
-            && !owner::is_temp(dir)
-            && !is_win_temp
-            && !is_other_windows_user_dir(&norm, home)
-            && query_uid_of(dir) == Some(query_euid())
+        is_project_with_temp(dir, home, false)
     }
+}
+
+#[cfg(windows)]
+fn is_win_tool_or_cache_dot_dir(dir: &Path) -> bool {
+    const TOOL_DOT_DIRS: &[&str] = &[
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        ".env",
+        ".virtualenvs",
+        ".tox",
+        ".nox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".cache",
+        ".npm",
+        ".pnpm-store",
+        ".yarn",
+        ".bun",
+        ".cargo",
+        ".rustup",
+        ".gradle",
+        ".m2",
+        ".ivy2",
+        ".nuget",
+        ".conda",
+        ".pyenv",
+        ".nvm",
+        ".fnm",
+        ".volta",
+        ".mise",
+        ".asdf",
+        ".proto",
+        ".jabba",
+        ".sdkman",
+        ".jdks",
+        ".vscode",
+        ".vscode-server",
+        ".cursor",
+        ".cursor-server",
+        ".idea",
+        ".fleet",
+        ".zed",
+        ".claude",
+        ".codex",
+        ".gemini",
+        ".copilot",
+        ".qwen",
+        ".grok",
+        ".kimi-code",
+        ".qoder",
+        ".qoder-cn",
+        ".trae",
+        ".trae-cn",
+        ".kiro",
+        ".augment",
+        ".roo",
+        ".continue",
+        ".cline",
+        ".codeium",
+        ".codebuddy",
+        ".workbuddy",
+        ".factory",
+        ".config",
+        ".codamend",
+        ".trash",
+        ".repos",
+        ".build",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".parcel-cache",
+    ];
+    dir.iter()
+        .filter_map(|c| c.to_str())
+        .filter(|c| c.starts_with('.'))
+        .any(|c| TOOL_DOT_DIRS.iter().any(|skip| c.eq_ignore_ascii_case(skip)))
+}
+
+#[cfg(windows)]
+fn is_project_with_temp(dir: &Path, home: &Path, allow_temp: bool) -> bool {
+    let cached = dir
+        .components()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0].as_os_str().eq_ignore_ascii_case("pkg") && w[1].as_os_str().eq_ignore_ascii_case("mod"));
+    let norm = norm_win_key(dir);
+    let slashed = format!("{norm}/");
+    let is_win_temp = !allow_temp
+        && (owner::is_temp(dir) || ["/appdata/local/temp/", "/windows/temp/"].iter().any(|m| slashed.contains(m)));
+    let is_non_project_tree = [
+        "/resources/app/",
+        "/resources/default_app/",
+        "/npm-cache/",
+        "/_npx/",
+        "/codex-runtimes/",
+        "/codex-runtime/",
+        "/dsh-runtimes/",
+        "/language-servers/",
+        "/sandbox_runtime/",
+    ]
+    .iter()
+    .any(|m| slashed.contains(m));
+    let in_appdata = {
+        let appdata = format!("{}/appdata/", norm_win_key(home));
+        slashed.starts_with(&appdata) && !(allow_temp && slashed.starts_with(&format!("{appdata}local/temp/")))
+    };
+    !cached
+        && !is_system(dir)
+        && !in_appdata
+        && !is_non_project_tree
+        && !is_win_tool_or_cache_dot_dir(dir)
+        && !is_win_temp
+        && !is_other_windows_user_dir(&norm, home)
+        && query_uid_of(dir) == Some(query_euid())
 }
 
 #[cfg(windows)]
@@ -3468,6 +3553,34 @@ mod tests {
                 "任意目录下的 bun-node-* 跳板都不应作为运行时登记: {:?}",
                 scan.installs.iter().map(|i| &i.root).collect::<Vec<_>>()
             );
+
+            // 3. 验证 4 类易漏扫的用户项目：① 根目录同处建 venv（`python -m venv .`）；
+            //    ② 用户显式传入 `opts.roots` 扫描 `%TEMP%` 下的目录；③ 含 `downloads`/`下载` 子目录的项目；
+            //    ④ 自定义工作区点目录（如 `.xpeach\retrieval-lab\serena`）下的项目；同时 `.cargo`/`.vscode`/`.claude` 仍被排除。
+            let user_work = home.join("work");
+            let root_venv_proj = user_work.join("root_venv_app");
+            let dl_sub_proj = user_work.join("portal/downloads/web");
+            let dot_ws_proj = user_work.join(".xpeach/retrieval-lab/serena");
+            let tool_dot_noise = user_work.join(".vscode/extensions/ext1");
+            for d in [&root_venv_proj, &dl_sub_proj, &dot_ws_proj, &tool_dot_noise] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(root_venv_proj.join("pyproject.toml"), "[project]\nname='a'\n").unwrap();
+            fs::write(root_venv_proj.join("pyvenv.cfg"), "version = 3.12.6\n").unwrap();
+            fs::write(dl_sub_proj.join("package.json"), "{}").unwrap();
+            fs::write(dot_ws_proj.join("pyproject.toml"), "[project]\nname='serena'\n").unwrap();
+            fs::write(tool_dot_noise.join("package.json"), "{}").unwrap();
+
+            let scan_projects = run_with_reg_root(
+                &ctx,
+                &Options { roots: vec![user_work.clone()], ..Default::default() },
+                Some(&test_reg),
+            );
+            let has_proj = |target: &Path| scan_projects.projects.iter().any(|p| same_path_ci(p, target));
+            assert!(has_proj(&root_venv_proj), "根目录带 pyvenv.cfg 的项目不得漏扫: {:?}", scan_projects.projects);
+            assert!(has_proj(&dl_sub_proj), "含 downloads 子目录的项目不得被误杀: {:?}", scan_projects.projects);
+            assert!(has_proj(&dot_ws_proj), "自定义工作区点目录下的项目不得漏扫: {:?}", scan_projects.projects);
+            assert!(!has_proj(&tool_dot_noise), ".vscode 等工具缓存点目录仍须排除: {:?}", scan_projects.projects);
 
             fs::remove_dir_all(sandbox).unwrap();
         }

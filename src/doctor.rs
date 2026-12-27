@@ -118,8 +118,11 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
     let mut path_dirs: Vec<PathBuf> = probes.ok.iter().flat_map(|p| p.path.iter().cloned()).collect();
     path_dirs.sort();
     path_dirs.dedup();
-    // `./bin` 这样的在哪个目录里就指哪里，不能让碰巧所在的那个仓库说了算。
+    // `./bin` 这样的在哪个目录里就指哪里，不能让碰巧所在的那个仓库说了算；Windows 上同时过滤 UNC 网络共享防超时卡死。
+    #[cfg(unix)]
     path_dirs.retain(|d| d.is_absolute() && !ctx.layout.owns(d));
+    #[cfg(windows)]
+    path_dirs.retain(|d| sys::is_local_drive_path(d) && !ctx.layout.owns(d));
     // JAVA_HOME 指着的 JDK 用户天天在用，和放进 PATH 的一样要看、一样可信。它可能在网络盘上，全盘扫描不会进去。
     #[cfg(unix)]
     let java = probes
@@ -139,7 +142,7 @@ pub fn gather(ctx: &Ctx, how: &Gather) -> Facts {
             let p = Path::new(home);
             [p.join("bin"), p.to_owned()]
         })
-        .filter(|bin| bin.is_absolute() && !ctx.layout.owns(bin));
+        .filter(|bin| sys::is_local_drive_path(bin) && !ctx.layout.owns(bin));
     let empty_env = BTreeMap::new();
     let main_env = probes.ok.first().map_or(&empty_env, |p| &p.env);
     let written = probe::written(ctx, main_env);
@@ -2429,7 +2432,7 @@ fn leftovers(ctx: &Ctx, facts: &Facts, r: &mut Report) {
                     ctx.show(&succ.root)
                 ));
                 Fix::Advice(format!(
-                    "可在项目目录里运行 codamend 查看重建并补齐依赖的命令，或将 {}\\pyvenv.cfg 中的 home 改为 {}",
+                    "可在项目目录里运行 codamend 查看重建并补齐依赖的命令，或将 {}\\pyvenv.cfg 中的 home（及 Python 3.11+ 的 executable）改为 {}",
                     ctx.show(&v.root),
                     ctx.show(&succ.root)
                 ))
@@ -3637,5 +3640,90 @@ mod win_tests {
         }
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_doctor_gather_with_unreachable_unc_path_completes_under_two_seconds() {
+        const SUBPROC_UNC: &str = "CODAMEND_TEST_DOCTOR_UNC_SUBPROC";
+        if std::env::var_os(SUBPROC_UNC).is_none() {
+            let subkey = format!(r"Software\codamend-test\doc_unc_{}", std::process::id());
+            let hklm_env = format!(r"HKCU\{subkey}\HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+            let hkcu_env = format!(r"HKCU\{subkey}\HKCU\Environment");
+            for args in [
+                vec![
+                    "add",
+                    &hklm_env,
+                    "/v",
+                    "Path",
+                    "/t",
+                    "REG_EXPAND_SZ",
+                    "/d",
+                    r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0\",
+                    "/f",
+                ],
+                vec![
+                    "add",
+                    &hkcu_env,
+                    "/v",
+                    "Path",
+                    "/t",
+                    "REG_EXPAND_SZ",
+                    "/d",
+                    r"\\192.0.2.1\share\bin;//192.0.2.1/other/bin",
+                    "/f",
+                ],
+            ] {
+                let st = std::process::Command::new("reg.exe").args(args).output().unwrap();
+                assert!(st.status.success());
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "doctor::tests::windows_doctor_gather_with_unreachable_unc_path_completes_under_two_seconds",
+                    "--nocapture",
+                ])
+                .env(SUBPROC_UNC, "1")
+                .env(crate::win::registry::ENV_TEST_REG_ROOT, format!(r"HKCU\{subkey}"))
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("reg.exe").args(["delete", &format!(r"HKCU\{subkey}"), "/f"]).output();
+            // 仅在父键已无其他并行测试子项时清理空父键，严禁用 `reg delete /f` 误删并行单测沙盒。
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> i32;
+            }
+            let parent_wide: Vec<u16> = "Software\\codamend-test\0".encode_utf16().collect();
+            unsafe {
+                let _ = RegDeleteKeyW(0x8000_0001u32 as i32 as isize, parent_wide.as_ptr());
+            }
+            assert!(
+                out.status.success(),
+                "UNC 防卡死子进程测试失败:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let sandbox = sys::temp_dir("doc-unc");
+        let empty_scan = sandbox.join("empty");
+        fs::create_dir_all(&empty_scan).unwrap();
+        let ctx = Ctx::at(&sandbox);
+        let start = std::time::Instant::now();
+        let facts = gather(&ctx, &Gather { roots: vec![empty_scan], full: false, ..Default::default() });
+        let findings = diagnose(&ctx, &facts);
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&sandbox);
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "含不可达 UNC 路径的 doctor::gather + diagnose 必须在 2 秒内完成，实际耗时: {elapsed:?}"
+        );
+        assert!(
+            !facts.probes.ok.iter().flat_map(|p| &p.path).any(|p| p.display().to_string().contains("192.0.2.1")),
+            "Probe.path 中必须已过滤不可达 UNC 路径"
+        );
+        assert_step1_fix_redlines(&findings);
     }
 }

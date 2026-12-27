@@ -10,7 +10,7 @@
 - **补得上。** 缺的版本、包管理器点一下就装好，本机有的不会再下载。环境乱了也能修，每一步都能撤销。
 - **告诉 AI。** 一键把清单写进 Claude Code、Codex、Gemini CLI 等二十多种 AI 工具的规则文件，环境变了自动更新。以后的新对话先用已有的，确实没有才装。
 
-目前支持 **Linux**，验收过的系统见[下面](#支持哪些系统)。Windows 和 macOS 版还没做：Windows 版照 [docs/windows-prompt.md](docs/windows-prompt.md) 开工，命令可以直接照抄；移植要点见 [docs/porting.md](docs/porting.md)。
+目前支持 **Linux**，并提供 **Windows 预览版（第一步：只读看清、环境变量透视、诊断与给 AI 的清单）**，验收过的系统见[下面](#支持哪些系统)。Windows 后续步骤（下载安装与自动修复）和 macOS 版待完成，移植要点见 [docs/porting.md](docs/porting.md)。
 
 ## 开始用
 
@@ -26,6 +26,20 @@ chmod +x codamend-linux-x64
 浏览器里会打开一个本地网页。它只听本机，没有网址里的那串令牌谁都看不了，也不联网上传任何东西；关掉网页，程序自己结束。打开只是看，点了按钮才会动手。
 
 第一次要扫描整块磁盘，通常几秒，之后马上就能看到。想以后点图标打开，运行 `./codamend-linux-x64 open --pin`，它会出现在应用菜单里。
+
+### Windows 预览版
+
+下载单个静态链接 C 运行库的 `codamend-windows-x64.exe`，不需要先装 VC++ 运行库、Node 或 Python，**直接双击就能打开**本地网页（启动后自动通过 `FreeConsole` 收起控制台黑框）。浏览器下载的未签名 `.exe` 首次双击遇到 SmartScreen 提示时，点“更多信息 → 仍要运行”，或在 PowerShell 中先执行一次 `Unblock-File .\codamend-windows-x64.exe`。
+
+在 PowerShell 中也可以用命令行：
+
+```powershell
+.\codamend-windows-x64.exe open        # 打开本地网页
+.\codamend-windows-x64.exe open --pin  # 放进开始菜单，以后点图标零闪窗打开
+.\codamend-windows-x64.exe             # 在终端里直接看总览
+```
+
+Windows 版多了专门的**“环境变量”**一页：只读透视系统 `HKLM` 与用户 `HKCU` 两处注册表 `Path` 的真实类型（揪出被写成 `REG_SZ` 导致 `%SystemRoot%` 不再展开的隐患）、字符长度离各条断崖（1024 `setx` 截断、2047 旧面板上限、8192 `cmd` 整条归零、32600 进程启动崩溃）还剩多少、每一条目录是否已删除/重复/被前面的目录或应用商店占位程序抢先，以及 `JAVA_HOME`、`GOROOT`、`PYTHONHOME`、`PATHEXT`、`NODE_OPTIONS`、`cmd AutoRun` 的状态。网页服务只监听本机回环地址 `127.0.0.1`，不弹防火墙提示；关掉网页约 10–20 秒后进程自动结束。
 
 机器在远处、没有桌面也能用：它会打印一行 `ssh -N -L …`，在你自己的电脑上运行，再打开那个网址。不想用网页的话，不带参数运行，就在终端里显示同样的内容。下面都简写成 `codamend`，救援之前终端里还没有这条命令，用 `./codamend-linux-x64` 代替：
 
@@ -53,6 +67,8 @@ codamend agents --remove  # 拿掉
 ```
 
 清单写在各个工具自己的全局规则文件里，夹在两行标记之间，你写的内容一个字不动。你要是在那一段里也加了自己的话，它就不再自动更新，免得盖掉；想换成最新的，再运行一次 `--write`。里面是：装了哪些版本、怎么调用，哪些命令有、哪些没有，全局装着的包，现成的 Python 环境里有什么包、用哪个路径运行，以及不要做的事，例如不要另装一套、不要 `sudo pip`、不要改启动脚本。
+
+Windows 版会同时查找 `%UserProfile%`、`%AppData%`、系统“文档”目录（兼容 OneDrive 重定向）以及 Qoder CN、Cline / Roo Code / Continue / Augment 等 VS Code 插件的规则位置；生成的清单路径统一用正斜杠 `/` 兼顾 Windows PowerShell 5.1 与 `Git Bash -lc`，写明 Windows 官方命令是 `python` 和 `.venv/Scripts/python.exe`（避免运行 `python3` 触发 `WindowsApps` 应用商店占位程序），并禁止 AI 运行 `setx` 截断 `PATH`。
 
 在一台弄乱的机器上试过：让全新的 AI 对话跑通一个 Node 项目的构建，再用 pandas 画一张图。没有清单的两次里，有一次又建了一个 154 MB 的环境；有清单的四次都直接用了现成的，一个包都没装。
 
@@ -153,20 +169,23 @@ codamend undo             # 不满意就退回去
 
 `scan`、`doctor`、`ls` 都支持 `--json`。`doctor` 发现严重问题时退出码为 2。
 
+> **Windows 第一步开放范围**：目前已开放无参总览、`open`（含 `--pin` 开始菜单快捷方式与只读“环境变量”页）、`have`、`agents`（含 `--write`、`--remove`）、`scan`、`doctor`、`clean`（不带参数的只读报告）、`rescue`（方案预览）、`ls`、`history` 与 `undo`。`install`、`adopt`、`uninstall`、`use`、`exec`、`clean` 合并删除及 `rescue --apply` 将在后续步骤开放。
+
 `clean` 不带参数时只报告。写上目录才会合并那份重复的副本，`--all` 合并全部：原路径留一个链接，旧脚本照常可用；副本先进隔离区，可以撤销，`codamend clean --purge --yes` 之后才真正删除。内容不完全一样的（例如改过代理设置的 JDK）不合并。
 
 判断有没有人在用时，`clean` 和 `uninstall` 会查：每个入口、项目声明、虚拟环境、指向它的链接、启动脚本、定时任务、系统服务、编辑器和 AI 代理的配置，还有 `~/.local/bin` 这类目录里你自己的脚本。写在别处的它们看不到，所以报告里说的是“没有发现谁在用”，卸载之前请自己再想一想。
 
 ## 它会改动什么
 
-只是打开看，除了 `~/.codamend/` 什么都不动。点了按钮、或者运行带 `--apply`、`--write` 的命令之后，才会改下面这些：
+只是打开看，除了数据目录（Linux 为 `~/.codamend/`，Windows 为 `%USERPROFILE%\.codamend\`）什么都不动。点了按钮、或者运行带 `--apply`、`--write`、`--pin` 的命令之后，才会改下面这些：
 
-- `~/.codamend/`：程序本体、登记表、盘点结果、改动记录、下载的版本。
-- AI 工具的全局规则文件（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md` 等）：只有你要它写的时候，加一段清单。
-- 启动脚本（`.bashrc`、`.profile`、`.zshrc` 等）：加几行接入语句。失效的行变成注释并保留原文。结构看不懂的文件，除了接入语句一行都不动。
-- 失效的虚拟环境：重新接上小版本相同的 Python，已装的包不动。
-- `~/.local/bin` 等目录里已经断掉的链接。
-- 以 root 运行时，还包括 `/usr/local/bin` 里断掉的链接，和被改指到别处的 `/usr/bin/python3`。
+- `~/.codamend/`（Windows 为 `%USERPROFILE%\.codamend\`）：程序本体、登记表、盘点结果、改动记录、下载的版本。
+- AI 工具的全局规则文件（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`%AppData%\devin\AGENTS.md` 等）：只有你要它写的时候，加一段清单。
+- 应用菜单 / 开始菜单快捷方式（`open --pin`）：Linux 写入 `~/.local/share/applications/codamend.desktop`，Windows 写入 `%AppData%\Microsoft\Windows\Start Menu\Programs\codamend.lnk`，均可经 `codamend undo` 撤除。
+- 启动脚本（Linux，`.bashrc`、`.profile`、`.zshrc` 等）：加几行接入语句。失效的行变成注释并保留原文。结构看不懂的文件，除了接入语句一行都不动。
+- 失效的虚拟环境（Linux）：重新接上小版本相同的 Python，已装的包不动。
+- `~/.local/bin` 等目录里已经断掉的链接（Linux）。
+- 以 root 运行时（Linux），还包括 `/usr/local/bin` 里断掉的链接，和被改指到别处的 `/usr/bin/python3`。
 
 想让终端打开得更快，可以在救援时停用旧版本管理器的加载语句：`codamend rescue --apply --retire all`。它们装的版本照常使用。
 
@@ -174,7 +193,8 @@ codamend undo             # 不满意就退回去
 
 ## 支持哪些系统
 
-x64 版在 44 个系统上逐个验收过：Debian、Ubuntu、Kali、Fedora、CentOS、Rocky、Alma、Oracle Linux、Amazon Linux、openEuler、Anolis、openSUSE、Arch、Manjaro、Alpine、Void，最老到 CentOS 7 和 Debian 10。PATH 由镜像给出的开发容器也单独测过。arm64 版在虚拟机里的 Debian 13 和 Alpine 3.22 上走过完整流程，还没有在真机上跑过。
+- **Linux**：x64 版在 44 个系统上逐个验收过（Debian、Ubuntu、Kali、Fedora、CentOS、Rocky、Alma、Oracle Linux、Amazon Linux、openEuler、Anolis、openSUSE、Arch、Manjaro、Alpine、Void，最老到 CentOS 7 和 Debian 10；PATH 由镜像给出的开发容器也单独测过）。arm64 版在虚拟机里的 Debian 13 和 Alpine 3.22 上走过完整流程，还没有在真机上跑过。
+- **Windows（第一步预览版）**：支持 Windows 10 / Windows 11 x64，已在真机完成只读盘点、环境变量透视、诊断、双 Shell AI 清单与网页服务验收；涉及改写真实注册表的端到端用例仅在一次性环境中运行。
 
 ## 已知限制
 
@@ -199,12 +219,14 @@ x64 版在 44 个系统上逐个验收过：Debian、Ubuntu、Kali、Fedora、Ce
 
 ```bash
 cargo test                      # 单元测试
-scripts/build-static.sh         # 构建静态发布版，产物在 dist/
+scripts/build-static.sh         # 构建 Linux 静态发布版，产物在 dist/
 tests/e2e/run.sh                # 在容器里真实弄乱、救援、验收、撤销，需要 Docker
 tests/e2e/run.sh rescue shells  # 只跑其中几组
 tests/e2e/run.sh fedora:43      # 在某个发行版的镜像里走一遍基本流程
 tests/e2e/run.sh versions@debian:13-slim  # 逐个版本安装并使用，下载量大
 ```
+
+Windows 编译设 `AWS_LC_SYS_PREBUILT_NASM=1`，发布版加 `RUSTFLAGS="-C target-feature=+crt-static"` 静态链接 C 运行库。Windows 单元测试通过 `CODAMEND_TEST_REG_ROOT` 将注册表根隔离到 `HKCU\Software\codamend-test\...`，文件实验全部在 `%TEMP%` 临时目录内完成，绝不改动开发机真实 `Environment`；`tests/e2e/windows/` 中的破坏性脚本带有一次性环境哨兵拦截，仅在一次性虚拟机或 CI `windows-latest` 中运行，开发机只读验收用 `tests/e2e/windows/readonly-host-audit.ps1`。
 
 ## 许可证
 

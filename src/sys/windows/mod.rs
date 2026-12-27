@@ -25,9 +25,9 @@ pub fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
-/// PATH 里的目录，写成相对路径的不要：当前目录可能是别人的仓库。
+/// PATH 里的目录：相对路径会落到当前目录（可能是别人的仓库），UNC 网络共享会触发数十秒 SMB 阻塞超时，一律过滤。
 pub fn path_dirs<T: AsRef<OsStr> + ?Sized>(path: &T) -> impl Iterator<Item = PathBuf> {
-    std::env::split_paths(path).filter(|dir| dir.is_absolute())
+    std::env::split_paths(path).filter(|dir| is_local_drive_path(dir))
 }
 
 /// 现在的时间，1970 年以来的秒数。
@@ -91,5 +91,16 @@ mod tests {
         reserve(&reserved, 128 << 10).unwrap();
         assert_eq!(std::fs::metadata(&reserved).unwrap().len(), 128 << 10);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn path_dirs_filters_unc_and_profile_home_rejects_redirected_dirs() {
+        let raw = r"\\192.0.2.1\share\bin;//192.0.2.1/other/bin;\\?\UNC\192.0.2.1\share\bin;.\rel;C:rel;\root_rel;\\.\pipe\foo;C:\Windows\System32;\\?\D:\tools\bin";
+        let got: Vec<PathBuf> = path_dirs(raw).collect();
+        assert_eq!(got, vec![PathBuf::from(r"C:\Windows\System32"), PathBuf::from(r"\\?\D:\tools\bin")]);
+
+        let fake_home = temp_dir("fake-home");
+        assert!(!is_real_profile_home(&fake_home), "临时目录绝不能被当作进程真实家目录");
+        std::fs::remove_dir_all(fake_home).unwrap();
     }
 }

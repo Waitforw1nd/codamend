@@ -1624,6 +1624,30 @@ pub fn home_dir() -> Option<PathBuf> {
         .or_else(token_profile_dir)
 }
 
+/// 是否为本地盘符绝对路径（如 `C:\...` 或 `\\?\C:\...`），拒绝 UNC 网络路径（`\\server\share`、`\\?\UNC\...`）、设备路径与相对路径。
+pub fn is_local_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Prefix(p)), Some(Component::RootDir))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+/// `home` 是否确为当前进程令牌所属账户的真实系统家目录（且未启用 `CODAMEND_TEST_REG_ROOT` 注册表隔离）。
+///
+/// 单测或沙盒重定向 `USERPROFILE` / `CODAMEND_TEST_REG_ROOT` 时返回 `false`，防止越界读取宿主机真实“文档”目录或全盘驱动器。
+pub fn is_real_profile_home(home: &Path) -> bool {
+    if super::env(crate::win::registry::ENV_TEST_REG_ROOT).is_some() {
+        return false;
+    }
+    token_profile_dir().is_some_and(|real| {
+        crate::win::vars::normalize_win_path(&super::fs::real_path(&real).display().to_string())
+            == crate::win::vars::normalize_win_path(&super::fs::real_path(home).display().to_string())
+    })
+}
+
 fn logical_drives_with_type() -> Vec<(PathBuf, u32)> {
     // SAFETY: 传 0 探测所有逻辑盘符字符串总长度。
     let needed = unsafe { GetLogicalDriveStringsW(0, null_mut()) } as usize;

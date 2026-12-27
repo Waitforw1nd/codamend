@@ -109,6 +109,10 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     if pin {
         return add_to_menu(ctx);
     }
+    fs::create_dir_all(&ctx.layout.root).with_context(|| format!("无法创建 {}", ctx.layout.root.display()))?;
+    // 串行化 open.json 探活、端口绑定与写入，防止两个进程同时启动出重复的孤儿后台服务。
+    let open_guard = sys::lock(&ctx.layout.root.join("open.lock"))
+        .with_context(|| format!("无法锁定 {}", ctx.layout.root.display()))?;
     let note = ctx.layout.open();
     let noted = |note: &Path| state::read_json::<Running>(note, "").ok().flatten();
     let mut patience = 0;
@@ -126,7 +130,6 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
             patience = 30;
         }
     }
-    fs::create_dir_all(&ctx.layout.root).with_context(|| format!("无法创建 {}", ctx.layout.root.display()))?;
     // 网页和给 AI 的清单里都写着怎么调用自己，下载来的文件却随时可能被移走。
     shim::install_self(ctx)?;
     let mut listener = TcpListener::bind(("127.0.0.1", PORT));
@@ -177,6 +180,7 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     if !quiet && sys::is_double_clicked() {
         sys::hide_console_window();
     }
+    drop(open_guard);
     serve(&hub, &listener);
     Ok(())
 }
@@ -474,30 +478,36 @@ mod win_lnk {
 
     /// 解析当前用户的开始菜单程序目录（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\codamend.lnk`）。
     pub(super) fn start_menu_lnk_path(ctx: &Ctx) -> PathBuf {
-        crate::sys::warm_winsock_before_shell();
-        let mut raw: *mut u16 = null_mut();
-        let folder = unsafe {
-            let hr = SHGetKnownFolderPath(&FOLDERID_PROGRAMS, 0, null_mut(), &mut raw);
-            let out = if hr >= 0 && !raw.is_null() {
-                let mut len = 0usize;
-                while *raw.add(len) != 0 {
-                    len += 1;
+        let folder = if sys::is_real_profile_home(&ctx.home) {
+            crate::sys::warm_winsock_before_shell();
+            let mut raw: *mut u16 = null_mut();
+            unsafe {
+                let hr = SHGetKnownFolderPath(&FOLDERID_PROGRAMS, 0, null_mut(), &mut raw);
+                let out = if hr >= 0 && !raw.is_null() {
+                    let mut len = 0usize;
+                    while *raw.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(raw, len);
+                    Some(PathBuf::from(OsString::from_wide(slice)))
+                } else {
+                    None
+                };
+                if !raw.is_null() {
+                    CoTaskMemFree(raw.cast());
                 }
-                let slice = std::slice::from_raw_parts(raw, len);
-                Some(PathBuf::from(OsString::from_wide(slice)))
-            } else {
-                None
-            };
-            if !raw.is_null() {
-                CoTaskMemFree(raw.cast());
+                out
             }
-            out
+        } else {
+            None
         };
         let programs = folder.unwrap_or_else(|| {
-            sys::env("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ctx.home.join(r"AppData\Roaming"))
-                .join(r"Microsoft\Windows\Start Menu\Programs")
+            let appdata = if sys::is_real_profile_home(&ctx.home) {
+                sys::env("APPDATA").map(PathBuf::from).unwrap_or_else(|| ctx.home.join(r"AppData\Roaming"))
+            } else {
+                ctx.home.join(r"AppData\Roaming")
+            };
+            appdata.join(r"Microsoft\Windows\Start Menu\Programs")
         });
         programs.join("codamend.lnk")
     }
@@ -1300,6 +1310,7 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
             json!({
                 "dir": c.dir, "place": show(&c.dir), "name": c.name, "size": c.size,
                 "fix": c.fix, "safe": step2_and_3_ready && c.safe,
+                "copyable": (c.copyable || c.safe) && !c.fix.is_empty(),
             })
         })
         .collect();
@@ -1426,8 +1437,12 @@ fn load_windows_env_vars() -> Option<Value> {
             } else if k.eq_ignore_ascii_case("JAVA_HOME") || k.eq_ignore_ascii_case("GOROOT") {
                 let clean = v.text.trim().trim_matches('"').trim();
                 if !clean.is_empty() {
+                    let exp = expand_percent(clean, &lookup).0;
                     candidates.insert(clean.to_owned());
-                    candidates.insert(expand_percent(clean, &lookup).0);
+                    if k.eq_ignore_ascii_case("JAVA_HOME") {
+                        candidates.insert(format!(r"{}\bin", exp.trim_end_matches(['\\', '/'])));
+                    }
+                    candidates.insert(exp);
                 }
             }
         }
@@ -2007,6 +2022,20 @@ fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
 
     let mut key_vars = Vec::new();
     let mut key_var_alerts = 0usize;
+    let first_path_java = report.entries.iter().find_map(|e| {
+        if !matches!(e.status, EntryStatus::Ok) || e.expanded.is_empty() {
+            return None;
+        }
+        let norm = normalize_win_path(&e.expanded);
+        let info = norm_dirs.get(&norm)?;
+        (info.exists && info.commands.iter().any(|c| c.eq_ignore_ascii_case("java"))).then_some((
+            e.scope,
+            e.index,
+            e.expanded.as_str(),
+            norm,
+            info.is_oracle_javapath,
+        ))
+    });
 
     // 3.1 JAVA_HOME & 3.2 GOROOT
     for (var_name, empty_ok_note) in [
@@ -2081,7 +2110,35 @@ fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
                         false,
                     )
                 } else {
-                    (badge("正常".into(), "success", "check"), String::new(), false)
+                    let java_bin_norm = format!(r"{norm}\bin");
+                    let missing_bin_java = norm_dirs.get(&java_bin_norm).is_some_and(|d| {
+                        (!d.exists && !d.unreachable_drive)
+                            || (d.exists && !d.commands.iter().any(|c| c.eq_ignore_ascii_case("java")))
+                    });
+                    if missing_bin_java {
+                        (
+                            badge(r"缺少 bin\java.exe".into(), "danger", "danger"),
+                            format!(r"{expanded} 下没有 bin\java.exe，Maven、Gradle 编译会失败"),
+                            true,
+                        )
+                    } else if let Some((by_scope, by_idx, by_dir, by_norm, by_oracle)) = &first_path_java
+                        && *by_norm != java_bin_norm
+                    {
+                        let who = if *by_oracle {
+                            format!("{}第 {} 条 Oracle javapath（{by_dir}）", by_scope.label(), by_idx + 1)
+                        } else {
+                            format!("{}第 {} 条（{by_dir}）", by_scope.label(), by_idx + 1)
+                        };
+                        (
+                            badge("被 PATH 抢先".into(), "warning", "warn"),
+                            format!(
+                                "终端里敲 java 实际命中的是{who}，而 Maven、Gradle 编译看这里的 JAVA_HOME，两边用的不是同一份 JDK"
+                            ),
+                            true,
+                        )
+                    } else {
+                        (badge("正常".into(), "success", "check"), String::new(), false)
+                    }
                 };
                 if is_bad {
                     key_var_alerts += 1;
@@ -2812,6 +2869,112 @@ mod tests {
         assert!(!target_lnk.exists(), "undo 后目标 .lnk 应当被干净撤除");
 
         assert_eq!(real_menu_lnk.exists(), real_existed_before, "单测绝不能改动本机真实开始菜单");
+        let _ = fs::remove_dir_all(sandbox);
+        Ok(())
+    }
+
+    #[test]
+    fn env_vars_java_home_preempted_and_caches_copyable_flag_and_open_lock_work() -> Result<()> {
+        use crate::{
+            clean::Cache,
+            win::{
+                registry::RegValue,
+                vars::{DirInfo, EnvInput},
+            },
+        };
+
+        let ok_dir = |cmds: &[&str]| DirInfo {
+            exists: true,
+            commands: cmds.iter().map(|s| (*s).to_owned()).collect(),
+            ..DirInfo::default()
+        };
+        let dirs = BTreeMap::from([
+            (r"C:\Windows\system32".to_owned(), ok_dir(&[])),
+            (r"C:\Program Files\Microsoft\jdk-21\bin".to_owned(), ok_dir(&["java", "javac"])),
+            (r"C:\Program Files\Java\jdk1.8.0_202".to_owned(), ok_dir(&[])),
+            (r"C:\Program Files\Java\jdk1.8.0_202\bin".to_owned(), ok_dir(&["java", "javac"])),
+        ]);
+        let builtin = BTreeMap::from([("SystemRoot".to_owned(), r"C:\Windows".to_owned())]);
+
+        // 1) 系统 PATH 第 1 条 Microsoft JDK 21 抢先了 JAVA_HOME (jdk1.8.0_202)：必须标警告“被 PATH 抢先”，不能标绿色“正常”。
+        let preempted = env_vars_view(&EnvInput {
+            system: BTreeMap::from([
+                (
+                    "Path".to_owned(),
+                    RegValue::expand_sz(
+                        r"C:\Program Files\Microsoft\jdk-21\bin;%SystemRoot%\system32;C:\Program Files\Java\jdk1.8.0_202\bin",
+                    ),
+                ),
+                ("JAVA_HOME".to_owned(), RegValue::sz(r"C:\Program Files\Java\jdk1.8.0_202")),
+            ]),
+            user: BTreeMap::new(),
+            builtin: builtin.clone(),
+            dirs: dirs.clone(),
+            autoruns: Vec::new(),
+        });
+        let jh_preempted = &preempted["keyVars"][0];
+        assert_eq!(jh_preempted["name"], "JAVA_HOME");
+        assert_eq!(jh_preempted["badge"]["text"], "被 PATH 抢先");
+        assert_eq!(jh_preempted["badge"]["tone"], "warning");
+        assert!(jh_preempted["note"].as_str().unwrap_or_default().contains(r"C:\Program Files\Microsoft\jdk-21\bin"));
+
+        // 当 PATH 首条 java 正是 JAVA_HOME\bin 时恢复为“正常”。
+        let aligned = env_vars_view(&EnvInput {
+            system: BTreeMap::from([
+                (
+                    "Path".to_owned(),
+                    RegValue::expand_sz(
+                        r"C:\Program Files\Java\jdk1.8.0_202\bin;%SystemRoot%\system32;C:\Program Files\Microsoft\jdk-21\bin",
+                    ),
+                ),
+                ("JAVA_HOME".to_owned(), RegValue::sz(r"C:\Program Files\Java\jdk1.8.0_202")),
+            ]),
+            user: BTreeMap::new(),
+            builtin,
+            dirs,
+            autoruns: Vec::new(),
+        });
+        assert_eq!(aligned["keyVars"][0]["badge"]["text"], "正常");
+        assert_eq!(aligned["keyVars"][0]["badge"]["tone"], "success");
+
+        // 2) Windows Step 1 空间页缓存按钮：可执行命令 `copyable=true, safe=false`，Maven `Purge::Ask` 提示文案 `copyable=false, safe=false`。
+        let sandbox = sys::temp_dir("web-cache-lock");
+        let ctx = Ctx::at(&sandbox);
+        let o = Overview {
+            caches: vec![
+                Cache {
+                    dir: sandbox.join("bun-cache"),
+                    name: "Bun 下载缓存".into(),
+                    fix: "if (Test-Path -LiteralPath '\\\\?\\C:\\c') { Remove-Item -LiteralPath '\\\\?\\C:\\c' -Recurse -Force }".into(),
+                    safe: false,
+                    copyable: true,
+                    size: 100 << 20,
+                },
+                Cache {
+                    dir: sandbox.join(".m2/repository"),
+                    name: "Maven 本地仓库".into(),
+                    fix: "其中自己 mvn install 的包无法重新下载，只删确定不要的".into(),
+                    safe: false,
+                    copyable: false,
+                    size: 200 << 20,
+                },
+            ],
+            ..Default::default()
+        };
+        let v_step1 = view_with_env(&ctx, &o, None, false);
+        assert_eq!(v_step1["caches"][0]["safe"], false);
+        assert_eq!(v_step1["caches"][0]["copyable"], true);
+        assert_eq!(v_step1["caches"][1]["safe"], false);
+        assert_eq!(v_step1["caches"][1]["copyable"], false);
+
+        // 3) `open.lock` 文件锁：一个实例持有时，另一方尝试非阻塞获取立即失败，释放后立即可重新获取。
+        fs::create_dir_all(&ctx.layout.root)?;
+        let lock_path = ctx.layout.root.join("open.lock");
+        let guard1 = sys::lock(&lock_path)?.context("首次获取 open.lock 应成功")?;
+        assert!(sys::lock_now(&lock_path).is_none(), "持有 open.lock 期间并发抢锁必须被互斥拦截");
+        drop(guard1);
+        assert!(sys::lock_now(&lock_path).is_some(), "释放 open.lock 后新实例立即可获取锁");
+
         let _ = fs::remove_dir_all(sandbox);
         Ok(())
     }

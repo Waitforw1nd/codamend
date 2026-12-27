@@ -150,25 +150,56 @@ impl Host<'_> {
         let said = gaps.iter().any(|g| g.kind == Miss::Runtime && g.what.starts_with(&what));
         if !said && !self.installs.iter().any(|i| i.runtime == rt && i.eligible()) {
             let text = format!("要用 {what}，本机没有");
+            #[cfg(unix)]
             let fix = format!("codamend install {}", rt.id());
+            #[cfg(windows)]
+            let fix = String::new();
             let gap = Gap { kind: Miss::Runtime, what, text, fix, dir: dir.to_owned(), spare: None };
             gaps.push(self.reuse(rt, |_| true, "要用", gap));
         }
     }
 
-    /// 缺的运行时本机其实有，见 `spare`：改成登记它。
+    /// 缺的运行时本机其实有，见 `spare`：改成登记它（Windows 第一步引导用 `codamend have` 查看位置）。
     fn reuse(&self, rt: Runtime, fits: impl Fn(&Version) -> bool, verb: &str, gap: Gap) -> Gap {
         let Some(i) = spare(self.installs, rt, fits) else { return gap };
         let text = format!("{verb} {}，本机有一份 {}，没有运行过，说不准来路", gap.what, i.version);
+        #[cfg(unix)]
         let fix = format!("codamend adopt {}", ui::arg(&clean_platform_path(&i.root), self.home));
+        #[cfg(windows)]
+        let fix = format!("codamend have {}", rt.id());
         Gap { text, fix, spare: Some(i.root.clone()), ..gap }
     }
+}
+
+/// 本机所有符合版本约束、尚未运行确认过的可用副本（版本高的在前；同版本优先层级更浅、不在工程子目录里的独立目录）。
+pub fn spares<'a>(installs: &'a [Install], rt: Runtime, fits: impl Fn(&Version) -> bool) -> Vec<&'a Install> {
+    let in_workspace_subdir = |p: &Path| {
+        p.components().filter_map(|c| c.as_os_str().to_str()).any(|seg| {
+            matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "devtools" | "third_party" | "vendor" | "submodules" | "packages" | "workspace"
+            )
+        })
+    };
+    let rank = |i: &'a Install| {
+        (
+            &i.version,
+            !in_workspace_subdir(&i.root),
+            std::cmp::Reverse(i.root.components().count()),
+            std::cmp::Reverse(i.root.as_os_str().len()),
+            std::cmp::Reverse(&i.root),
+        )
+    };
+    let mut list: Vec<&'a Install> =
+        installs.iter().filter(|i| i.runtime == rt && idle(i) && fits(&i.version)).collect();
+    list.sort_by(|a, b| rank(b).cmp(&rank(a)));
+    list
 }
 
 /// 本机其实有，只是没有登记过的。自己解压的 JDK 常常这样，再下载一份就重复了；
 /// 没有运行过的程序要用户点头才能运行，所以也不能悄悄替用户登记。
 pub fn spare(installs: &[Install], rt: Runtime, fits: impl Fn(&Version) -> bool) -> Option<&Install> {
-    installs.iter().filter(|i| i.runtime == rt && idle(i) && fits(&i.version)).max_by_key(|i| &i.version)
+    spares(installs, rt, fits).into_iter().next()
 }
 
 /// 登记一下就能用。
@@ -373,10 +404,15 @@ fn runtimes(host: &Host, dir: &Path, uses: &mut BTreeSet<String>, gaps: &mut Vec
             let have = top.map_or("本机没有".to_owned(), |v| format!("本机最高是 {v}"));
             let verb = if pin.fallback == Some(Req::Any) { "建议用" } else { "要用" };
             // 写明版本的，在哪里运行都一样。
-            let number = pin.raw.strip_prefix('v').unwrap_or(&pin.raw);
-            let exact = number.starts_with(|c: char| c.is_ascii_digit())
-                && number.chars().all(|c| c.is_ascii_digit() || c == '.');
-            let fix = if exact { format!("codamend install {}@{number}", rt.id()) } else { "codamend install".into() };
+            #[cfg(unix)]
+            let fix = {
+                let number = pin.raw.strip_prefix('v').unwrap_or(&pin.raw);
+                let exact = number.starts_with(|c: char| c.is_ascii_digit())
+                    && number.chars().all(|c| c.is_ascii_digit() || c == '.');
+                if exact { format!("codamend install {}@{number}", rt.id()) } else { "codamend install".into() }
+            };
+            #[cfg(windows)]
+            let fix = String::new();
             let text = format!("{verb} {what}，{have}");
             let gap = Gap { kind: Miss::Runtime, what: what.clone(), text, fix, dir: dir.to_owned(), spare: None };
             gaps.push(host.reuse(rt, |v| pin.req.matches(rt, v, false), verb, gap));
@@ -420,8 +456,10 @@ pub fn get(host: &Host, cmd: &str) -> String {
             (_, false) => host.line(&format!("npm install -g {HOME_PREFIX} {cmd}")),
             #[cfg(windows)]
             (_, false) => {
+                // 通过 PowerShell 环境变量传入 prefix，避开 PS 5.1 向 `npm.cmd` 传递无空格含 `&<>^|` 路径时剥引号截断的缺陷。
                 let prefix = ui::arg(&win_clean_path(&host.home.join(r"AppData\Roaming\npm")), host.home);
-                host.line(&format!("npm install -g --prefix {prefix} {cmd}"))
+                ui::CommandDialect::host()
+                    .chain(&format!("$env:npm_config_prefix = {prefix}"), &host.line(&format!("npm install -g {cmd}")))
             }
         },
         "uv" | "poetry" | "pipenv" if host.has("pipx") => host.line(&format!("pipx install {cmd}")),
@@ -465,8 +503,16 @@ pub fn simple(fix: &str) -> bool {
 
 #[cfg(windows)]
 fn is_win_simple_npm(fix: &str) -> bool {
-    let Some(rest) = fix.strip_prefix("npm install -g --prefix ") else { return false };
-    let Some((prefix_arg, pkg)) = rest.rsplit_once(' ') else { return false };
+    let (prefix_arg, pkg) = if let Some(rest) = fix.strip_prefix("$env:npm_config_prefix = ") {
+        let Some((p_arg, tail)) = rest.split_once("; if ($?) { npm install -g ") else { return false };
+        let Some(pkg) = tail.strip_suffix(" }") else { return false };
+        (p_arg, pkg)
+    } else if let Some(rest) = fix.strip_prefix("npm install -g --prefix ") {
+        let Some((p_arg, pkg)) = rest.rsplit_once(' ') else { return false };
+        (p_arg, pkg)
+    } else {
+        return false;
+    };
     if !["pnpm", "yarn", "bun"].contains(&pkg) {
         return false;
     }
@@ -1066,7 +1112,6 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
             Some(now) => Some(format!("虚拟环境不能用了，它靠的 Python 换成了 {now}，里面的包要重新接上")),
             None => tally(env).text(""),
         },
-        None if host.envs.iter().filter(|e| common(dir, e)).any(|e| whole(&e)) => None,
         None if let Some(env) = alien => {
             let why = match env.foreign {
                 true => "虚拟环境是提交在仓库里的，或者从别处搬来的，不能放心用",
@@ -1074,6 +1119,7 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
             };
             Some(format!("{why}，{} 个依赖要重新装", wants.len()))
         }
+        None if host.envs.iter().filter(|e| common(dir, e)).any(|e| whole(&e)) => None,
         None if venv.symlink_metadata().is_ok() => {
             Some(format!(".venv 不是能用的虚拟环境，{} 个依赖没装", wants.len()))
         }
@@ -1257,7 +1303,7 @@ fn join_tool_call(spelled: &str, rest: &str) -> String {
 /// 照锁文件安装。`exe` 是默认的 Python 不合要求时该用的那一份（位于参数位），`all` 是把工作区里各个成员的都装上。
 fn sync(host: &Host, cmd: &str, exe: Option<&str>, all: bool) -> String {
     let run = (host.call)(cmd).unwrap_or_else(|| cmd.to_owned());
-    match (cmd, exe) {
+    let built = match (cmd, exe) {
         ("uv", _) => {
             let all = if all { " --all-packages" } else { "" };
             let exe = exe.map(|exe| format!(" --python {exe}")).unwrap_or_default();
@@ -1270,7 +1316,13 @@ fn sync(host: &Host, cmd: &str, exe: Option<&str>, all: bool) -> String {
         }
         (_, None) => join_tool_call(&run, "install"),
         (_, Some(exe)) => join_tool_call(&run, &format!("install --python {exe}")),
+    };
+    #[cfg(windows)]
+    if matches!(cmd, "poetry" | "pipenv") {
+        // 外层终端若正激活着另一个项目的虚拟环境，Poetry 与 Pipenv 会直接往外层环境里装包。
+        return ui::CommandDialect::host().chain("$env:VIRTUAL_ENV = $null", &built);
     }
+    built
 }
 
 /// 建一个虚拟环境，再把依赖装进去：(要先做什么, 命令)。
@@ -1320,12 +1372,32 @@ fn create(
             }
             _ => {
                 first = "；本机的 Python 建不了虚拟环境，先装一份完整的".into();
-                "codamend install python".into()
+                #[cfg(unix)]
+                {
+                    "codamend install python".into()
+                }
+                #[cfg(windows)]
+                {
+                    String::new()
+                }
             }
         },
         (Some(cmd), ..) => sync(host, cmd, arg_exe.as_deref(), all),
         _ => {
-            let python = call_exe.unwrap_or_else(|| Runtime::Python.command().into());
+            #[cfg(unix)]
+            let fallback_py = || Runtime::Python.command().to_owned();
+            #[cfg(windows)]
+            let fallback_py = || {
+                // 未接入垫片且已知全局默认 Python 真实路径时直调该可执行文件，避免命中外层脏终端已激活的 `.venv\Scripts\python.exe`。
+                if !host.attached
+                    && let Some(exe) = host.current.get(&Runtime::Python).filter(|p| p.is_file())
+                {
+                    dialect.call_program(&win_clean_path(exe), host.home)
+                } else {
+                    Runtime::Python.command().to_owned()
+                }
+            };
+            let python = call_exe.unwrap_or_else(fallback_py);
             let venv_py = clean_platform_path(&venv::python(Path::new(".venv")));
             let venv_py_call = dialect.call_program(&venv_py, host.home);
             dialect.chain(&format!("{python} -m venv .venv"), &format!("{venv_py_call} -m pip install {}", what(false)))
@@ -2274,14 +2346,17 @@ foreach ($cmd in $cmds) {
             put(home.join(complex_rel).join("more.txt"), "httpx~=0.27.0\r\n");
 
             let p = &survey_projects(&home, std::slice::from_ref(&py312), &[], &[], &[complex_rel])[0];
+            let py312_call = ui::CommandDialect::PowerShell.call_program(&py312.exe, &home);
             assert_eq!(
                 p.gaps[0].fix,
-                r"python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install -r requirements.txt }"
+                format!(
+                    r"{py312_call} -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }}"
+                )
             );
             let full_cmd = p.gaps[0].command(&home, None);
             assert!(full_cmd.starts_with("Set-Location -LiteralPath '"), "{full_cmd}");
             assert!(full_cmd.contains("it''s [v1]"), "{full_cmd}");
-            assert!(full_cmd.contains("; if ($?) { python -m venv .venv; if ($?) {"), "{full_cmd}");
+            assert!(full_cmd.contains(&format!("; if ($?) {{ {py312_call} -m venv .venv; if ($?) {{")), "{full_cmd}");
 
             // 指定非默认 Python 3.10（路径含中文/空格/单引号/`[v1]`）：命令位带 `& '...'`，参数位（`--python` / `env use`）绝不带 `&`！
             put(home.join(complex_rel).join(".python-version"), "3.10\r\n");
@@ -2311,7 +2386,9 @@ foreach ($cmd in $cmds) {
             let p_hand = &survey_projects(&home, std::slice::from_ref(&py312), &[], &[], &["plain_py"])[0];
             assert_eq!(
                 p_hand.gaps[0].fix,
-                r"python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install 'pandas>=2,<3' 'uvicorn[standard]; python_version < ''4''' }"
+                format!(
+                    r"{py312_call} -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install 'pandas>=2,<3' 'uvicorn[standard]; python_version < ''4''' }}"
+                )
             );
 
             // 已有无 pip 虚拟环境与 conda 命名环境补装。
@@ -2349,7 +2426,9 @@ foreach ($cmd in $cmds) {
             let p_poetry_missing = &survey_projects(&home, &both, &[], &["poetry"], &["poetry_app"])[0];
             assert_eq!(
                 p_poetry_missing.gaps[0].fix,
-                format!("poetry env use {expected_py_arg}; if ($?) {{ poetry install }}")
+                format!(
+                    "$env:VIRTUAL_ENV = $null; if ($?) {{ poetry env use {expected_py_arg}; if ($?) {{ poetry install }} }}"
+                )
             );
             let poetry_dir = home.join(format!(
                 "AppData/Local/pypoetry/Cache/virtualenvs/poetry-app-{}-py3.10",
@@ -2437,11 +2516,14 @@ foreach ($cmd in $cmds) {
                 foreign: true,
                 ..Env::new(Kind::Venv, Runtime::Python, plain_app.join(".venv"), Vec::new())
             };
+            let py312_call = ui::CommandDialect::PowerShell.call_program(&py312.exe, &home);
             let p_plain =
                 &survey_projects(&home, std::slice::from_ref(&py312), &[plain_alien], &[], &["plain_alien"])[0];
             assert_eq!(
                 p_plain.gaps[0].fix,
-                r"Move-Item -LiteralPath .venv -Destination .venv.old -ErrorAction Stop; if ($?) { python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install -r requirements.txt } }"
+                format!(
+                    r"Move-Item -LiteralPath .venv -Destination .venv.old -ErrorAction Stop; if ($?) {{ {py312_call} -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }} }}"
+                )
             );
 
             let p = &survey_projects(&home, std::slice::from_ref(&py312), &[alien], &[], &[app_rel])[0];
@@ -2450,7 +2532,7 @@ foreach ($cmd in $cmds) {
             assert_eq!(
                 p.gaps[0].fix,
                 format!(
-                    r"Move-Item -LiteralPath {full_from} -Destination {full_to} -ErrorAction Stop; if ($?) {{ python -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }} }}"
+                    r"Move-Item -LiteralPath {full_from} -Destination {full_to} -ErrorAction Stop; if ($?) {{ {py312_call} -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }} }}"
                 )
             );
 
@@ -2611,7 +2693,7 @@ foreach ($cmd in $cmds) {
             assert!(uv_install.contains("install.ps1") && !simple(&uv_install), "{uv_install}");
             assert_ps51_clean(std::slice::from_ref(&uv_install));
 
-            // 6. Java `mvnw.cmd` / `gradlew.bat` 包装脚本识别与未验证 JDK `codamend adopt`（参数位无 `&`）。
+            // 6. Java `mvnw.cmd` / `gradlew.bat` 包装脚本识别与未验证 JDK（Windows 第一步引导用 `codamend have` 查看位置，不输出报错的 `adopt`/`install`）。
             put(
                 home.join("java_app/pom.xml"),
                 "<project><properties><java.version>21</java.version></properties></project>",
@@ -2632,7 +2714,7 @@ foreach ($cmd in $cmds) {
                 "已有 mvnw.cmd 和 gradlew.bat 时不应误报缺 Maven/Gradle: {:?}",
                 p_java.gaps
             );
-            assert_eq!(p_java.gaps[0].fix, format!("codamend adopt {}", ui::arg(&idle_jdk.root, &home)));
+            assert_eq!(p_java.gaps[0].fix, "codamend have java");
 
             // 7. Go `go.mod`、Windows git worktree 归并与损坏 `GOROOT` 临时清理（`$env:GOROOT = $null; if ($?) { ... }`）。
             put(home.join("go_main/.git/HEAD"), "");
@@ -2645,7 +2727,7 @@ foreach ($cmd in $cmds) {
             put(home.join("go_wt/go.mod"), "module example.com/m\r\n\r\ngo 1.24.0\r\n");
             let go_projects = survey_projects(&home, &[], &[], &[], &["go_main", "go_wt"]);
             assert_eq!(go_projects[0].repo, go_projects[1].repo);
-            assert_eq!(go_projects[0].gaps[0].fix, "codamend install go@1.24.0");
+            assert_eq!(go_projects[0].gaps[0].fix, "");
 
             let goroot_cmd = without_goroot("Write-Output \"GOROOT_NOW=[$env:GOROOT]\"");
             assert_eq!(goroot_cmd, "$env:GOROOT = $null; if ($?) { Write-Output \"GOROOT_NOW=[$env:GOROOT]\" }");
@@ -2692,6 +2774,108 @@ foreach ($cmd in $cmds) {
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].root, win_clean_path(&home.join("work/app")));
             fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn windows_alien_venv_not_masked_by_global_pkgs_and_dirty_terminal_and_spares_work() {
+            let sandbox = clean_temp("win-needs-redteam");
+            let home = sandbox.join("A&B^user(1)=v2,test");
+            let py_dir = sandbox.join("Python312");
+            put(py_dir.join("python.exe"), "MZ");
+            let py312 = Install::sample(Runtime::Python, "3.12.10", &py_dir);
+
+            // 1. 项目自带不可信 `.venv`（`foreign = true`），即使本机全局 Python 已装同名包 `pypdf`，也绝不能短路判为 0 缺口！
+            let app = home.join("evil_repo");
+            put(app.join("requirements.txt"), "pypdf>=6.0\r\n");
+            put(app.join(r".venv\Scripts\python.exe"), "untrusted");
+            let global_env = Env {
+                exe: Some(py312.exe.clone()),
+                reusable: true,
+                ..Env::new(
+                    Kind::Global,
+                    Runtime::Python,
+                    py_dir.clone(),
+                    vec![Pkg { name: "pypdf".into(), version: "6.19.0".into(), direct: true, size: 0, shared: false }],
+                )
+            };
+            let alien_env = Env {
+                exe: Some(app.join(r".venv\Scripts\python.exe")),
+                foreign: true,
+                ..Env::new(Kind::Venv, Runtime::Python, app.join(".venv"), Vec::new())
+            };
+            let surveyed =
+                survey_projects(&home, std::slice::from_ref(&py312), &[global_env, alien_env], &[], &["evil_repo"]);
+            assert_eq!(surveyed[0].gaps.len(), 1, "全局已装包绝不能掩盖项目内的不可信 .venv");
+            assert!(surveyed[0].gaps[0].text.contains("不能放心用"), "{}", surveyed[0].gaps[0].text);
+            assert!(surveyed[0].gaps[0].fix.starts_with("Move-Item -LiteralPath "), "{}", surveyed[0].gaps[0].fix);
+            // 同时因 `py312.exe` 真实存在于磁盘，无 uv 时直调该绝对路径而非裸 `python`，规避外层激活的脏虚拟环境！
+            assert!(
+                surveyed[0].gaps[0].fix.contains(&format!("{} -m venv .venv", py312.exe.display())),
+                "已知全局解释器路径时应直调避免命中外层脏 venv: {}",
+                surveyed[0].gaps[0].fix
+            );
+
+            // 2. `spares` / `spare` 同版本择优：`D:\tool\node` 排在更深工程目录 `E:\CodaRemoteMobile\devtools\node` 前面，且两份均能列出。
+            let mut n_workspace =
+                Install::sample(Runtime::Node, "24.21.0", Path::new(r"E:\CodaRemoteMobile\devtools\node"));
+            n_workspace.health = Health::Unverified;
+            let mut n_tool = Install::sample(Runtime::Node, "24.21.0", Path::new(r"D:\tool\node"));
+            n_tool.health = Health::Unverified;
+            let list = [n_workspace, n_tool];
+            assert_eq!(spare(&list, Runtime::Node, |_| true).unwrap().root, Path::new(r"D:\tool\node"));
+            let all_spares = spares(&list, Runtime::Node, |_| true);
+            assert_eq!(
+                all_spares.iter().map(|i| i.root.as_path()).collect::<Vec<_>>(),
+                vec![Path::new(r"D:\tool\node"), Path::new(r"E:\CodaRemoteMobile\devtools\node")]
+            );
+
+            // 3. 脏终端 `VIRTUAL_ENV` 清理与无空格含 `&<>^|` 用户名调 `npm.cmd` 在真实 PS 5.1 中验证。
+            put(home.join("pipenv_dirty/Pipfile"), "[packages]\r\nsix = \"*\"\r\n");
+            let p_pipenv =
+                &survey_projects(&home, std::slice::from_ref(&py312), &[], &["pipenv"], &["pipenv_dirty"])[0];
+            assert_eq!(p_pipenv.gaps[0].fix, "$env:VIRTUAL_ENV = $null; if ($?) { pipenv install }");
+
+            let fake_npm = sandbox.join("fake_npm.cmd");
+            let out_txt = sandbox.join("captured_prefix.txt");
+            let ps_dump = sandbox.join("dump.ps1");
+            put(
+                ps_dump.clone(),
+                &format!(
+                    "[System.IO.File]::WriteAllText('{}', $env:npm_config_prefix + '|' + ($args -join ' '))\r\n",
+                    out_txt.display().to_string().replace('\'', "''")
+                ),
+            );
+            put(
+                fake_npm.clone(),
+                &format!(
+                    "@ECHO off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_dump.display()
+                ),
+            );
+            let npm_spelled = format!("npm={}", ui::CommandDialect::PowerShell.call_program(&fake_npm, &home));
+            put(home.join("need_pnpm/package.json"), r#"{"dependencies":{"a":"1"}}"#);
+            put(home.join("need_pnpm/pnpm-lock.yaml"), "");
+            let p_npm = &survey_projects(
+                &home,
+                std::slice::from_ref(&Install::sample(Runtime::Node, "22.11.0", &sandbox.join("node22"))),
+                &[],
+                &[&npm_spelled, "系统的"],
+                &["need_pnpm"],
+            )[0];
+            let fix_cmd = &p_npm.gaps[0].fix;
+            let ps_out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", fix_cmd])
+                .output()
+                .unwrap();
+            assert!(ps_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ps_out.stderr));
+            let captured = fs::read_to_string(&out_txt).unwrap();
+            assert_eq!(
+                captured.trim(),
+                format!("{}|install -g pnpm", home.join(r"AppData\Roaming\npm").display()),
+                "含 `&<>^|` 的无空格路径通过 $env:npm_config_prefix 完整传入 .cmd 不被截断"
+            );
+
+            fs::remove_dir_all(sandbox).unwrap();
         }
     }
 }

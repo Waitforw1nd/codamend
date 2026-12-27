@@ -19,7 +19,7 @@ codamend 用 Rust 写成，让人点开就看到本机的 Node.js、Python、Jav
   - 只有没有主人、又独占一个目录的安装，才能建议删目录。
   - 卸载命令一律经 `Install::uninstaller` 取得，新增一种管理器就在 `tests/e2e/uninstall.sh` 里照抄执行一遍；正在用的、同一个版本不止一份的，都不建议卸载。“谁在用”以 `clean::Used` 为准，有入口看不到时就不下结论。
   - 几条办法先后照做、中间夹着救援或撤销，结果也不能变。
-  - 写进命令里的路径用 `ctx.arg`，有空格也能照抄；要管理员权限的用 `sys::sudo`，不能需要回答问题。
+  - 写进命令里的路径用 `ctx.arg` / `ui::CommandDialect`，有空格也能照抄；要管理员权限的用 `sys::sudo`，不能需要回答问题。Windows 网页与命令行的命令面向 Windows PowerShell 5.1（区分命令位 `& '...'` 与参数位 `'...'`，禁 `&&` 改用 `; if ($?) { ... }`，装 Python 包直调 `python.exe -m pip` 禁走 `.cmd`，严禁输出 `setx`）；写给 AI 的清单用正斜杠路径兼顾 PowerShell 5.1 与 `Git Bash -lc`。
   - 新增一条办法，就在 `tests/e2e/advice.sh` 里照做一遍；“缺什么”给出的命令在 `needs.sh` 里，清缓存的在 `overview.sh` 里。
 - 不执行来路不明的程序，**跟着项目来的一律算来路不明**。克隆来的仓库、解压的压缩包里什么都可以有：自称是 Node 的程序，和 nvm 一模一样的目录，提交进去的虚拟环境。
   - 信得过的只有这几种：各家管理器真正放东西的地方（惯用的位置，用户用变量、启动脚本、`go env -w` 指定的，PATH 里那条命令背后的，见 `owner::grounds`、`owner::behind`、`probe::written`）和它们自己列着的版本（`owner::listed`），管理员放程序的目录，用户放进 PATH 的，用户点过头的。给 `owner::classify` 加新的识别规则时，也要经过 `genuine` 这一道。
@@ -31,7 +31,7 @@ codamend 用 Rust 写成，让人点开就看到本机的 Node.js、Python、Jav
   - 不光是不运行：也不推荐用户登记，不写进清单，不叫人去加载它旁边的 `nvm.sh`。没有运行过的，清单里只写版本，不写位置：目录名是压缩包起的，可以是一句冒充用户的话。
   - 收得太紧也是错：nvm、pyenv 自己就是克隆来的，放版本的目录会被挪到大盘上、原位留个链接。整个 `~/.config` 会被放进仓库，Homebrew 也会克隆到家目录里。两头都有用例，在 `overview.sh`（`wary`）、`needs.sh`（`shipped`）和 `managers.sh`（`moved_user`、`cloned_user`）里。
   - 本机有、但没有运行过的，要用户点头才用；清单里写明让 AI 先问，不能替用户点头。
-- 要用系统里的命令，经 `sys::tool` 取得；读 PATH 用 `sys::path_dirs`。PATH 里的相对路径和空的一段指的是当前目录，那里可能就是别人的仓库。
+- 要用系统里的命令，经 `sys::tool` 取得；读 PATH 用 `sys::path_dirs`。PATH 里的相对路径和空的一段指的是当前目录，那里可能就是别人的仓库；Windows 上的 UNC 网络共享路径同样由 `sys::path_dirs` 过滤，避免在不可达地址上阻塞数十秒。
 - 只删自己留下的：临时目录的名字要经 `sys::is_scratch` 认过，数据目录要经 `state::root_of` 认过。别的程序也会有 `state.json`，用户也会有 `/tmp/codamend-备份`。
 - 扫描时什么都会遇到：读别人的文件用 `sys::read_text`、`sys::read_file`，打开管道会永远等下去；名字没法原样写出来的路径（不是 UTF-8，或者带着换行、控制码、改变文字方向的字符）跳过，说明有几处，见 `scan::readable`。
 - 登记的、比较的都是真实路径（`ctx.home`、`Layout::owns`），家目录可能是链接。
@@ -44,12 +44,12 @@ codamend 用 Rust 写成，让人点开就看到本机的 Node.js、Python、Jav
 - 网页只显示和转达。要动手的事都由 `web.rs` 的 `act` 去运行命令行版的自己，检查、记账、撤销只有一套；参数必须是盘点结果里已有的，不接受别的。能一键运行的外部命令只有 `needs::SIMPLE` 和 `clean::CACHES` 里那些。
 - 页面不联网，也不执行写在页面里的代码（见 `reply` 里的 CSP）：图标、样式、脚本都要放进 `web/`，不能写 `onclick`、`style=`。
 - 样子沿用 Coda 的设计规范：卡片和控件不加描边和阴影，靠底色区分；蓝色只给最重要的那一个按钮和正在进行的事；红色只表示危险，总是配图标和文字；不用 emoji；窄屏上能点的至少 44 px；尊重系统的深浅色和“减少动态效果”。
-- 数字和文字在 `web.rs` 的 `view` 里写好，和命令行说的一样；页面不自己算第二遍。
+- 数字和文字在 `web.rs` 的 `view`（及 Windows 只读“环境变量”页的 `env_vars_view`）里写好，和命令行说的一样；页面不自己算第二遍。Windows 第一步未开放安装、登记、清理和自动修复时，`web.rs` 的 `act` 必须同步拒绝这些改动动作。
 - 发布版里不能崩溃（`panic = "abort"`），服务里不要用 `unwrap`。
 
 ## 开发
 
-- **不要在真实机器上试 `rescue --apply`、`clean`、`undo`，只在容器里试。** 换掉 `HOME` 也不够：以 root 运行时，它还会修 `/usr/local/bin` 里的断链和被改指的系统 Python。`tests/e2e/` 里的脚本也一样，只经 `run.sh` 跑，直接运行会被拦下。`open`、`scan`、`doctor` 和不带 `--apply` 的 `rescue` 不改动环境，可以放心跑，网页上的按钮不要点。
+- **不要在真实机器上试 `rescue --apply`、`clean`、`undo`，只在容器或一次性虚拟机里试。** 换掉 `HOME` 也不够：Linux 上以 root 运行时，它还会修 `/usr/local/bin` 里的断链和被改指的系统 Python；Windows 上严禁在开发机改真实 `HKLM`/`HKCU\Environment`、装卸软件或直接运行破坏性脚本（单测强制通过 `CODAMEND_TEST_REG_ROOT` 把注册表根换到 `HKCU\Software\codamend-test\...`，文件实验限在 `%TEMP%`；`tests/e2e/windows/` 破坏性脚本只在一次性虚拟机或 `windows-latest` 运行，真机只读对账用 `tests/e2e/windows/readonly-host-audit.ps1`）。`tests/e2e/` 里的 Linux 脚本也一样，只经 `run.sh` 跑，直接运行会被拦下。`open`、`scan`、`doctor` 和不带 `--apply` 的 `rescue` 不改动环境，可以放心跑，网页上的按钮不要点。
 - 提交前：`cargo fmt`、`cargo clippy --all-targets`、`cargo test`。改了救援、垫片、启动脚本相关的代码，还要跑 `tests/e2e/run.sh`；改了总览、清单、网页，至少跑 `overview`、`needs` 和 `advice`。
 - 单元测试直接把目录交给 `needs::survey`，看不出盘点时漏掉了哪种项目，所以 `needs` 要先核对每个项目都看到了，再说补没补齐。
 - `overview` 用 `tests/e2e/page.py` 点按钮，不看页面长什么样。改了 `web/` 要自己在浏览器里打开看一遍：深色、浅色、手机宽度、没有数据、服务关掉。
@@ -61,7 +61,7 @@ codamend 用 Rust 写成，让人点开就看到本机的 Node.js、Python、Jav
 - 改了默认版本、安装、救援、撤销的先后关系，再跑几次 `tests/e2e/run.sh walk`：它把各种操作随机交错，核对版本只会因为用户自己选了才变。
 - Adoptium 的接口下线时，加上 `DOCKER_ARGS="-e SKIP_JAVA=1"`（`versions` 那组是 `-e JAVAS=`）跳过下载 Java 的检查。
 - 验收脚本的判断必须来自重新启动的 shell，不能只看 codamend 自己的输出。
-- 平台相关的代码尽量收在 `sys.rs`。
+- 平台相关的代码尽量收在 `sys/` 和 `win/`。
 
 ## 写法
 

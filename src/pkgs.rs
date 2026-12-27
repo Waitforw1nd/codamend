@@ -748,7 +748,9 @@ fn born(root: &Path) -> Option<PathBuf> {
         // 新的写法里还有一行 `VIRTUAL_ENV=$(cygpath /home/u/app/.venv)`，只取里面的路径。
         let place = |line: &str| {
             let value = line.trim().trim_start_matches("export ").strip_prefix("VIRTUAL_ENV=")?;
-            Some(sys::noted_path(value[value.find('/')?..].trim_end_matches(['"', '\'', ')', ';', ' '])))
+            let raw = value[value.find('/')?..].trim_end_matches(['"', '\'', ')', ';', ' ']);
+            let unescaped = raw.replace("'\"'\"'", "'").replace(r"'\''", "'");
+            Some(sys::noted_path(&unescaped))
         };
         let mut places = text.lines().filter_map(place);
         let first = places.next()??;
@@ -1011,7 +1013,7 @@ fn win_env_any(env: owner::Env, keys: &[&str]) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn win_is_real_home(home: &Path) -> bool {
-    sys::home_dir().is_some_and(|real| win_path_key(&sys::real_path(&real)) == win_path_key(&sys::real_path(home)))
+    sys::is_real_profile_home(home)
 }
 
 #[cfg(windows)]
@@ -1088,10 +1090,21 @@ fn win_born(root: &Path) -> Option<PathBuf> {
         sys::noted_path(trimmed)
     };
 
-    let strip_quotes = |s: &str| -> String {
+    let strip_sh_quotes = |s: &str| -> String {
         let t = s.trim();
         if let Some(inner) = t.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
-            inner.replace(r"'\''", "'")
+            inner.replace("'\"'\"'", "'").replace(r"'\''", "'")
+        } else if let Some(inner) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            inner.to_owned()
+        } else {
+            t.trim_end_matches([';', ' ']).to_owned()
+        }
+    };
+
+    let strip_ps1_quotes = |s: &str| -> String {
+        let t = s.trim();
+        if let Some(inner) = t.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+            inner.replace("''", "'")
         } else if let Some(inner) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
             inner.to_owned()
         } else {
@@ -1117,9 +1130,9 @@ fn win_born(root: &Path) -> Option<PathBuf> {
                 let Some((_, rest)) = arg.split_once(char::is_whitespace) else { return Some(None) };
                 arg = rest.trim_start();
             }
-            strip_quotes(arg)
+            strip_sh_quotes(arg)
         } else {
-            strip_quotes(value)
+            strip_sh_quotes(value)
         };
         Some(local_drive_path(&raw))
     };
@@ -1133,7 +1146,7 @@ fn win_born(root: &Path) -> Option<PathBuf> {
             let (_, after_in) = lower.split_once(" in (")?;
             let offset = t.len() - after_in.len();
             let close = t[offset..].find(')')?;
-            let raw = strip_quotes(&t[offset..offset + close]);
+            let raw = strip_sh_quotes(&t[offset..offset + close]);
             return Some(local_drive_path(&raw));
         }
         let rest = lower.strip_prefix("set ")?;
@@ -1148,7 +1161,7 @@ fn win_born(root: &Path) -> Option<PathBuf> {
         if v.starts_with('%') {
             return None;
         }
-        Some(local_drive_path(&strip_quotes(v)))
+        Some(local_drive_path(&strip_sh_quotes(v)))
     };
 
     // 解析 `Scripts\Activate.ps1`（仅提取单/双引号包裹的字面路径，跳过 `$env:VIRTUAL_ENV = $VenvDir` 变量赋值）
@@ -1161,7 +1174,7 @@ fn win_born(root: &Path) -> Option<PathBuf> {
         if rhs.starts_with('$') || rhs.starts_with('(') {
             return None;
         }
-        let raw = strip_quotes(rhs);
+        let raw = strip_ps1_quotes(rhs);
         if raw.contains('$') {
             return None;
         }
@@ -2635,5 +2648,35 @@ mod tests {
         let _ = fs::remove_dir(&junc_loop);
         let _ = fs::remove_dir(&junc_pkg);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_born_recognizes_single_quoted_paths_from_python_venv_and_uv() {
+        let sandbox = sys::real_path(&sys::temp_dir("win-born-quote"));
+        let home = sandbox.join("home");
+        let proj = home.join("张三 '测试' [v1] 项目");
+        let venv_dir = proj.join(".venv");
+        fs::create_dir_all(venv_dir.join("Scripts")).unwrap();
+        fs::create_dir_all(venv_dir.join(r"Lib\site-packages")).unwrap();
+        fs::write(venv_dir.join("pyvenv.cfg"), "version = 3.12.10\r\n").unwrap();
+        fs::write(venv_dir.join(r"Scripts\python.exe"), "MZ").unwrap();
+
+        // CPython `venv` 与 `uv venv` 在含单引号路径下生成的 `Scripts\activate` 使用 `shlex.quote` 的 `'"'"'` 转义
+        let shlex_escaped = venv_dir.display().to_string().replace('\'', "'\"'\"'");
+        let ps1_escaped = venv_dir.display().to_string().replace('\'', "''");
+        fs::write(
+            venv_dir.join(r"Scripts\activate"),
+            format!("VIRTUAL_ENV='{shlex_escaped}'\nVIRTUAL_ENV=$(cygpath -u \"$VIRTUAL_ENV\")\nexport VIRTUAL_ENV\n"),
+        )
+        .unwrap();
+        fs::write(venv_dir.join(r"Scripts\activate.bat"), format!("@set \"VIRTUAL_ENV={}\"\r\n", venv_dir.display()))
+            .unwrap();
+        fs::write(venv_dir.join(r"Scripts\Activate.ps1"), format!("$env:VIRTUAL_ENV = '{ps1_escaped}'\r\n")).unwrap();
+
+        assert_eq!(born(&venv_dir), Some(venv_dir.clone()));
+        assert!(!foreign(&home, &venv_dir, true), "本机在含单引号路径下新建的 .venv 绝不能误判为 foreign");
+
+        fs::remove_dir_all(sandbox).unwrap();
     }
 }

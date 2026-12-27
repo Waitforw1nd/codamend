@@ -128,7 +128,7 @@ impl Lister {
 
     pub fn table(&mut self, path: &[PathBuf]) -> Table {
         let mut table = Table::new();
-        for dir in path.iter().filter(|d| d.is_absolute()) {
+        for dir in path.iter().filter(|d| sys::is_local_drive_path(d)) {
             for (cmd, file_name) in self.commands(dir).iter() {
                 table.entry(cmd.clone()).or_insert_with(|| dir.join(file_name));
             }

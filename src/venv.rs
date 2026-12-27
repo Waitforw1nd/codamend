@@ -51,7 +51,7 @@ pub fn python(root: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        root.join("Scripts/python.exe")
+        root.join("Scripts").join("python.exe")
     }
 }
 
@@ -64,7 +64,7 @@ pub fn pythonw(root: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        root.join("Scripts/pythonw.exe")
+        root.join("Scripts").join("pythonw.exe")
     }
 }
 
@@ -76,7 +76,7 @@ pub fn activate(root: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        root.join("Scripts/activate")
+        root.join("Scripts").join("activate")
     }
 }
 
@@ -449,6 +449,7 @@ mod win_tests {
         .unwrap();
 
         assert!(is_alone(&root));
+        assert!(!python(&root).display().to_string().contains('/'), "Windows 虚拟环境解释器路径不应混入正斜杠");
         assert!(!carries(&root));
         assert!(!is_rigged(&root));
         assert_eq!(base(&root), Some(base_exe.clone()));

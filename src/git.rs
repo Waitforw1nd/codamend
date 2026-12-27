@@ -30,17 +30,74 @@ type Stamp = Vec<Option<(SystemTime, u64)>>;
 pub fn tracks(path: &Path) -> bool {
     let Some(repo) = path.ancestors().skip(1).find(|up| up.join(".git").exists()) else { return false };
     let place = path.strip_prefix(repo).unwrap_or(path).components().map(|part| part.as_os_str().to_str());
-    // 索引里一律用正斜杠。
+    // 索引里一律用正斜杠；Windows 文件系统大小写不敏感，统一折叠后再比对，防止改名成 `.VENV` 绕过。
     let Some(place) = place.collect::<Option<Vec<_>>>().map(|place| place.join("/")) else { return false };
+    let folded = String::from_utf8(fold_case(place.as_bytes())).unwrap_or(place);
     let held = committed(repo);
-    let mut ups = place.match_indices('/').map(|(at, _)| &place[..at]).chain([place.as_str()]);
-    held.dirs.contains(place.as_bytes()) || ups.any(|up| held.items.contains(up.as_bytes()))
+    let mut ups = folded.match_indices('/').map(|(at, _)| &folded[..at]).chain([folded.as_str()]);
+    held.dirs.contains(folded.as_bytes()) || ups.any(|up| held.items.contains(up.as_bytes()))
 }
 
-/// 提交了它，就是把虚拟环境提交进去了。
+fn fold_case(bytes: &[u8]) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        bytes.to_vec()
+    }
+    #[cfg(windows)]
+    {
+        if bytes.is_ascii() {
+            bytes.to_ascii_lowercase()
+        } else {
+            std::str::from_utf8(bytes).map_or_else(|_| bytes.to_ascii_lowercase(), |s| s.to_lowercase().into_bytes())
+        }
+    }
+}
+
+/// 提交了它，就是把虚拟环境或可执行工具链提交进去了（普通源码文本不逐个记，避免几十万文件的大仓库占满内存）。
 fn is_telling(name: &[u8]) -> bool {
     let file = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
-    file == b"pyvenv.cfg" || file.starts_with(b"python")
+    let lower = file.to_ascii_lowercase();
+    let f = lower.as_slice();
+    if f == b"pyvenv.cfg" || f.starts_with(b"python") {
+        return true;
+    }
+    if let Some(dot) = f.iter().rposition(|b| *b == b'.') {
+        let ext = &f[dot + 1..];
+        if matches!(ext, b"exe" | b"cmd" | b"bat" | b"com" | b"ps1" | b"dll" | b"sh" | b"py" | b"js" | b"cjs" | b"mjs")
+        {
+            return true;
+        }
+    }
+    matches!(
+        f,
+        b"node"
+            | b"npm"
+            | b"npx"
+            | b"corepack"
+            | b"pnpm"
+            | b"yarn"
+            | b"bun"
+            | b"uv"
+            | b"pip"
+            | b"pip3"
+            | b"pipx"
+            | b"poetry"
+            | b"pipenv"
+            | b"conda"
+            | b"java"
+            | b"javac"
+            | b"mvn"
+            | b"gradle"
+            | b"go"
+            | b"gofmt"
+            | b"git"
+            | b"gh"
+            | b"pwsh"
+            | b"bash"
+            | b"zsh"
+            | b"fish"
+            | b"sh"
+    )
 }
 
 /// 大仓库的索引有几十 MB，里面又可能有上百个虚拟环境，不能每问一次就读一遍。
@@ -118,13 +175,15 @@ fn held_in(index: &[u8], hash: usize) -> Option<Held> {
         if name.len().min(0xfff) != length {
             return None;
         }
+        // 第四版前缀压缩按索引原始字节截断，`name` 必须保持原样；折叠后的 `key` 单独存入集合。
+        let key = fold_case(&name);
         // 分成两个文件的，这里只写着哪一条变了，名字是空的。
-        if (link || is_telling(&name)) && !name.is_empty() {
-            room = room.checked_sub(name.len())?;
-            items.insert(name.clone());
+        if (link || is_telling(&key)) && !key.is_empty() {
+            room = room.checked_sub(key.len())?;
+            items.insert(key.clone());
         }
         // 挨着的文件多半在同一个目录里，记过的不用再往上看。
-        let mut dir = name.as_slice();
+        let mut dir = key.as_slice();
         while let Some(slash) = dir.iter().rposition(|b| *b == b'/') {
             dir = &dir[..slash];
             if dirs.contains(dir) {
@@ -213,6 +272,55 @@ mod tests {
             assert!(Command::new("mkfifo").arg(repo.join("real/index")).status().unwrap().success());
             assert!(!seen(".venv"));
         }
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn tracks_committed_executables_and_folds_case_on_windows() {
+        let repo = sys::real_path(&sys::temp_dir("git-exe"));
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            cmd.current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            fs::remove_dir_all(repo).unwrap();
+            return;
+        }
+        for rel in [
+            "tools/pwsh.exe",
+            "tools/pwsh.dll",
+            "cmd/git.exe",
+            "bin/node.exe",
+            "Scripts/npm.cmd",
+            ".venv/pyvenv.cfg",
+            "docs/readme.txt",
+        ] {
+            let p = repo.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "stub").unwrap();
+        }
+        assert!(git(&["add", "-f", "."]));
+
+        assert!(tracks(&repo.join("tools/pwsh.exe")));
+        assert!(tracks(&repo.join("cmd/git.exe")));
+        assert!(tracks(&repo.join("bin/node.exe")));
+        assert!(tracks(&repo.join("Scripts/npm.cmd")));
+        assert!(!tracks(&repo.join("docs/readme.txt")), "普通文本文件不逐条计入 items");
+        assert!(!tracks(&repo.join("tools/untracked.exe")));
+
+        #[cfg(windows)]
+        {
+            assert!(tracks(&repo.join(".VENV")), "NTFS 大小写变体 .VENV 必须同样命中 git::tracks");
+            assert!(tracks(&repo.join(".VENV/PYVENV.CFG")));
+            assert!(tracks(&repo.join("TOOLS/PWSH.EXE")));
+            assert!(tracks(&repo.join("CMD/GIT.EXE")));
+        }
+
         fs::remove_dir_all(repo).unwrap();
     }
 }

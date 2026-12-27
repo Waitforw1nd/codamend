@@ -2330,7 +2330,12 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
         }
     }
 
-    // 7. IDE 或第三方宿主软件内嵌的私有运行时（优先于官方 MSI 安装包，防止把宿主软件自身的 MSI 当作运行时安装包）。
+    // 7. IDE、Web 服务目录（`<Drive>:\inetpub`）或服务账户目录（`IUSR`/`NETWORK SERVICE` 等）绝不作为独立安装推荐给用户。
+    #[cfg(windows)]
+    if !on_path && is_win_inetpub_or_service(root, &lower) {
+        return own(OwnerKind::Bundled, "应用自带");
+    }
+
     let is_bundled =
         BUNDLED.iter().any(|m| path.contains(m) || (cfg!(windows) && lower.contains(&m.to_ascii_lowercase()))) || {
             #[cfg(windows)]
@@ -2381,6 +2386,15 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
         return own(OwnerKind::Bundled, "应用自带");
     }
     own(OwnerKind::Standalone, "独立安装")
+}
+
+#[cfg(windows)]
+fn is_win_inetpub_or_service(root: &Path, lower_with_slash: &str) -> bool {
+    let b = lower_with_slash.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && lower_with_slash[2..].starts_with("/inetpub/") {
+        return true;
+    }
+    root.exists() && win_imp::is_of_service(root)
 }
 
 fn build_keeper_remove(k: &Keeper, _rt: Runtime, version: &Version, root: &Path, home: &Path) -> Option<String> {
@@ -6016,5 +6030,19 @@ mod tests {
         assert_eq!(project(&base.join(".tools/node"), &home), Some(base.as_path()));
         assert_eq!(project(&base, &home), Some(base.as_path()), "根目录自己就是仓库的也算");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_inetpub_web_roots_are_not_standalone_or_adoptable() {
+        let v = Version::parse(Runtime::Node, "20.11.0").unwrap();
+        let home = Path::new(r"C:\Users\Alice");
+        let managed = Path::new(r"C:\Users\Alice\.codamend\installs");
+        for web_dir in [r"C:\inetpub\wwwroot", r"C:\inetpub\wwwroot\node", r"D:\InetPub\site\bin\node"] {
+            let p = Place { managed, home, on_path: false, grounds: &[], installers: &[] };
+            let o = classify(Runtime::Node, &v, Path::new(web_dir), p);
+            assert_eq!(o.kind, OwnerKind::Bundled, "{web_dir} 不得归为 Standalone");
+            assert!(!o.adoptable(), "{web_dir} 绝不能推荐用户或 AI 登记");
+        }
     }
 }

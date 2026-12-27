@@ -1,6 +1,6 @@
 # 移植到 Windows 和 macOS
 
-目前只有 Linux 版。这份文档写给在真机上做移植的人：哪些能直接用，哪些要重写，每个平台有哪些坑。先读 [design.md](design.md)，三条不变量在任何平台都不能放松。
+目前已有 Linux 版与 Windows 第一步只读版；Windows 第二步（补缺）、第三步（修复）与 macOS 版待完成。这份文档写给在真机上做移植的人：哪些能直接用，哪些要重写，每个平台有哪些坑。先读 [design.md](design.md)，三条不变量在任何平台都不能放松。
 
 Windows 的真机只读实测与各工具源码核查已写回本文；第三步修复及受限于一次性环境尚未动态跑过的环节仍标明“未验证”。macOS 方案还没有在真机上验证过。
 
@@ -10,8 +10,8 @@ Windows 版可以直接用 [windows-prompt.md](windows-prompt.md) 里写好的�
 
 顺序和 [design.md](design.md) 的“出发点”一样：先看清，再补缺，再修。看清只读磁盘，每个人都用得上，也不会弄坏东西，做完就能单独发布。
 
-1. 在目标机器上 `cargo build`，把编译不过的地方补齐。`sys.rs` 是主要的一处，其余见下表。Windows 的情况已经在 Linux 上查过（`cargo check --target x86_64-pc-windows-gnu`）：依赖全部能编译，本项目有 66 处报错，60 处在 `sys.rs`，其余在 `probe.rs`（3）和 `journal.rs`（3）。
-2. 先只做只读的部分：`open`、不带参数的 `codamend`、`have`、`agents`、`scan`、`doctor`。拿几台真实的乱机器跑，自己另外找一遍磁盘来对照（`tests/e2e/overview.sh` 就是这么做的，它找出过整类漏掉的 conda 环境）。
+1. **（Windows 已完成）** 拆分平台层并在目标机器上打通编译。`sys.rs` 已拆分为 `sys/mod.rs`、`sys/unix.rs`（与原 Linux 版零差异）和 `sys/windows/`（`fs.rs`、`host.rs`、`process.rs`），并新增 `win/`（`registry.rs`、`vars.rs`），在 Windows MSVC + 静态 CRT 下全目标零警告编译通过。
+2. **（Windows 已完成）** 先把只读的部分做扎实并单独可发布：`open`（含双击 `FreeConsole` 零黑框、`open --pin` 开始菜单快捷方式、只读“环境变量”页）、不带参数的 `codamend`、`have`、`agents`、`scan`、`doctor` 与 `clean` 只读报告。已在真实 Windows 机器上与独立 PowerShell 磁盘/注册表枚举脚本逐项对账验收。
 3. 再做 `install` 和清缓存。
 4. 最后做 `rescue`。先写“改完不对就还原”，后写“怎么改”。
 5. 照着 `tests/e2e/` 搭一个能反复弄乱、反复重置的环境。Windows 11 家庭版原生没有 Windows Sandbox，公开仓库在 GitHub 账号存在账单锁定时也无法分配 `windows-latest` 运行器，因此 Windows 测试分两层：本地单测强制通过参数或环境变量（如 `CODAMEND_TEST_REG_ROOT`）把注册表根换到 `HKCU\Software\codamend-test\...`，文件实验限在 `%TEMP%` 临时目录；改真实 `HKLM`/`HKCU\Environment`、装卸 `.msi`、提权、新建普通账户的破坏性端到端测试只在一次性虚拟机快照、Sandbox 或解锁后的 `windows-latest` 中运行，脚本首行必须检查一次性环境哨兵，发现开发机工作区立即拒绝退出。macOS 用虚拟机快照。

@@ -297,7 +297,12 @@ fn ensure_windows_step1_supported(cmd: Option<&Cmd>) -> Result<()> {
         }
         Some(Cmd::Install { .. }) => {
             bail!(
-                "Windows 版的运行时下载安装（install）将在后续步骤开放；已自行安装的版本可用 codamend adopt <目录> 登记"
+                "Windows 版的运行时下载安装（install）将在后续步骤开放；目前可运行 codamend have <运行时> 查看本机已有位置"
+            )
+        }
+        Some(Cmd::Adopt { .. }) => {
+            bail!(
+                "Windows 版的外部运行时登记（adopt）将在后续步骤开放；确认目录可信后可直接按路径调用，或将其加入用户 Path"
             )
         }
         Some(Cmd::Uninstall { .. }) => {
@@ -764,7 +769,10 @@ fn outline(ctx: &Ctx, plan: &Plan) -> Vec<Part> {
     let mut out = vec![part(format!("登记 {} 份现有安装，不下载、不搬动", plan.adopt.len()), adopted)];
     if !plan.dropped.is_empty() {
         let rows = plan.dropped.iter().map(|i| vec![i.spec(), ctx.show(&i.root)]).collect();
+        #[cfg(unix)]
         let note = "以前登记过，但它在一个项目里，多半是跟着仓库来的。确实要用：codamend adopt <目录>";
+        #[cfg(windows)]
+        let note = "以前登记过，但它在一个项目里，多半是跟着仓库来的，不再当作全局工具登记";
         out.push(Part { notes: vec![note.into()], ..part("不再登记", rows) });
     }
 
@@ -839,7 +847,10 @@ fn outline(ctx: &Ctx, plan: &Plan) -> Vec<Part> {
         out.push(follows);
     }
     if !plan.unknown.is_empty() {
+        #[cfg(unix)]
         let title = "没有登记（不在 PATH 里，来源不明，没有运行过）。确认可信后：codamend adopt <目录>";
+        #[cfg(windows)]
+        let title = "没有登记（不在 PATH 里，来源不明，没有运行过）";
         out.push(part(title, plan.unknown.iter().map(|i| vec![i.spec(), ctx.show(&i.root)]).collect()));
     }
     if plan.is_noop() {
@@ -865,7 +876,10 @@ fn changed(plan: &Plan) -> Part {
         let same = |i: &&Install| i.runtime == Runtime::Java && i.version == *old;
         let how = match plan.adopt.iter().find(same) {
             Some(i) => format!("想都用 {old}：codamend rescue --default {}", i.spec()),
+            #[cfg(unix)]
             None => format!("{old} 那份不在固定的位置，没法登记。想都用它，先挪好再运行 codamend adopt <目录>"),
+            #[cfg(windows)]
+            None => format!("{old} 那份不在固定的位置，没法登记"),
         };
         out.notes.push(format!("Maven、Gradle 跟着 JAVA_HOME 走。{how}"));
     }
@@ -1054,7 +1068,10 @@ fn ls(ctx: &Ctx, json: bool) -> Result<()> {
         })
         .collect();
     table(0, &rows);
+    #[cfg(unix)]
     say!("\n{} 默认版本。切换：codamend use node@<版本>", green("●"));
+    #[cfg(windows)]
+    say!("\n{} 当前终端命中的版本", green("●"));
     Ok(())
 }
 
@@ -1602,7 +1619,11 @@ fn home(ctx: &mut Ctx) -> Result<()> {
     }
     for i in Runtime::ALL.into_iter().filter_map(|rt| o.unproven(rt)) {
         let text = format!("有一份 {} {} 没有运行过，要你确认：{}", i.runtime.label(), i.version, ctx.show(&i.root));
-        add("本机", text, &format!("codamend adopt {}", ctx.arg(&i.root)));
+        #[cfg(unix)]
+        let how = format!("codamend adopt {}", ctx.arg(&i.root));
+        #[cfg(windows)]
+        let how = format!("codamend have {}", i.runtime.id());
+        add("本机", text, &how);
     }
     let absent = o.wanting();
     if !absent.is_empty() {
@@ -1673,7 +1694,10 @@ fn here(ctx: &mut Ctx, o: &Overview) -> Vec<(String, String)> {
                 let what = route.install.as_ref().map_or_else(|| ctx.show(&route.program), label);
                 (format!("{} {what}，{why}", rt.command()), String::new())
             }
+            #[cfg(unix)]
             Err(e) => (red(e.to_string().lines().next().unwrap_or_default()), "codamend install".into()),
+            #[cfg(windows)]
+            Err(e) => (red(e.to_string().lines().next().unwrap_or_default()), String::new()),
         });
     }
     let project = o.projects.iter().filter(|p| dir.starts_with(&p.root)).max_by_key(|p| p.root.as_os_str().len());
@@ -1765,6 +1789,7 @@ mod tests {
         for blocked in [
             Cmd::Rescue { apply: true, retire: Vec::new(), defaults: Vec::new(), json: false },
             Cmd::Install { specs: vec!["node@20".into()], fresh: false },
+            Cmd::Adopt { paths: vec![PathBuf::from(r"D:\tool\node")] },
             Cmd::Uninstall { spec: "node@20.0.0".into() },
             Cmd::Use { spec: "node@20".into(), project: false },
             Cmd::Exec { with: vec!["node@20".into()], command: vec![OsString::from("node")] },

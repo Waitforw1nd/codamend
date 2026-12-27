@@ -1680,6 +1680,17 @@ dialog.ask .stack {
     grid-template-columns: 100px minmax(0, 1fr) 60px;
   }
 
+  a.meter {
+    min-height: 44px;
+    align-content: center;
+  }
+
+  .about {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
   dialog {
     padding: 20px;
   }

@@ -780,14 +780,21 @@ pub fn find(ctx: &Ctx, text: &str, env: &Vars) -> Vec<Place> {
                 copy,
             }
         }));
-        if out.iter().all(|p| !p.unfit.is_empty())
-            && let Some(i) = needs::spare(installs, rt, wanted)
-        {
-            let copy = format!("codamend adopt {}", ctx.arg(&i.root));
-            let (version, place) = (i.version.to_string(), format!("{}，没有运行过，说不准来路", show(&i.root)));
-            out.push(Place {
-                version, place, how: format!("确认可信后登记：{copy}"), copy, ..Place::default()
-            });
+        if out.iter().all(|p| !p.unfit.is_empty()) {
+            for i in needs::spares(installs, rt, wanted) {
+                let (version, place) = (i.version.to_string(), format!("{}，没有运行过，说不准来路", show(&i.root)));
+                #[cfg(unix)]
+                let (how, copy) = {
+                    let copy = format!("codamend adopt {}", ctx.arg(&i.root));
+                    (format!("确认可信后登记：{copy}"), copy)
+                };
+                #[cfg(windows)]
+                let (how, copy) = {
+                    let exe = call_program_text(ctx, &i.exe);
+                    (format!("未经用户同意不得运行；确认可信后可用 {exe}"), String::new())
+                };
+                out.push(Place { version, place, how, copy, ..Place::default() });
+            }
         }
         out.sort_by_key(|p| !p.unfit.is_empty());
         return out;
@@ -964,8 +971,7 @@ fn win_pathext() -> Vec<String> {
 
 #[cfg(windows)]
 fn win_beside(home: &Path, installs: &[Install], cmd: &str) -> Option<PathBuf> {
-    let is_real_home = sys::home_dir().is_some_and(|h| same_exec_path(&sys::real_path(&h), &sys::real_path(home)));
-    let drives = if is_real_home { win_fixed_drives() } else { Vec::new() };
+    let drives = if sys::is_real_profile_home(home) { win_fixed_drives() } else { Vec::new() };
     win_beside_with_drives(home, installs, &drives, cmd)
 }
 
@@ -1010,16 +1016,16 @@ fn win_beside_with_drives(home: &Path, installs: &[Install], drives: &[PathBuf],
     None
 }
 
-/// `C:\` 等盘根下新建目录普通用户可写，克隆在 `C:\Python3-tools`、`C:\Go` 的仓库绝不能当成可信工具推荐给 AI。
+/// `C:\` 与非系统盘 `D:\Program Files` 普通用户都可能可写，必须同时校验可读/无注入字符、DACL 保护与非项目仓库。
 #[cfg(windows)]
 fn win_beside_trusted(found: &Path, bin_dir: &Path, home: &Path, under_program_files: bool) -> bool {
-    if git::tracks(found) {
+    if !scan::readable(found) || !agents::clean(found) || git::tracks(found) {
         return false;
     }
-    if under_program_files {
-        return true;
-    }
     let root = win_install_root_of(bin_dir);
+    if under_program_files && !owner::installed(bin_dir) {
+        return false;
+    }
     !owner::stray(root, home) && !owner::stray(bin_dir, home)
 }
 
@@ -1546,6 +1552,58 @@ mod tests {
             win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "pip"),
             Some(clean_py.join("pip.exe"))
         );
+
+        // 4. 非系统盘用户可写的伪造 `Program Files\Git\cmd\git.exe` 仓库及通配符下的反引号提示词注入目录均必须拒绝
+        let fake_pf_git = fake_drive.join(r"Program Files\Git");
+        fs::create_dir_all(fake_pf_git.join(".git")).unwrap();
+        fs::create_dir_all(fake_pf_git.join("cmd")).unwrap();
+        fs::write(fake_pf_git.join(r"cmd\git.exe"), "MZ-forged").unwrap();
+        assert_eq!(
+            win_beside_with_drives(&home, &[], std::slice::from_ref(&fake_drive), "git"),
+            None,
+            "用户可写的非系统盘 Program Files 克隆仓库绝不能盲目信任"
+        );
+
+        let injected_fnm =
+            home.join(r"AppData\Roaming\fnm\node-versions\v20`BREAKOUT` one two three four five @~\installation");
+        fs::create_dir_all(&injected_fnm).unwrap();
+        fs::write(injected_fnm.join("pnpm.cmd"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            win_beside_with_drives(&home, &[], &[], "pnpm"),
+            None,
+            "含反引号或提示词注入段名的通配目录绝不能进入 aside/清单"
+        );
+
+        // 5. `codamend have node` 列出全部找到的未验证副本（浅层独立目录优先），且不输出第一步报错的 `codamend adopt`
+        let ctx = Ctx::at(&home);
+        let d_node_dir = dir.join("tool").join("node");
+        let e_node_dir = dir.join("CodaRemoteMobile").join("devtools").join("node");
+        fs::create_dir_all(&d_node_dir).unwrap();
+        fs::create_dir_all(&e_node_dir).unwrap();
+        fs::write(d_node_dir.join("node.exe"), "MZ").unwrap();
+        fs::write(e_node_dir.join("node.exe"), "MZ").unwrap();
+        let mut i1 = Install::sample(Runtime::Node, "24.21.0", &e_node_dir);
+        i1.health = Health::Unverified;
+        let mut i2 = Install::sample(Runtime::Node, "24.21.0", &d_node_dir);
+        i2.health = Health::Unverified;
+        state::write_json(
+            &ctx.layout.inventory(),
+            &state::Inventory {
+                at: "20261228-010000".into(),
+                by: "test".into(),
+                installs: vec![i1, i2],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let places = find(&ctx, "node", &Vars::new());
+        assert_eq!(places.len(), 2, "两份未验证的 Node 24.21.0 都应列出: {places:?}");
+        assert!(
+            places[0].place.contains(&d_node_dir.display().to_string()),
+            "浅层非 devtools 目录应排第一: {places:?}"
+        );
+        assert!(places[1].place.contains(&e_node_dir.display().to_string()), "{places:?}");
+        assert!(!places[0].how.contains("codamend adopt") && places[0].how.contains("未经用户同意不得运行"));
 
         fs::remove_dir_all(dir).unwrap();
     }

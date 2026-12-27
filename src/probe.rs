@@ -1016,9 +1016,23 @@ mod win {
             || norm.contains(r"\windows\temp\")
     }
 
-    /// 识别真正的 PowerShell 7（`pwsh.exe` 旁必伴随 `pwsh.dll`），过滤掉改名拷贝的 PS 5.1 或仓库内伪造程序。
+    fn is_in_cloned_repo(dir: &Path) -> bool {
+        let home = sys::home_dir().unwrap_or_default();
+        if crate::owner::stray(dir, &home) {
+            return true;
+        }
+        let home_norm = normalize_win_path(&sys::real_path(&home).to_string_lossy());
+        dir.ancestors()
+            .take_while(|anc| {
+                anc.parent().is_some()
+                    && (home_norm.is_empty() || normalize_win_path(&anc.to_string_lossy()) != home_norm)
+            })
+            .any(|anc| anc.join(".git").exists())
+    }
+
+    /// 识别真正的 PowerShell 7（`pwsh.exe` 旁必伴随 `pwsh.dll`），过滤掉改名拷贝的 PS 5.1、UNC 路径或仓库内伪造程序。
     pub(super) fn is_genuine_pwsh(exe: &Path) -> bool {
-        if !exe.is_absolute() || !exe.is_file() || is_temp_path(exe) || git::tracks(exe) {
+        if !sys::is_local_drive_path(exe) || !exe.is_file() || is_temp_path(exe) || git::tracks(exe) {
             return false;
         }
         let name_ok = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe"));
@@ -1026,7 +1040,7 @@ mod win {
             return false;
         }
         let real = sys::real_path(exe);
-        real.parent().is_some_and(|dir| dir.join("pwsh.dll").is_file())
+        real.parent().is_some_and(|dir| !is_in_cloned_repo(dir) && dir.join("pwsh.dll").is_file())
     }
 
     pub(super) fn find_pwsh(base: Option<&Vars>) -> Option<PathBuf> {
@@ -1045,25 +1059,25 @@ mod win {
             }
         };
         if let Some(path_val) = get_ci(env, "PATH") {
-            for dir in std::env::split_paths(path_val).filter(|d| d.is_absolute()) {
+            for dir in sys::path_dirs(path_val) {
                 candidates.push(dir.join("pwsh.exe"));
             }
         }
-        if let Some(local) = get_ci(env, "LOCALAPPDATA") {
-            candidates.push(Path::new(local).join(r"Microsoft\PowerShell\pwsh.exe"));
+        if let Some(local) = get_ci(env, "LOCALAPPDATA").map(Path::new).filter(|p| sys::is_local_drive_path(p)) {
+            candidates.push(local.join(r"Microsoft\PowerShell\pwsh.exe"));
         }
-        if let Some(home) = get_ci(env, "USERPROFILE") {
-            candidates.push(Path::new(home).join(r"scoop\apps\pwsh\current\pwsh.exe"));
-            candidates.push(Path::new(home).join(r".dotnet\tools\pwsh.exe"));
+        if let Some(home) = get_ci(env, "USERPROFILE").map(Path::new).filter(|p| sys::is_local_drive_path(p)) {
+            candidates.push(home.join(r"scoop\apps\pwsh\current\pwsh.exe"));
+            candidates.push(home.join(r".dotnet\tools\pwsh.exe"));
         }
         candidates.into_iter().find(|p| is_genuine_pwsh(p))
     }
 
     /// 校验是否为真正的 Git for Windows `bash.exe`：
     /// 必须排除 `System32\bash.exe`、`SysWOW64\bash.exe`、`WindowsApps\bash.exe`、`Program Files\WSL\bash.exe` 等 WSL 入口
-    /// （未安装 WSL 发行版时启动会卡住或报错），并核实安装根下存在 `usr\bin\msys-2.0.dll`。
+    /// （未安装 WSL 发行版时启动会卡住或报错），并核实安装根下存在 `usr\bin\msys-2.0.dll` 且不在项目仓库内。
     pub(super) fn is_git_bash_at(exe: &Path, sys_root: &Path, allow_temp_for_test: bool) -> bool {
-        if !exe.is_absolute() || !exe.is_file() {
+        if !sys::is_local_drive_path(exe) || !exe.is_file() {
             return false;
         }
         if !allow_temp_for_test && is_temp_path(exe) {
@@ -1094,7 +1108,15 @@ mod win {
         let git_root = if above_name.eq_ignore_ascii_case("usr") { above.parent() } else { Some(above) };
         let Some(git_root) = git_root else { return false };
         // 拒绝克隆在项目仓库里的伪造目录。
-        if git_root.join(".git").exists() {
+        if git_root.join(".git").exists() || (!allow_temp_for_test && is_in_cloned_repo(git_root)) {
+            return false;
+        }
+        if allow_temp_for_test
+            && git_root
+                .ancestors()
+                .take_while(|anc| !is_temp_path(anc) || anc != &std::env::temp_dir())
+                .any(|anc| anc.join(".git").exists())
+        {
             return false;
         }
         git_root.join(r"usr\bin\msys-2.0.dll").is_file()
@@ -1117,7 +1139,7 @@ mod win {
             }
         };
         if let Some(path_val) = get_ci(env, "PATH") {
-            for dir in std::env::split_paths(path_val).filter(|d| d.is_absolute()) {
+            for dir in sys::path_dirs(path_val) {
                 candidates.push(dir.join("bash.exe"));
                 // Git for Windows 默认只把 `<Git>\cmd` 放进 PATH，从它旁边找 `<Git>\bin\bash.exe`。
                 if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
@@ -1127,11 +1149,11 @@ mod win {
                 }
             }
         }
-        if let Some(local) = get_ci(env, "LOCALAPPDATA") {
-            candidates.push(Path::new(local).join(r"Programs\Git\bin\bash.exe"));
+        if let Some(local) = get_ci(env, "LOCALAPPDATA").map(Path::new).filter(|p| sys::is_local_drive_path(p)) {
+            candidates.push(local.join(r"Programs\Git\bin\bash.exe"));
         }
-        if let Some(home) = get_ci(env, "USERPROFILE") {
-            candidates.push(Path::new(home).join(r"scoop\apps\git\current\bin\bash.exe"));
+        if let Some(home) = get_ci(env, "USERPROFILE").map(Path::new).filter(|p| sys::is_local_drive_path(p)) {
+            candidates.push(home.join(r"scoop\apps\git\current\bin\bash.exe"));
         }
         candidates.into_iter().find(|p| is_git_bash_at(p, &win_dir, false))
     }
@@ -1242,10 +1264,7 @@ mod win {
             .map(Path::to_path_buf)
             .or_else(|| host_home.clone())
             .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drive}\Users\Default")));
-        let use_real_folders = !redirected
-            && host_home.as_ref().is_some_and(|hh| {
-                normalize_win_path(&hh.to_string_lossy()) == normalize_win_path(&profile_dir.to_string_lossy())
-            });
+        let use_real_folders = !redirected && sys::is_real_profile_home(&profile_dir);
         let roaming = if use_real_folders {
             known_folder(&FOLDERID_ROAMING_APPDATA).unwrap_or_else(|| profile_dir.join(r"AppData\Roaming"))
         } else {
@@ -1384,6 +1403,10 @@ mod win {
                     None if dir.as_os_str().is_empty() => return None,
                     None => dir,
                 };
+                // 过滤 UNC 网络共享与设备路径，避免下游文件探测在不可达网络地址上阻塞超时。
+                if clean.is_absolute() && !sys::is_local_drive_path(&clean) {
+                    return None;
+                }
                 if !home.as_os_str().is_empty()
                     && home != real
                     && let Ok(rest) = clean.strip_prefix(&home)
@@ -1461,11 +1484,7 @@ mod win {
 
         // 单测使用隔离家目录与 `CODAMEND_TEST_REG_ROOT` 时，PowerShell 内置的 `FOLDERID_Documents` 仍指向宿主机文档目录；
         // 此时用 `-NoProfile` 屏蔽宿主机 `$PROFILE`，改为按真实顺序点源加载测试家目录下的两处 `profile.ps1`（仍遵守当前执行策略）。
-        let host_home = sys::home_dir();
-        let isolated_test_home = redirected
-            && host_home.as_ref().is_none_or(|hh| {
-                normalize_win_path(&hh.to_string_lossy()) != normalize_win_path(&ctx.home.to_string_lossy())
-            });
+        let isolated_test_home = redirected && !sys::is_real_profile_home(&ctx.home);
         let mut preload = String::new();
         if isolated_test_home {
             cmd.arg("-NoProfile");
@@ -1489,8 +1508,8 @@ mod win {
              }}; \
              [System.IO.File]::WriteAllBytes({}, $b.ToArray()); \
              $s = foreach ($c in {watched_ps}) {{ \
-                 $g = Get-Command -Name $c -ErrorAction SilentlyContinue | Select-Object -First 1; \
-                 if ($g -and ($g.CommandType -eq 'Function' -or $g.CommandType -eq 'Alias')) {{ \
+                 $g = Get-Command -Name $c -CommandType Function,Alias -ErrorAction SilentlyContinue | Select-Object -First 1; \
+                 if ($g) {{ \
                      \"$c $($g.CommandType.ToString().ToLowerInvariant())\" \
                  }} \
              }}; \
@@ -1574,11 +1593,12 @@ mod win {
         let (sh_file, env_file, type_file) = (dir.join("probe.sh"), dir.join("env"), dir.join("types"));
         let script = format!(
             "unset IFS; set +f\n\
-             for c in {WATCHED}; do echo \"$c $(type -t $c)\"; done > {}\n\
-             MSYS2_ARG_CONV_EXCL='*' {} /d /u /c set > {}\n",
-            sh_single_quote_posix(&type_file),
+             MSYS2_ARG_CONV_EXCL='*' {} /d /u /c set > {}\n\
+             PATH=''\n\
+             for c in {WATCHED}; do echo \"$c $(type -t $c)\"; done > {}\n",
             sh_single_quote_posix(cmd_exe),
             sh_single_quote_posix(&env_file),
+            sh_single_quote_posix(&type_file),
         );
         if fs::write(&sh_file, script).is_err() {
             let _ = fs::remove_dir_all(dir);
@@ -1620,11 +1640,9 @@ mod win {
 
     pub(super) fn document_dirs(ctx: &Ctx) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        let host_home = sys::home_dir();
-        let is_real_home = host_home.as_ref().is_some_and(|hh| {
-            normalize_win_path(&hh.to_string_lossy()) == normalize_win_path(&ctx.home.to_string_lossy())
-        });
-        if is_real_home && let Some(real_docs) = known_folder(&FOLDERID_DOCUMENTS) {
+        if sys::is_real_profile_home(&ctx.home)
+            && let Some(real_docs) = known_folder(&FOLDERID_DOCUMENTS)
+        {
             dirs.push(real_docs);
         }
         let plain = ctx.home.join("Documents");
@@ -2243,6 +2261,23 @@ mod tests {
         let fake_pwsh = dir.join("pwsh.exe");
         fs::write(&fake_pwsh, b"MZ").expect("写无 pwsh.dll 的伪 pwsh");
         assert!(!win::is_genuine_pwsh(&fake_pwsh), "缺少同目录 pwsh.dll 或位于临时目录的 pwsh.exe 必须拒绝");
+        assert!(!win::is_genuine_pwsh(Path::new(r"\\192.0.2.1\share\bin\pwsh.exe")), "UNC 路径绝不发起文件探测");
+
+        // 非 %TEMP% 路径下若位于克隆仓库（带 `.git` 或 `package.json`）中，即使同时带 `pwsh.exe` 与 `pwsh.dll` 也必须拒绝执行。
+        let non_temp_parent = std::env::current_dir().expect("当前工作区");
+        let repo_pwsh_dir = non_temp_parent.join(format!("target/codamend-test-forged-pwsh-{}", std::process::id()));
+        fs::create_dir_all(repo_pwsh_dir.join(".git")).expect("创建伪造仓库 .git");
+        fs::write(repo_pwsh_dir.join("pwsh.exe"), b"MZ").expect("写伪 pwsh.exe");
+        fs::write(repo_pwsh_dir.join("pwsh.dll"), b"MZ").expect("写伪 pwsh.dll");
+        let forged_ok = win::is_genuine_pwsh(&repo_pwsh_dir.join("pwsh.exe"));
+        let _ = fs::remove_dir_all(&repo_pwsh_dir);
+        assert!(!forged_ok, "克隆仓库内的伪造 pwsh.exe + pwsh.dll 绝不可被信任执行");
+
+        let split = win::split_path(&Vars::from([(
+            "PATH".to_owned(),
+            r"\\192.0.2.1\share\bin;//192.0.2.1/other;C:\Windows\System32".to_owned(),
+        )]));
+        assert_eq!(split, vec![PathBuf::from(r"C:\Windows\System32")]);
 
         let _ = fs::remove_dir_all(dir);
     }
