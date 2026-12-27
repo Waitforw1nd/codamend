@@ -854,14 +854,7 @@ fn peer_is_foreign(peer: Option<u32>, self_uid: u32) -> bool {
 }
 
 fn is_foreign_peer(local: SocketAddr, peer: SocketAddr) -> bool {
-    #[cfg(not(all(test, windows)))]
-    {
-        peer_is_foreign(sys::peer_uid(local, peer), sys::euid())
-    }
-    #[cfg(all(test, windows))]
-    {
-        std::panic::catch_unwind(|| peer_is_foreign(sys::peer_uid(local, peer), sys::euid())).unwrap_or(false)
-    }
+    peer_is_foreign(sys::peer_uid(local, peer), sys::euid())
 }
 
 fn answer(hub: &Arc<Hub>, stream: TcpStream) -> std::io::Result<()> {
@@ -1351,7 +1344,7 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
         "runtimes": runtimes, "wanting": o.wanting(), "have": o.have, "lack": o.lack, "envs": envs,
         "hidden": o.hidden().into_iter().map(|(name, path)| json!([name, show(path)])).collect::<Vec<_>>(),
         "projects": projects, "lacks": lacks, "caches": caches, "spares": spares, "quarantine": o.quarantine,
-        "findings": findings, "envVars": env_vars,
+        "findings": findings, "env_vars": env_vars,
         "tools": tools, "paste": agents::paste_only(&ctx.home), "prompt": agents::prompt(ctx, o), "history": history(ctx),
     })
 }
@@ -1359,121 +1352,110 @@ fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_r
 /// 在 Windows 下只读采集注册表与目录事实，生成“环境变量”页所需的全部预计算视图数据。
 #[cfg(windows)]
 fn load_windows_env_vars() -> Option<Value> {
-    let build = || -> Option<Value> {
-        use crate::win::{
-            registry::{CMD_AUTORUN_SUBKEY, RegHive, RegRoot, read_env_raw, read_value},
-            vars::{AutoRunInput, ESSENTIAL_SYSTEM_DIRS, EnvInput, Scope, expand_percent, normalize_win_path},
-        };
+    use crate::win::{
+        registry::{CMD_AUTORUN_SUBKEY, RegHive, RegRoot, read_env_raw, read_value},
+        vars::{AutoRunInput, ESSENTIAL_SYSTEM_DIRS, EnvInput, Scope, expand_percent, normalize_win_path},
+    };
 
-        let root = RegRoot::from_env().ok()?;
-        let (system, user) = read_env_raw(&root).ok()?;
+    let root = RegRoot::from_env().ok()?;
+    let (system, user) = read_env_raw(&root).ok()?;
 
-        const BUILTIN_NAMES: &[&str] = &[
-            "SystemRoot",
-            "windir",
-            "SystemDrive",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramW6432",
-            "CommonProgramFiles",
-            "CommonProgramFiles(x86)",
-            "CommonProgramW6432",
-            "ALLUSERSPROFILE",
-            "ProgramData",
-            "PUBLIC",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "USERNAME",
-            "COMPUTERNAME",
-            "OS",
-            "PROCESSOR_ARCHITECTURE",
-        ];
-        let mut builtin = BTreeMap::new();
-        for &name in BUILTIN_NAMES {
-            if let Ok(val) = std::env::var(name)
-                && !val.is_empty()
-            {
-                builtin.insert(name.to_owned(), val);
-            }
+    const BUILTIN_NAMES: &[&str] = &[
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "ALLUSERSPROFILE",
+        "ProgramData",
+        "PUBLIC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+        "COMPUTERNAME",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    let mut builtin = BTreeMap::new();
+    for &name in BUILTIN_NAMES {
+        if let Ok(val) = std::env::var(name)
+            && !val.is_empty()
+        {
+            builtin.insert(name.to_owned(), val);
         }
-        if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemRoot")) {
-            builtin.insert("SystemRoot".to_owned(), r"C:\Windows".to_owned());
-        }
-        if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemDrive")) {
-            builtin.insert("SystemDrive".to_owned(), "C:".to_owned());
-        }
+    }
+    if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemRoot")) {
+        builtin.insert("SystemRoot".to_owned(), r"C:\Windows".to_owned());
+    }
+    if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemDrive")) {
+        builtin.insert("SystemDrive".to_owned(), "C:".to_owned());
+    }
 
-        // 构造一个粗略展开查询表用于收集所有需要核对磁盘状态的绝对路径。
-        let lookup = |name: &str| -> Option<String> {
-            user.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .or_else(|| system.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
-                .map(|(_, v)| v.text.clone())
-                .or_else(|| builtin.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
-        };
+    // 构造一个粗略展开查询表用于收集所有需要核对磁盘状态的绝对路径。
+    let lookup = |name: &str| -> Option<String> {
+        user.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .or_else(|| system.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+            .map(|(_, v)| v.text.clone())
+            .or_else(|| builtin.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
+    };
 
-        let mut candidates = BTreeSet::new();
-        for &essential in ESSENTIAL_SYSTEM_DIRS {
-            candidates.insert(expand_percent(essential, &lookup).0);
-        }
-        for map in [&system, &user] {
-            for (k, v) in map {
-                if k.eq_ignore_ascii_case("Path") {
-                    for part in v.text.split(';') {
-                        let clean = part.trim().trim_matches('"').trim();
-                        if !clean.is_empty() {
-                            candidates.insert(clean.to_owned());
-                            candidates.insert(expand_percent(clean, &lookup).0);
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("JAVA_HOME") || k.eq_ignore_ascii_case("GOROOT") {
-                    let clean = v.text.trim().trim_matches('"').trim();
+    let mut candidates = BTreeSet::new();
+    for &essential in ESSENTIAL_SYSTEM_DIRS {
+        candidates.insert(expand_percent(essential, &lookup).0);
+    }
+    for map in [&system, &user] {
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case("Path") {
+                for part in v.text.split(';') {
+                    let clean = part.trim().trim_matches('"').trim();
                     if !clean.is_empty() {
                         candidates.insert(clean.to_owned());
                         candidates.insert(expand_percent(clean, &lookup).0);
                     }
                 }
+            } else if k.eq_ignore_ascii_case("JAVA_HOME") || k.eq_ignore_ascii_case("GOROOT") {
+                let clean = v.text.trim().trim_matches('"').trim();
+                if !clean.is_empty() {
+                    candidates.insert(clean.to_owned());
+                    candidates.insert(expand_percent(clean, &lookup).0);
+                }
             }
         }
-
-        let mut dirs = BTreeMap::new();
-        for cand in candidates {
-            // 网络共享可能要等几十秒才超时，每次刷新网页都会卡住，不去碰。
-            if !is_win_abs(&cand) || cand.starts_with(r"\\") || cand.starts_with("//") {
-                continue;
-            }
-            let norm = normalize_win_path(&cand);
-            if norm.is_empty() || dirs.contains_key(&norm) {
-                continue;
-            }
-            dirs.insert(norm, inspect_win_dir(Path::new(&cand), &cand));
-        }
-
-        let mut autoruns = Vec::new();
-        for (hive, scope) in [(RegHive::Hklm, Scope::System), (RegHive::Hkcu, Scope::User)] {
-            if let Ok(Some(raw)) = read_value(&root, hive, CMD_AUTORUN_SUBKEY, "AutoRun")
-                && !raw.text.trim().is_empty()
-            {
-                let target_exists = inspect_autorun_target(&raw.text, &lookup);
-                autoruns.push(AutoRunInput { scope, raw, target_exists });
-            }
-        }
-
-        let input = EnvInput { system, user, builtin, dirs, autoruns };
-        Some(env_vars_view(&input))
-    };
-
-    #[cfg(not(test))]
-    {
-        build()
     }
-    #[cfg(test)]
-    {
-        std::panic::catch_unwind(build).ok().flatten()
+
+    let mut dirs = BTreeMap::new();
+    for cand in candidates {
+        // 网络共享可能要等几十秒才超时，每次刷新网页都会卡住，不去碰。
+        if !is_win_abs(&cand) || cand.starts_with(r"\\") || cand.starts_with("//") {
+            continue;
+        }
+        let norm = normalize_win_path(&cand);
+        if norm.is_empty() || dirs.contains_key(&norm) {
+            continue;
+        }
+        dirs.insert(norm, inspect_win_dir(Path::new(&cand), &cand));
     }
+
+    let mut autoruns = Vec::new();
+    for (hive, scope) in [(RegHive::Hklm, Scope::System), (RegHive::Hkcu, Scope::User)] {
+        if let Ok(Some(raw)) = read_value(&root, hive, CMD_AUTORUN_SUBKEY, "AutoRun")
+            && !raw.text.trim().is_empty()
+        {
+            let target_exists = inspect_autorun_target(&raw.text, &lookup);
+            autoruns.push(AutoRunInput { scope, raw, target_exists });
+        }
+    }
+
+    let input = EnvInput { system, user, builtin, dirs, autoruns };
+    Some(env_vars_view(&input))
 }
 
 #[cfg(windows)]
@@ -2429,7 +2411,6 @@ mod tests {
     #[test]
     fn the_token_is_never_shown_to_a_stranger_on_the_port() -> Result<()> {
         let _serial = serial();
-        let can_random = std::panic::catch_unwind(sys::random).is_ok();
         let serve = |reply: fn(&Arc<Hub>, TcpStream)| -> Result<(Running, Running, thread::JoinHandle<()>)> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
@@ -2441,33 +2422,24 @@ mod tests {
             });
             Ok((at("secret"), at("another"), server))
         };
-        if can_random {
-            let honest = |hub: &Arc<Hub>, stream: TcpStream| {
-                let _ = answer(hub, stream);
-            };
-            let (me, _, server) = serve(honest)?;
-            assert!(me.ours());
-            let _ = server.join();
-            let (_, other, server) = serve(honest)?;
-            assert!(!other.ours(), "同一个账户的另一个服务，令牌不同");
-            let _ = server.join();
-            // 什么都答应的冒牌货：既过不了关，也没有收到令牌。
-            let (me, _, server) = serve(|_, mut stream| {
-                let mut seen = [0; 4096];
-                let n = stream.read(&mut seen).unwrap_or(0);
-                assert!(!String::from_utf8_lossy(&seen[..n]).contains("secret"));
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-            })?;
-            assert!(!me.ours());
-            let _ = server.join();
-        } else {
-            // 独立验证 /proof/ 挑战问答不会泄露令牌本身。
-            let hub = hub();
-            let quiz = "0123456789abcdef0123456789abcdef";
-            let res = ask(&hub, &format!("GET /proof/{quiz} HTTP/1.1\r\n\r\n"))?;
-            assert!(res.starts_with("HTTP/1.1 200") && res.ends_with(&proof("secret", quiz)));
-            assert!(!res.contains("secret"));
-        }
+        let honest = |hub: &Arc<Hub>, stream: TcpStream| {
+            let _ = answer(hub, stream);
+        };
+        let (me, _, server) = serve(honest)?;
+        assert!(me.ours());
+        let _ = server.join();
+        let (_, other, server) = serve(honest)?;
+        assert!(!other.ours(), "同一个账户的另一个服务，令牌不同");
+        let _ = server.join();
+        // 什么都答应的冒牌货：既过不了关，也没有收到令牌。
+        let (me, _, server) = serve(|_, mut stream| {
+            let mut seen = [0; 4096];
+            let n = stream.read(&mut seen).unwrap_or(0);
+            assert!(!String::from_utf8_lossy(&seen[..n]).contains("secret"));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        })?;
+        assert!(!me.ours());
+        let _ = server.join();
         Ok(())
     }
 
@@ -2722,20 +2694,15 @@ mod tests {
         let s_32600 = ev_32600.to_string();
         assert!(s_32600.contains("触及 32600 进程崩溃线"), "{s_32600}");
 
-        // 完整视图还依赖清单生成等其他模块的 Windows 原语；它们合并就绪后再核对只读门禁与 Linux 零退步。
-        let full = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (view_with_env(&ctx, &o, Some(ev.clone()), false), view_with_env(&ctx, &o, None, true))
-        }));
-        if let Ok((data, linux_data)) = full {
-            // Windows 第一步只读能力门禁：不暴露第二步/第三步未实现按钮
-            for flag in ["canInstall", "canRescue", "canClean", "canAdopt"] {
-                assert_eq!(data[flag], false, "{flag}");
-            }
-            assert_eq!(data["envVars"], ev);
-            assert_eq!(data["runtimes"], Value::Array(runtimes));
-            // Linux 模式下 envVars 为空，确保零退步
-            assert!(linux_data["envVars"].is_null() && linux_data["canRescue"] == true);
+        // 校验完整视图 JSON 序列化（含 Windows 第一步只读能力门禁与 Linux 零退步）。
+        let data = view_with_env(&ctx, &o, Some(ev.clone()), false);
+        let linux_data = view_with_env(&ctx, &o, None, true);
+        for flag in ["canInstall", "canRescue", "canClean", "canAdopt"] {
+            assert_eq!(data[flag], false, "{flag}");
         }
+        assert_eq!(data["env_vars"], ev);
+        assert_eq!(data["runtimes"], Value::Array(runtimes));
+        assert!(linux_data["env_vars"].is_null() && linux_data["canRescue"] == true);
 
         let _ = fs::remove_dir_all(home);
         Ok(())
@@ -2830,24 +2797,17 @@ mod tests {
         assert_eq!(decoded.title, "放进开始菜单");
         assert!(matches!(&decoded.steps[0], Step::Move { from, to, .. } if from == &staged_lnk && to == &target_lnk));
 
-        // 若底层 sys::stamp / write_file / move_dir 已合并就绪，一并完整实测 pin_to_path + Journal::undo。
-        let probe = sandbox.join("probe.txt");
-        let primitives_ready = std::panic::catch_unwind(sys::stamp).is_ok()
-            && std::panic::catch_unwind(|| sys::write_file(&probe, "x")).is_ok_and(|r| r.is_ok())
-            && std::panic::catch_unwind(|| sys::tidy(&probe)).is_ok()
-            && std::panic::catch_unwind(|| sys::lock_now(&sandbox.join("lock"))).is_ok();
-        if primitives_ready {
-            assert!(win_lnk::pin_to_path(&ctx, &target_lnk)?);
-            assert!(target_lnk.is_file());
-            assert!(!win_lnk::pin_to_path(&ctx, &target_lnk)?, "重复固定应当幂等跳过");
-            let journal = Journal::open(ctx.layout.journal());
-            let mut list = journal.list()?;
-            assert_eq!(list.len(), 1);
-            let half = journal.reopen(&mut list[0]);
-            let _ = journal.undo(&mut list[0], half)?;
-            assert_eq!(list[0].status, Status::Undone);
-            assert!(!target_lnk.exists(), "undo 后目标 .lnk 应当被干净撤除");
-        }
+        // 实测 pin_to_path 记账落位、重复固定幂等与 Journal::undo 完整撤除目标 .lnk。
+        assert!(win_lnk::pin_to_path(&ctx, &target_lnk)?);
+        assert!(target_lnk.is_file());
+        assert!(!win_lnk::pin_to_path(&ctx, &target_lnk)?, "重复固定应当幂等跳过");
+        let journal = Journal::open(ctx.layout.journal());
+        let mut list = journal.list()?;
+        assert_eq!(list.len(), 1);
+        let half = journal.reopen(&mut list[0]);
+        let _ = journal.undo(&mut list[0], half)?;
+        assert_eq!(list[0].status, Status::Undone);
+        assert!(!target_lnk.exists(), "undo 后目标 .lnk 应当被干净撤除");
 
         assert_eq!(real_menu_lnk.exists(), real_existed_before, "单测绝不能改动本机真实开始菜单");
         let _ = fs::remove_dir_all(sandbox);

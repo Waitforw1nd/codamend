@@ -508,7 +508,7 @@ const fixable = (d) => d.findings.some((f) => f.fix.kind === "rescue");
 /** 能自动修的就去看方案；没有要修的、只是还没接入，也说一声接入了有什么好处。 */
 function mending(d) {
   if (!d.canRescue) {
-    return d.envVars ? h("div", null, h("a", { class: "btn fill md", href: "#/env" }, icon("sliders", 16), "查看环境变量")) : false;
+    return d.env_vars ? h("div", null, h("a", { class: "btn fill md", href: "#/env" }, icon("sliders", 16), "查看环境变量")) : false;
   }
   const look = (label) => button(label, "run", { arg: "plan", look: "ink", size: "md", lead: "health", off: busy() });
   if (fixable(d)) return h("div", null, look("看看怎么修"));
@@ -661,7 +661,7 @@ function projectsPage(d) {
 /* ---------- 环境变量（Windows） ---------- */
 
 function envVarsPage(d) {
-  const ev = d.envVars;
+  const ev = d.env_vars;
   if (!ev) return overviewPage(d);
   const scopeCard = (s) =>
     h(
@@ -929,8 +929,8 @@ function navigation(d) {
   const query = $("search").value.trim();
   const item = ([path, [name, lead]]) => {
     if (path === "env") {
-      const badge = d.envVars?.navBadge;
-      const isAlert = Boolean(d.envVars?.navAlert);
+      const badge = d.env_vars?.navBadge;
+      const isAlert = Boolean(d.env_vars?.navAlert);
       return h(
         "a",
         { class: "navItem", href: "#/env", "aria-current": route() === "env" && query === "" && "page" },
@@ -948,7 +948,7 @@ function navigation(d) {
       count > 0 && h("span", { class: `count ${path === "problems" ? "alert" : ""}` }, `${count}`),
     );
   };
-  const entries = Object.entries(PAGES).filter(([path]) => path !== "env" || d?.envVars != null);
+  const entries = Object.entries(PAGES).filter(([path]) => path !== "env" || d?.env_vars != null);
   const items = entries.map(item);
   return [...items.slice(0, -1), h("div", { class: "navGap" }), items.at(-1)];
 }
