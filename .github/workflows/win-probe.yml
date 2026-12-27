@@ -10,7 +10,7 @@ jobs:
   probe:
     name: ${{ matrix.probe }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -18,18 +18,35 @@ jobs:
           - probe: base-probe
             script: ./scripts/ci-probe/probe-base.ps1
             shell_exe: pwsh
+            extra_args: ""
           - probe: probe-caches
             script: ./scripts/ci-probe/probe-caches.ps1
             shell_exe: powershell
+            extra_args: ""
           - probe: probe-mgr-node
             script: ./scripts/ci-probe/probe-mgr-node.ps1
             shell_exe: powershell
+            extra_args: ""
           - probe: probe-env
             script: ./scripts/ci-probe/probe-env.ps1
             shell_exe: powershell
+            extra_args: ""
           - probe: probe-mgr-py-java
             script: ./scripts/ci-probe/probe-mgr-py-java.ps1
             shell_exe: powershell
+            extra_args: ""
+          - probe: probe-installers-manual
+            script: ./scripts/ci-probe/probe-installers.ps1
+            shell_exe: powershell
+            extra_args: "-Mode manual"
+          - probe: probe-installers-winget
+            script: ./scripts/ci-probe/probe-installers.ps1
+            shell_exe: powershell
+            extra_args: "-Mode winget"
+          - probe: probe-installers-choco
+            script: ./scripts/ci-probe/probe-installers.ps1
+            shell_exe: powershell
+            extra_args: "-Mode choco"
     steps:
       - name: Checkout ci/win-probe
         uses: actions/checkout@v4
@@ -38,7 +55,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path probe-out | Out-Null
-          & ${{ matrix.shell_exe }} -NoProfile -ExecutionPolicy Bypass -File "${{ matrix.script }}" 2>&1 | Tee-Object -FilePath "probe-out/${{ matrix.probe }}.log"
+          $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${{ matrix.script }}")
+          if ("${{ matrix.extra_args }}" -ne "") {
+            $argList += ("${{ matrix.extra_args }}" -split ' ')
+          }
+          & ${{ matrix.shell_exe }} @argList 2>&1 | Tee-Object -FilePath "probe-out/${{ matrix.probe }}.log"
 
       - name: Upload ${{ matrix.probe }} artifacts
         if: always()
