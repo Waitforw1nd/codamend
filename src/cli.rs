@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -176,17 +176,66 @@ enum Cmd {
 }
 
 pub fn run() -> ExitCode {
+    let console = ui::init_console();
     let cmd = Cli::command().subcommand_help_heading("命令");
     let cli = match cmd.try_get_matches().and_then(|m| <Cli as clap::FromArgMatches>::from_arg_matches(&m)) {
         Ok(cli) => cli,
-        Err(e) => e.exit(),
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(e.exit_code().clamp(0, 255) as u8);
+        }
     };
-    match dispatch(cli.cmd) {
+    #[cfg(windows)]
+    let cmd = match cli.cmd {
+        None if sys::is_double_clicked() => {
+            drop(console);
+            sys::hide_console_window();
+            Some(Cmd::Open { pin: false, no_browser: false })
+        }
+        other => other,
+    };
+    #[cfg(not(windows))]
+    let (cmd, _) = (cli.cmd, console);
+    match dispatch(cmd) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{} {}", red("失败："), hint(&format!("{e:#}")));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 在 `PATH` 中查找不带路径调用 `codamend` 时会命中的可执行文件。
+fn find_self_in_path(path: &OsStr) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        sys::path_dirs(path).map(|d| d.join("codamend")).find(|p| sys::is_executable(p))
+    }
+    #[cfg(windows)]
+    {
+        const EXTS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
+        for dir in sys::path_dirs(path) {
+            for ext in EXTS {
+                let candidate = dir.join(format!("codamend{ext}"));
+                if sys::is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            // 兼容开启了大小写敏感属性（如 WSL 共享目录）下名为 `CODAMEND.EXE` 的情况。
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let matched = name
+                        .to_str()
+                        .is_some_and(|s| EXTS.iter().any(|ext| s.eq_ignore_ascii_case(&format!("codamend{ext}"))));
+                    let p = entry.path();
+                    if matched && sys::is_executable(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -197,10 +246,13 @@ fn hint(text: &str) -> String {
     static HOW: OnceLock<(Option<String>, Vec<String>)> = OnceLock::new();
     let (name, commands) = HOW.get_or_init(|| {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let found = sys::path_dirs(&path).map(|d| d.join("codamend")).find(|p| sys::is_executable(p));
-        let same = |a: &Path, b: &Path| sys::file_id(a) == sys::file_id(b) || fs::read(a).ok() == fs::read(b).ok();
+        let found = find_self_in_path(&path);
+        let same = |a: &Path, b: &Path| {
+            sys::file_id(a).is_some_and(|id| sys::file_id(b) == Some(id))
+                || fs::read(a).ok().is_some_and(|bytes| fs::read(b).ok().as_ref() == Some(&bytes))
+        };
         let me = std::env::current_exe().ok().filter(|me| !found.is_some_and(|other| same(me, &other)));
-        let name = me.map(|p| ui::arg(&p, &sys::real_path(&sys::home_dir().unwrap_or_default())));
+        let name = me.map(|p| ui::cmd_path(&p, &sys::real_path(&sys::home_dir().unwrap_or_default())));
         (name, Cli::command().get_subcommands().map(|c| c.get_name().to_owned()).collect())
     });
     match name {
@@ -216,13 +268,13 @@ pub fn spell(text: &str, name: &str) -> String {
     rename(text, name, COMMANDS.get_or_init(commands))
 }
 
-/// 只替换后面跟着子命令的 `codamend`。“由 codamend 管理”这类叙述，以及已经写了路径的，都不动。
+/// 只替换后面跟着子命令的 `codamend`。“由 codamend 管理”这类叙述，以及已经写了路径或引号包裹的，都不动。
 fn rename(text: &str, name: &str, commands: &[String]) -> String {
     let mut parts = text.split("codamend ");
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         let word = part.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
-        let bare = !out.ends_with('/') && commands.iter().any(|c| c == word);
+        let bare = !out.ends_with(['/', '\\', '\'', '"']) && commands.iter().any(|c| c == word);
         out += if bare { name } else { "codamend" };
         out += " ";
         out += part;
@@ -235,16 +287,55 @@ macro_rules! say {
     ($($arg:tt)*) => { println!("{}", hint(&format!($($arg)*))) };
 }
 
+#[cfg(windows)]
+fn ensure_windows_step1_supported(cmd: Option<&Cmd>) -> Result<()> {
+    match cmd {
+        Some(Cmd::Rescue { apply: true, .. }) => {
+            bail!(
+                "Windows 版的环境接管与自动修复（rescue --apply）将在后续步骤开放；目前可运行 codamend doctor 查看诊断，或运行 codamend rescue 预览方案"
+            )
+        }
+        Some(Cmd::Install { .. }) => {
+            bail!(
+                "Windows 版的运行时下载安装（install）将在后续步骤开放；已自行安装的版本可用 codamend adopt <目录> 登记"
+            )
+        }
+        Some(Cmd::Uninstall { .. }) => {
+            bail!("Windows 版的运行时卸载（uninstall）将在后续步骤开放")
+        }
+        Some(Cmd::Use { .. }) => {
+            bail!("Windows 版的版本切换（use）依赖垫片接管，将在后续步骤开放")
+        }
+        Some(Cmd::Exec { .. }) => {
+            bail!("Windows 版的指定版本执行（exec）将在后续步骤开放")
+        }
+        Some(Cmd::Clean { paths, all, purge, .. }) if *purge || *all || !paths.is_empty() => {
+            bail!(
+                "Windows 版的重复运行时合并与隔离区清理将在后续步骤开放；目前可运行不带参数的 codamend clean 查看重复项与大块缓存"
+            )
+        }
+        Some(Cmd::Env { .. }) => {
+            bail!("Windows 版无需加载 env.sh / env.fish；环境接管将在后续步骤开放")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     if let Some(Cmd::DumpEnv { file, last }) = &cmd {
         probe::dump_env(file, *last)?;
         return Ok(ExitCode::SUCCESS);
     }
+    #[cfg(windows)]
+    ensure_windows_step1_supported(cmd.as_ref())?;
     // 试跑程序、启动 shell 都要写临时文件。写不了时每个程序看上去都是坏的，不如直接说清楚。
     let light =
         matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Have { .. }));
     if !light && sys::scratch().is_none() {
+        #[cfg(unix)]
         bail!("没有地方写临时文件：/tmp 和 /dev/shm 都写满了或不可写。先腾出一点空间再运行");
+        #[cfg(windows)]
+        bail!("没有地方写临时文件：%TEMP% 临时目录写满了或不可写。先腾出一点空间再运行");
     }
     let mut ctx = Ctx::load()?;
     // 只看不改的也会启动终端、运行 PATH 里的程序，它们会往家目录里写东西。
@@ -265,7 +356,7 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
         sys::sweep();
         install::sweep(&ctx);
     }
-    if matches!(cmd, Some(Cmd::Ls { .. } | Cmd::Exec { .. } | Cmd::Uninstall { .. })) {
+    if cfg!(unix) && matches!(cmd, Some(Cmd::Ls { .. } | Cmd::Exec { .. } | Cmd::Uninstall { .. })) {
         // 跟不上（比如数据目录写不了）也不妨碍使用，按原来登记的来。
         let _ = shim::catch_up(&mut ctx);
     }
@@ -341,7 +432,11 @@ fn parse_spec(text: &str) -> Result<(Runtime, Option<Req>)> {
 
 /// 写的是不是目录或文件的位置，而不是 `node@20` 这样的版本。
 fn is_place(text: &str) -> bool {
-    text.contains('/') && !text.contains('@') || Path::new(text).is_absolute()
+    #[cfg(unix)]
+    let sep = text.contains('/');
+    #[cfg(windows)]
+    let sep = text.contains(['/', '\\']);
+    sep && !text.contains('@') || Path::new(text).is_absolute()
 }
 
 /// 识别用户给出的位置里的安装，并确认可以长期使用。
@@ -363,7 +458,16 @@ fn identify(ctx: &Ctx, path: &Path) -> Result<Vec<Install>> {
 }
 
 fn cwd() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| "/".into())
+    std::env::current_dir().unwrap_or_else(|_| {
+        #[cfg(unix)]
+        {
+            "/".into()
+        }
+        #[cfg(windows)]
+        {
+            r"C:\".into()
+        }
+    })
 }
 
 fn gather(ctx: &Ctx, retire: Vec<String>) -> Facts {
@@ -461,7 +565,7 @@ fn scan_cmd(ctx: &Ctx, paths: Vec<PathBuf>, quick: bool, json: bool) -> Result<(
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    println!("{}", ui::json_ascii(&serde_json::to_string_pretty(value)?));
     Ok(())
 }
 
@@ -533,7 +637,8 @@ fn doctor_cmd(ctx: &mut Ctx, json: bool) -> Result<ExitCode> {
         return Ok(code);
     }
     if facts.hits.iter().all(BTreeMap::is_empty) {
-        say!("各个入口都没有 node、python3、java、go。需要哪个就装哪个，例如：codamend install node");
+        let cmds = Runtime::ALL.map(Runtime::command).join("、");
+        say!("各个入口都没有 {cmds}。需要哪个就装哪个，例如：codamend install node");
     } else {
         say!("同一条命令在不同入口下的版本");
         matrix(&facts);
@@ -581,8 +686,15 @@ fn rescue_cmd(ctx: &mut Ctx, apply: bool, json: bool, retire: Vec<String>, defau
     let before = doctor::diagnose(ctx, &facts);
     let plan = rescue::plan(ctx, &facts, &rescue::Options { defaults: picks })?;
     if json {
+        let mut parts = outline(ctx, &plan);
+        for part in &mut parts {
+            part.title = hint(&part.title);
+            part.rows.iter_mut().flatten().for_each(|cell| *cell = hint(cell));
+            part.notes.iter_mut().for_each(|note| *note = hint(note));
+        }
         // 占一行，和标准错误里的提示混在一起也认得出来。
-        say!("{}", serde_json::json!({ "attached": facts.attached, "parts": outline(ctx, &plan) }));
+        let line = serde_json::to_string(&serde_json::json!({ "attached": facts.attached, "parts": parts }))?;
+        println!("{}", ui::json_ascii(&line));
         return Ok(());
     }
     show_plan(ctx, &plan, apply);
@@ -805,6 +917,45 @@ fn show_done(ctx: &Ctx, before: &Facts, old: &[Finding], done: &Done) {
     }
 }
 
+#[cfg(windows)]
+fn undo_one_windows(ctx: &mut Ctx, id: &str) -> Result<rescue::Undone> {
+    use std::collections::BTreeSet;
+
+    use crate::journal::Outcome;
+
+    let _lock = ctx.begin()?;
+    let _hold = sys::hold();
+    let journal = Journal::open(ctx.layout.journal());
+    let mut list = journal.list()?;
+    let at = list.iter().position(|r| r.id == id).with_context(|| format!("没有编号为 {id} 的记录"))?;
+    let unsupported =
+        list[at].steps.iter().any(|s| matches!(s, Step::Registry { .. } | Step::Link { after: Some(_), .. }));
+    if unsupported {
+        bail!("记录 {id} 涉及注册表或垫片链接，Windows 版环境接管与回滚将在后续步骤开放");
+    }
+    let paths: BTreeSet<&Path> = list[at].steps.iter().map(Step::path).collect();
+    let clash =
+        |r: &&crate::journal::Record| r.status != Status::Undone && r.steps.iter().any(|s| paths.contains(s.path()));
+    let later: Vec<_> = list[at + 1..].iter().filter(clash).map(|r| r.id.clone()).collect();
+    if !later.is_empty() {
+        bail!("之后又改过同样的文件（{}），请先撤销那些，或用 codamend undo --all", later.join("、"));
+    }
+    let record = &mut list[at];
+    anyhow::ensure!(record.status != Status::Undone, "{} 已经撤销过了", record.id);
+    let half = journal.reopen(record);
+    let mut notes = Vec::new();
+    for (path, outcome) in journal.undo(record, half)? {
+        match outcome {
+            Outcome::Restored | Outcome::Untouched => {}
+            Outcome::Merged => notes.push(format!("{} 之后又被改过，后来加的内容都留着", ctx.show(&path))),
+            Outcome::Conflict(why) => notes.push(why),
+        }
+    }
+    let complete = record.status == Status::Undone;
+    let state = if complete { "已撤销" } else { "只撤销了一部分" };
+    Ok(rescue::Undone { title: format!("{state}：{}（{}）", record.title, record.id), notes, complete })
+}
+
 fn undo_cmd(ctx: &mut Ctx, id: Option<String>, all: bool) -> Result<()> {
     let mut ids = id.map_or_else(|| rescue::undoable(ctx), |id| Ok(vec![id]))?;
     if ids.is_empty() {
@@ -815,6 +966,9 @@ fn undo_cmd(ctx: &mut Ctx, id: Option<String>, all: bool) -> Result<()> {
     }
     let mut complete = true;
     for id in &ids {
+        #[cfg(windows)]
+        let done = if cfg!(windows) { undo_one_windows(ctx, id)? } else { rescue::undo(ctx, id)? };
+        #[cfg(not(windows))]
         let done = rescue::undo(ctx, id)?;
         say!("{}", done.title);
         done.notes.iter().for_each(|n| say!("  {n}"));
@@ -830,7 +984,7 @@ fn undo_cmd(ctx: &mut Ctx, id: Option<String>, all: bool) -> Result<()> {
         say!("codamend 仍在接管这台机器。全部退回：codamend undo --all");
         return Ok(());
     }
-    let again = format!("重新接管：{} rescue", ctx.arg(&ctx.layout.program()));
+    let again = format!("重新接管：{} rescue", ui::cmd_path(&ctx.layout.program(), &ctx.home));
     if rest > 0 {
         say!("{again}    还有 {rest} 项改动没有撤销：codamend undo --all");
         return Ok(());
@@ -1107,7 +1261,10 @@ fn adopt(ctx: &mut Ctx, paths: &[PathBuf]) -> Result<()> {
     }
     ctx.pick(good);
     ctx.save()?;
-    shim::refresh(ctx)
+    if cfg!(unix) {
+        shim::refresh(ctx)?;
+    }
+    Ok(())
 }
 
 fn clean_cmd(ctx: &mut Ctx, paths: Vec<PathBuf>, all: bool, purge: bool, yes: bool) -> Result<()> {
@@ -1238,7 +1395,7 @@ fn exec(ctx: &Ctx, with: &[String], command: &[OsString]) -> Result<ExitCode> {
         cmd.env(resolve::override_var(rt), raw);
         // 还没有默认版本的，没有垫片来挑，直接把那一份放进 PATH。
         if !ctx.layout.shims().join(rt.command()).exists() {
-            let place = ctx.arg(&found.exe);
+            let place = ui::cmd_path(&found.exe, &ctx.home);
             anyhow::ensure!(found.exclusive(), "{} 还没有接管，没法只在这里换它。直接运行 {place}", rt.command());
             bins.push(found.bin().to_owned());
         }
@@ -1524,7 +1681,18 @@ fn here(ctx: &mut Ctx, o: &Overview) -> Vec<(String, String)> {
 /// 照抄就能补上缺的东西，从 `from` 出发。
 pub fn command(ctx: &Ctx, gap: &Gap, from: Option<&Path>) -> String {
     let there = gap.here() && !gap.fix.is_empty() && from != Some(&gap.dir);
-    if there { format!("cd {} && {}", ctx.arg(&gap.dir), gap.fix) } else { gap.fix.clone() }
+    if !there {
+        return gap.fix.clone();
+    }
+    #[cfg(unix)]
+    {
+        format!("cd {} && {}", ctx.arg(&gap.dir), gap.fix)
+    }
+    #[cfg(windows)]
+    {
+        let dialect = ui::CommandDialect::host();
+        dialect.chain(&dialect.change_dir(&gap.dir, &ctx.home), &gap.fix)
+    }
 }
 
 /// clap 的定义错误只在运行时暴露，测试里先查一遍。
@@ -1543,6 +1711,77 @@ mod tests {
         let text = "由 codamend 管理。撤销：codamend undo，重来：~/.codamend/bin/codamend rescue";
         let want = "由 codamend 管理。撤销：~/x/cm-linux undo，重来：~/.codamend/bin/codamend rescue";
         assert_eq!(rename(text, "~/x/cm-linux", &commands), want);
+
+        let win_name = r"& 'C:\Program Files\codamend\codamend.exe'";
+        let win_text = r#"由 codamend 管理。撤销：codamend undo，重来：C:\bin\codamend rescue 或 'codamend rescue' 或 "codamend undo""#;
+        let win_want = r#"由 codamend 管理。撤销：& 'C:\Program Files\codamend\codamend.exe' undo，重来：C:\bin\codamend rescue 或 'codamend rescue' 或 "codamend undo""#;
+        assert_eq!(rename(win_text, win_name, &commands), win_want);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_lookup_and_step1_guards_and_gap_commands_work() {
+        let dir = sys::temp_dir("run");
+        let bin = dir.join("Bin With Spaces");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("CODAMEND.EXE");
+        fs::write(&exe, b"stub").unwrap();
+        let found = find_self_in_path(bin.as_os_str()).unwrap();
+        assert!(found.file_name().unwrap().eq_ignore_ascii_case("codamend.exe"));
+        assert_eq!(ui::cmd_path(&exe, Path::new(r"C:\Users\u")), format!("& '{}'", exe.display()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 第一步未开放的写入子命令优雅报错，不触发 todo! 崩溃；只读命令与一期开放命令畅通。
+        assert!(ensure_windows_step1_supported(None).is_ok());
+        assert!(ensure_windows_step1_supported(Some(&Cmd::Open { pin: false, no_browser: true })).is_ok());
+        assert!(ensure_windows_step1_supported(Some(&Cmd::Open { pin: true, no_browser: false })).is_ok());
+        assert!(
+            ensure_windows_step1_supported(Some(&Cmd::Scan { paths: Vec::new(), quick: true, json: true })).is_ok()
+        );
+        assert!(ensure_windows_step1_supported(Some(&Cmd::Doctor { json: true })).is_ok());
+        assert!(
+            ensure_windows_step1_supported(Some(&Cmd::Rescue {
+                apply: false,
+                retire: Vec::new(),
+                defaults: Vec::new(),
+                json: true,
+            }))
+            .is_ok()
+        );
+        assert!(
+            ensure_windows_step1_supported(Some(&Cmd::Clean {
+                paths: Vec::new(),
+                all: false,
+                purge: false,
+                yes: false,
+            }))
+            .is_ok()
+        );
+        for blocked in [
+            Cmd::Rescue { apply: true, retire: Vec::new(), defaults: Vec::new(), json: false },
+            Cmd::Install { specs: vec!["node@20".into()], fresh: false },
+            Cmd::Uninstall { spec: "node@20.0.0".into() },
+            Cmd::Use { spec: "node@20".into(), project: false },
+            Cmd::Exec { with: vec!["node@20".into()], command: vec![OsString::from("node")] },
+            Cmd::Clean { paths: Vec::new(), all: true, purge: false, yes: false },
+            Cmd::Clean { paths: Vec::new(), all: false, purge: true, yes: true },
+            Cmd::Env { fish: false },
+        ] {
+            let err = ensure_windows_step1_supported(Some(&blocked)).unwrap_err().to_string();
+            assert!(err.contains("Windows"), "{err}");
+        }
+
+        // 跨模块补缺命令在 Windows PowerShell 5.1 下无 `&&` 且防 `[v1]` 通配符。
+        let ctx = Ctx::at(Path::new(r"C:\Users\张 三"));
+        let gap = Gap {
+            kind: Miss::Deps,
+            what: "npm".into(),
+            text: "依赖没装齐".into(),
+            fix: "npm install".into(),
+            dir: PathBuf::from(r"D:\work\app [v1]"),
+            spare: None,
+        };
+        assert_eq!(command(&ctx, &gap, None), r"Set-Location -LiteralPath 'D:\work\app [v1]'; if ($?) { npm install }");
     }
 
     #[test]
