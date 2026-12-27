@@ -1,4 +1,10 @@
-# Read-only + isolated temp probe for Windows tool cache paths, env overrides, and clean commands
+﻿# Read-only + isolated temp probe for Windows tool cache paths, env overrides, and clean commands
+# 红线自拦：不在一次性环境中（或检测到本地开发机工作区 e:\codamend）立即拒绝运行
+if (($env:GITHUB_ACTIONS -ne 'true' -and $env:CODAMEND_DISPOSABLE -ne '1') -or (Test-Path -LiteralPath 'e:\codamend')) {
+    [Console]::Error.WriteLine('REFUSING TO RUN: probe-caches.ps1 may download tools to temp. Disposable CI VM only!')
+    exit 1
+}
+
 $ErrorActionPreference = 'Continue'
 
 Write-Host "================ 1. BASE ENV ================"

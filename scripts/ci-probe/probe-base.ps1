@@ -1,3 +1,10 @@
+﻿#Requires -Version 5.1
+# 红线自拦：不在一次性环境中（或检测到本地开发机工作区 e:\codamend）立即拒绝运行
+if (($env:GITHUB_ACTIONS -ne 'true' -and $env:CODAMEND_DISPOSABLE -ne '1') -or (Test-Path -LiteralPath 'e:\codamend')) {
+    [Console]::Error.WriteLine('REFUSING TO RUN: probe-base.ps1 mutates HKLM Environment, local users, and services. Disposable CI VM only!')
+    exit 1
+}
+
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
