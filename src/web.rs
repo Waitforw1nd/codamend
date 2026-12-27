@@ -31,7 +31,7 @@ use crate::{
     clean::{self, Used},
     cli, doctor,
     journal::{Journal, Status, Step},
-    model::{Health, Runtime},
+    model::{Health, Install, Owner, OwnerKind, Runtime},
     needs::{self, Gap, Miss},
     overview::{self, Overview, Part},
     probe::Vars,
@@ -115,6 +115,10 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     if let Some(old) = noted(&note).filter(Running::ours) {
         if old.version == env!("CARGO_PKG_VERSION") {
             present(&old, quiet);
+            #[cfg(windows)]
+            if !quiet && sys::is_double_clicked() {
+                sys::hide_console_window();
+            }
             return Ok(());
         }
         // 升级之后，旧版本的那个让位。等它把端口空出来：远程用的人转发的就是那个端口。
@@ -169,6 +173,10 @@ pub fn open(ctx: &mut Ctx, pin: bool, quiet: bool) -> Result<()> {
     }
     present(&me, quiet);
     println!("{}", ui::dim("网页关掉后会自己结束，也可以按 Ctrl-C。"));
+    #[cfg(windows)]
+    if !quiet && sys::is_double_clicked() {
+        sys::hide_console_window();
+    }
     serve(&hub, &listener);
     Ok(())
 }
@@ -191,6 +199,7 @@ fn present(at: &Running, quiet: bool) {
 }
 
 /// 放进应用菜单，以后点图标就能打开。
+#[cfg(unix)]
 fn add_to_menu(ctx: &mut Ctx) -> Result<()> {
     let _lock = ctx.begin()?;
     shim::install_self(ctx)?;
@@ -217,6 +226,412 @@ fn add_to_menu(ctx: &mut Ctx) -> Result<()> {
     Journal::open(ctx.layout.journal()).apply("放进应用菜单", vec![step])?;
     println!("已放进应用菜单，以后在那里点 codamend 就能打开。撤销：codamend undo");
     Ok(())
+}
+
+/// 放进 Windows 开始菜单，点击图标零闪窗打开网页版。
+#[cfg(windows)]
+fn add_to_menu(ctx: &mut Ctx) -> Result<()> {
+    let _lock = ctx.begin()?;
+    shim::install_self(ctx)?;
+    let path = win_lnk::start_menu_lnk_path(ctx);
+    if !win_lnk::pin_to_path(ctx, &path)? {
+        println!("开始菜单里已经有 codamend 了");
+        return Ok(());
+    }
+    println!("已放进开始菜单，以后在那里点 codamend 就能打开。撤销：codamend undo");
+    Ok(())
+}
+
+#[cfg(windows)]
+mod win_lnk {
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Path, PathBuf},
+        ptr::null_mut,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    use anyhow::{Context, Result, anyhow, bail};
+
+    use crate::{
+        journal::{Journal, Step},
+        state::Ctx,
+        sys,
+    };
+
+    type Dword = u32;
+    type Bool = i32;
+    type Hresult = i32;
+
+    const COINIT_APARTMENTTHREADED: Dword = 0x2;
+    const CLSCTX_INPROC_SERVER: Dword = 0x1;
+    const STGM_READ: Dword = 0x0;
+    const SW_SHOWNORMAL: i32 = 1;
+    const RPC_E_CHANGED_MODE: Hresult = -0x7FFE_FEF6; // 0x80010106
+    const SHORTCUT_DESC: &str = "看清本机有什么、缺什么";
+    const LNK_HEADER_MAGIC: [u8; 4] = [0x4C, 0x00, 0x00, 0x00];
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // CLSID_ShellLink {00021401-0000-0000-C000-000000000046}
+    const CLSID_SHELL_LINK: Guid = Guid {
+        data1: 0x0002_1401,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    // IID_IShellLinkW {000214F9-0000-0000-C000-000000000046}
+    const IID_ISHELL_LINK_W: Guid = Guid {
+        data1: 0x0002_14F9,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    // IID_IPersistFile {0000010b-0000-0000-C000-000000000046}
+    const IID_IPERSIST_FILE: Guid = Guid {
+        data1: 0x0000_010B,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    // FOLDERID_Programs {A77F5D77-2E2B-44C3-A6A2-ABA601054A51}
+    const FOLDERID_PROGRAMS: Guid = Guid {
+        data1: 0xA77F_5D77,
+        data2: 0x2E2B,
+        data3: 0x44C3,
+        data4: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51],
+    };
+
+    #[repr(C)]
+    struct IShellLinkWVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut IShellLinkW, *const Guid, *mut *mut core::ffi::c_void) -> Hresult,
+        add_ref: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
+        release: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
+        get_path: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32, *mut core::ffi::c_void, Dword) -> Hresult,
+        get_id_list: usize,
+        set_id_list: usize,
+        get_description: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32) -> Hresult,
+        set_description: unsafe extern "system" fn(*mut IShellLinkW, *const u16) -> Hresult,
+        get_working_directory: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32) -> Hresult,
+        set_working_directory: unsafe extern "system" fn(*mut IShellLinkW, *const u16) -> Hresult,
+        get_arguments: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32) -> Hresult,
+        set_arguments: unsafe extern "system" fn(*mut IShellLinkW, *const u16) -> Hresult,
+        get_hotkey: usize,
+        set_hotkey: usize,
+        get_show_cmd: usize,
+        set_show_cmd: unsafe extern "system" fn(*mut IShellLinkW, i32) -> Hresult,
+        get_icon_location: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32, *mut i32) -> Hresult,
+        set_icon_location: unsafe extern "system" fn(*mut IShellLinkW, *const u16, i32) -> Hresult,
+        set_relative_path: usize,
+        resolve: usize,
+        set_path: unsafe extern "system" fn(*mut IShellLinkW, *const u16) -> Hresult,
+    }
+
+    #[repr(C)]
+    struct IShellLinkW {
+        vtbl: *const IShellLinkWVtbl,
+    }
+
+    #[repr(C)]
+    struct IPersistFileVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut IPersistFile) -> u32,
+        get_class_id: usize,
+        is_dirty: usize,
+        load: unsafe extern "system" fn(*mut IPersistFile, *const u16, Dword) -> Hresult,
+        save: unsafe extern "system" fn(*mut IPersistFile, *const u16, Bool) -> Hresult,
+        save_completed: usize,
+        get_cur_file: usize,
+    }
+
+    #[repr(C)]
+    struct IPersistFile {
+        vtbl: *const IPersistFileVtbl,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: Dword) -> Hresult;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut core::ffi::c_void,
+            dw_cls_context: Dword,
+            riid: *const Guid,
+            ppv: *mut *mut core::ffi::c_void,
+        ) -> Hresult;
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: Dword,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> Hresult;
+    }
+
+    struct ComInitGuard {
+        uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init() -> Result<Self> {
+            let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
+            if hr >= 0 {
+                Ok(Self { uninit: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self { uninit: false })
+            } else {
+                bail!("初始化 COM 失败：0x{:08X}", hr as u32)
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ShellLinkGuard(*mut IShellLinkW);
+
+    impl Drop for ShellLinkGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).vtbl).release)(self.0) };
+            }
+        }
+    }
+
+    struct PersistFileGuard(*mut IPersistFile);
+
+    impl Drop for PersistFileGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).vtbl).release)(self.0) };
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct LinkSpec {
+        pub target: PathBuf,
+        pub arguments: String,
+        pub working_dir: PathBuf,
+        pub icon_path: PathBuf,
+        pub icon_index: i32,
+        pub description: String,
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_wide_buf(buf: &[u16]) -> OsString {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        OsString::from_wide(&buf[..len])
+    }
+
+    fn check_hr(hr: Hresult, what: &str) -> Result<()> {
+        if hr >= 0 { Ok(()) } else { Err(anyhow!("{what}失败：0x{:08X}", hr as u32)) }
+    }
+
+    pub(super) fn conhost_path() -> PathBuf {
+        let sys_root = sys::env("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        sys_root.join(r"System32\conhost.exe")
+    }
+
+    pub(super) fn desired_spec(ctx: &Ctx) -> LinkSpec {
+        let program = ctx.layout.program();
+        LinkSpec {
+            target: conhost_path(),
+            arguments: format!("--headless \"{}\" open", program.display()),
+            working_dir: ctx.home.clone(),
+            icon_path: program,
+            icon_index: 0,
+            description: SHORTCUT_DESC.to_owned(),
+        }
+    }
+
+    /// 解析当前用户的开始菜单程序目录（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\codamend.lnk`）。
+    pub(super) fn start_menu_lnk_path(ctx: &Ctx) -> PathBuf {
+        let mut raw: *mut u16 = null_mut();
+        let folder = unsafe {
+            let hr = SHGetKnownFolderPath(&FOLDERID_PROGRAMS, 0, null_mut(), &mut raw);
+            let out = if hr >= 0 && !raw.is_null() {
+                let mut len = 0usize;
+                while *raw.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(raw, len);
+                Some(PathBuf::from(OsString::from_wide(slice)))
+            } else {
+                None
+            };
+            if !raw.is_null() {
+                CoTaskMemFree(raw.cast());
+            }
+            out
+        };
+        let programs = folder.unwrap_or_else(|| {
+            sys::env("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ctx.home.join(r"AppData\Roaming"))
+                .join(r"Microsoft\Windows\Start Menu\Programs")
+        });
+        programs.join("codamend.lnk")
+    }
+
+    /// 通过 COM `IShellLinkW` + `IPersistFile::Save` 生成真实 `.lnk` 文件。
+    pub(super) fn write_shell_link(lnk_path: &Path, spec: &LinkSpec) -> Result<()> {
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;
+        }
+        let _com = ComInitGuard::init()?;
+        let mut sl_raw: *mut core::ffi::c_void = null_mut();
+        let hr = unsafe {
+            CoCreateInstance(&CLSID_SHELL_LINK, null_mut(), CLSCTX_INPROC_SERVER, &IID_ISHELL_LINK_W, &mut sl_raw)
+        };
+        check_hr(hr, "创建 IShellLinkW ")?;
+        let sl = ShellLinkGuard(sl_raw.cast());
+        let sv = unsafe { &*(*sl.0).vtbl };
+        unsafe {
+            check_hr((sv.set_path)(sl.0, to_wide(spec.target.as_os_str()).as_ptr()), "设置快捷方式目标")?;
+            check_hr((sv.set_arguments)(sl.0, to_wide(OsStr::new(&spec.arguments)).as_ptr()), "设置快捷方式参数")?;
+            check_hr(
+                (sv.set_working_directory)(sl.0, to_wide(spec.working_dir.as_os_str()).as_ptr()),
+                "设置快捷方式工作目录",
+            )?;
+            check_hr(
+                (sv.set_icon_location)(sl.0, to_wide(spec.icon_path.as_os_str()).as_ptr(), spec.icon_index),
+                "设置快捷方式图标",
+            )?;
+            check_hr((sv.set_description)(sl.0, to_wide(OsStr::new(&spec.description)).as_ptr()), "设置快捷方式描述")?;
+            check_hr((sv.set_show_cmd)(sl.0, SW_SHOWNORMAL), "设置快捷方式窗口模式")?;
+        }
+
+        let mut pf_raw: *mut core::ffi::c_void = null_mut();
+        let hr_qi = unsafe { (sv.query_interface)(sl.0, &IID_IPERSIST_FILE, &mut pf_raw) };
+        check_hr(hr_qi, "获取 IPersistFile ")?;
+        let pf = PersistFileGuard(pf_raw.cast());
+        let pv = unsafe { &*(*pf.0).vtbl };
+        let hr_save = unsafe { (pv.save)(pf.0, to_wide(lnk_path.as_os_str()).as_ptr(), 1) };
+        check_hr(hr_save, "保存 .lnk 快捷方式")?;
+
+        let bytes = fs::read(lnk_path).with_context(|| format!("无法校验生成的快捷方式 {}", lnk_path.display()))?;
+        if bytes.get(..4) != Some(&LNK_HEADER_MAGIC) {
+            bail!("生成的快捷方式文件头异常：{}", lnk_path.display());
+        }
+        Ok(())
+    }
+
+    /// 读取已有 `.lnk` 快捷方式的核心字段，用于幂等判定与单元测试校验。
+    pub(super) fn read_shell_link(lnk_path: &Path) -> Result<LinkSpec> {
+        let _com = ComInitGuard::init()?;
+        let mut sl_raw: *mut core::ffi::c_void = null_mut();
+        let hr = unsafe {
+            CoCreateInstance(&CLSID_SHELL_LINK, null_mut(), CLSCTX_INPROC_SERVER, &IID_ISHELL_LINK_W, &mut sl_raw)
+        };
+        check_hr(hr, "创建 IShellLinkW ")?;
+        let sl = ShellLinkGuard(sl_raw.cast());
+        let sv = unsafe { &*(*sl.0).vtbl };
+
+        let mut pf_raw: *mut core::ffi::c_void = null_mut();
+        let hr_qi = unsafe { (sv.query_interface)(sl.0, &IID_IPERSIST_FILE, &mut pf_raw) };
+        check_hr(hr_qi, "获取 IPersistFile ")?;
+        let pf = PersistFileGuard(pf_raw.cast());
+        let pv = unsafe { &*(*pf.0).vtbl };
+        let hr_load = unsafe { (pv.load)(pf.0, to_wide(lnk_path.as_os_str()).as_ptr(), STGM_READ) };
+        check_hr(hr_load, "读取 .lnk 快捷方式")?;
+
+        let mut buf = vec![0u16; 4096];
+        let cap = buf.len() as i32;
+        unsafe { check_hr((sv.get_path)(sl.0, buf.as_mut_ptr(), cap, null_mut(), 0), "读取快捷方式目标")? };
+        let target = PathBuf::from(from_wide_buf(&buf));
+
+        buf.fill(0);
+        unsafe { check_hr((sv.get_arguments)(sl.0, buf.as_mut_ptr(), cap), "读取快捷方式参数")? };
+        let arguments = from_wide_buf(&buf).to_string_lossy().into_owned();
+
+        buf.fill(0);
+        unsafe { check_hr((sv.get_working_directory)(sl.0, buf.as_mut_ptr(), cap), "读取快捷方式工作目录")? };
+        let working_dir = PathBuf::from(from_wide_buf(&buf));
+
+        buf.fill(0);
+        let mut icon_index = 0i32;
+        unsafe {
+            check_hr((sv.get_icon_location)(sl.0, buf.as_mut_ptr(), cap, &mut icon_index), "读取快捷方式图标")?;
+        }
+        let icon_path = PathBuf::from(from_wide_buf(&buf));
+
+        buf.fill(0);
+        unsafe { check_hr((sv.get_description)(sl.0, buf.as_mut_ptr(), cap), "读取快捷方式描述")? };
+        let description = from_wide_buf(&buf).to_string_lossy().into_owned();
+
+        Ok(LinkSpec { target, arguments, working_dir, icon_path, icon_index, description })
+    }
+
+    fn same_win_path(a: &Path, b: &Path) -> bool {
+        let norm = |p: &Path| p.display().to_string().replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase();
+        norm(a) == norm(b)
+    }
+
+    fn matches_spec(existing: &LinkSpec, want: &LinkSpec) -> bool {
+        same_win_path(&existing.target, &want.target)
+            && existing.arguments == want.arguments
+            && same_win_path(&existing.working_dir, &want.working_dir)
+            && same_win_path(&existing.icon_path, &want.icon_path)
+            && existing.icon_index == want.icon_index
+    }
+
+    pub(super) fn build_pin_step(ctx: &Ctx, staged: PathBuf, lnk_path: &Path) -> Step {
+        Step::Move {
+            from: staged, to: lnk_path.to_path_buf(), why: format!("放进开始菜单（{}）", ctx.show(lnk_path))
+        }
+    }
+
+    /// 生成 `.lnk` 并通过 `Journal` `Step::Move` 记账落位，使 `codamend undo` 能干净撤回删除快捷方式。
+    pub(super) fn pin_to_path(ctx: &Ctx, lnk_path: &Path) -> Result<bool> {
+        let want = desired_spec(ctx);
+        if lnk_path.exists() {
+            if read_shell_link(lnk_path).is_ok_and(|now| matches_spec(&now, &want)) {
+                return Ok(false);
+            }
+            bail!("{} 已存在且指向别处，未覆盖", ctx.show(lnk_path));
+        }
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;
+        }
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let staged =
+            ctx.layout.root.join("menu").join(format!("codamend-{}-{}-{seq}.lnk", sys::now(), std::process::id()));
+        write_shell_link(&staged, &want)?;
+        let step = build_pin_step(ctx, staged.clone(), lnk_path);
+        if let Err(e) = Journal::open(ctx.layout.journal()).apply("放进开始菜单", vec![step]) {
+            let _ = fs::remove_file(&staged);
+            return Err(e);
+        }
+        Ok(true)
+    }
 }
 
 /// 要后台做的事。
@@ -430,12 +845,28 @@ fn receive(stream: &TcpStream) -> Option<Request> {
     Some(out)
 }
 
+/// 判断连接对端的用户标识是否属于本机其他账户。
+///
+/// Windows 上 `OpenProcess` 遇到其他账户返回 `ERROR_ACCESS_DENIED (5)` 时，`sys::peer_uid`
+/// 返回 `Some(u32::MAX)`（Fail-Closed），此处识别为非 `0` 且非当前用户并立即拒绝连接。
+fn peer_is_foreign(peer: Option<u32>, self_uid: u32) -> bool {
+    peer.is_some_and(|uid| uid != 0 && uid != self_uid)
+}
+
+fn is_foreign_peer(local: SocketAddr, peer: SocketAddr) -> bool {
+    peer_is_foreign(sys::peer_uid(local, peer), sys::euid())
+}
+
 fn answer(hub: &Arc<Hub>, stream: TcpStream) -> std::io::Result<()> {
+    let foreign = is_foreign_peer(stream.local_addr()?, stream.peer_addr()?);
+    answer_with_peer(hub, stream, foreign)
+}
+
+fn answer_with_peer(hub: &Arc<Hub>, stream: TcpStream, foreign_peer: bool) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    // 令牌万一被同一台机器上的别人看到，也连不进来。root 本来就什么都能看，端口转发也可能用它的身份。
-    let peer = sys::peer_uid(stream.local_addr()?, stream.peer_addr()?);
-    if peer.is_some_and(|uid| uid != 0 && uid != sys::euid()) {
+    // 令牌万一被同一台机器上的别人看到，也连不进来。root / SYSTEM 本来就什么都能看，端口转发也可能用它的身份。
+    if foreign_peer {
         return Ok(());
     }
     let Some(request) = receive(&stream) else { return Ok(()) };
@@ -540,9 +971,13 @@ fn have(hub: &Hub, body: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "places": places }))
 }
 
-/// 没有接入时，`codamend` 还不在 PATH 里，照抄的命令要写全。
+/// 没有接入时，`codamend` 还不在 PATH 里，照抄的命令要写全（PowerShell 命令位带空格时自动前置 `& `）。
 fn me(ctx: &Ctx, attached: bool) -> String {
-    if attached { "codamend".to_owned() } else { ctx.arg(&ctx.layout.program()) }
+    if attached {
+        "codamend".to_owned()
+    } else {
+        ui::CommandDialect::host().call_program(&ctx.layout.program(), &ctx.home)
+    }
 }
 
 /// 网页上的按钮能做的事，只有这些。参数必须是盘点结果里已有的，不接受别的。
@@ -550,6 +985,10 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
     let ctx = Ctx::load()?;
     ctx.refuse_sudo()?;
     let (act, arg) = (body["act"].as_str().unwrap_or_default(), body["arg"].as_str().unwrap_or_default());
+    #[cfg(windows)]
+    if matches!(act, "plan" | "rescue" | "install" | "fresh" | "adopt" | "merge" | "purge" | "cache" | "tool") {
+        bail!("Windows 第一步为只读版本，暂未开放此操作");
+    }
     let (o, env) = {
         let s = hub.lock();
         (s.overview.clone(), s.env.clone())
@@ -562,8 +1001,19 @@ fn act(hub: &Arc<Hub>, body: &Value) -> Result<u64> {
     };
     // 别的工具自己的命令，在用户终端的环境里运行。有的工具发现没人在看，就会等着确认。
     let shell = |text: &str| {
-        let mut cmd = sys::tool("sh");
-        cmd.args(["-c", text]).env_clear().envs(&env).env("NO_COLOR", "1").env("CI", "1");
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = sys::tool("sh");
+            c.args(["-c", text]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = sys::tool("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", text]);
+            c
+        };
+        cmd.env_clear().envs(&env).env("NO_COLOR", "1").env("CI", "1");
         // 有的命令要看在哪里运行，不能是启动网页时碰巧所在的那个项目。
         cmd.current_dir(&ctx.home);
         cmd
@@ -702,16 +1152,72 @@ fn relay(hub: &Hub, from: impl Read) {
     }
 }
 
+/// 将运行时的安装来源格式化为简短直观的中文标签。Linux 上和命令行 `ls` 说的一字不差。
+fn owner_label(owner: &Owner) -> String {
+    let raw = owner.name.trim();
+    if cfg!(unix) {
+        return raw.to_owned();
+    }
+    match (owner.kind, raw) {
+        (OwnerKind::Standalone, "" | "独立安装" | "独立目录") => "独立目录".to_owned(),
+        (OwnerKind::Managed, "" | "codamend") => "codamend".to_owned(),
+        (OwnerKind::Stub, _) => "应用商店占位程序".to_owned(),
+        (OwnerKind::Bundled, "") => "应用自带".to_owned(),
+        (OwnerKind::Temp, "") => "临时目录".to_owned(),
+        (OwnerKind::System, "" | "系统") => "系统安装".to_owned(),
+        (_, name) => match name.to_ascii_lowercase().as_str() {
+            "volta" => "Volta".to_owned(),
+            "scoop" => "Scoop".to_owned(),
+            "choco" | "chocolatey" => "Chocolatey".to_owned(),
+            "winget" => "winget".to_owned(),
+            "pymanager" => "Python 安装管理器".to_owned(),
+            "nvm-windows" => "nvm-windows".to_owned(),
+            "pyenv-win" => "pyenv-win".to_owned(),
+            "fnm" => "fnm".to_owned(),
+            "uv" => "uv".to_owned(),
+            "conda" => "conda".to_owned(),
+            "mise" => "mise".to_owned(),
+            "jabba" => "jabba".to_owned(),
+            _ if name.is_empty() => "独立目录".to_owned(),
+            _ => name.to_owned(),
+        },
+    }
+}
+
+fn empty_runtime_desc(installs: &[&Install]) -> String {
+    if installs.is_empty() {
+        return "没有".to_owned();
+    }
+    let stubs = installs.iter().filter(|i| i.owner.kind == OwnerKind::Stub).count();
+    if stubs == installs.len() {
+        return "没有。PATH 里只有应用商店占位程序，运行会弹出商店".to_owned();
+    }
+    let others = installs.len() - stubs;
+    if stubs > 0 {
+        format!("没有。另有 {others} 份应用自带或项目内副本、{stubs} 个应用商店占位程序，不能直接拿来用")
+    } else {
+        format!("没有。别的应用自带的有 {} 份，不能拿来用", installs.len())
+    }
+}
+
 /// 给网页的数据。文字在这里就写好，和命令行说的一样。
 fn view(ctx: &Ctx, o: &Overview) -> Value {
+    #[cfg(windows)]
+    let env_vars = load_windows_env_vars();
+    #[cfg(unix)]
+    let env_vars = None;
+    view_with_env(ctx, o, env_vars, cfg!(unix))
+}
+
+/// 各个运行时及其安装来源标签，文字在这里写好。
+fn runtimes_view(ctx: &Ctx, o: &Overview) -> Vec<Value> {
     let show = |path: &Path| ctx.show(path);
-    let me = me(ctx, o.attached);
-    let spell = |text: &str| cli::spell(text, &me);
-    let runtimes: Vec<Value> = Runtime::ALL
+    Runtime::ALL
         .into_iter()
         .map(|rt| {
-            let list = o.installs.iter().filter(|i| i.runtime == rt);
-            let one = |i: &crate::model::Install| {
+            let list: Vec<&Install> = o.installs.iter().filter(|i| i.runtime == rt).collect();
+            let empty_desc = empty_runtime_desc(&list);
+            let one = |i: &&Install| {
                 let (note, broken) = match &i.health {
                     Health::Ok { notes } => {
                         (notes.iter().map(|n| scan::note_text(n)).collect::<Vec<_>>().join("；"), false)
@@ -720,15 +1226,25 @@ fn view(ctx: &Ctx, o: &Overview) -> Value {
                     Health::Broken { reason } => (format!("装坏了：{reason}"), true),
                 };
                 json!({
-                    "version": i.version, "flavor": i.flavor, "owner": i.owner.name, "root": show(&i.root),
-                    "size": i.size, "note": note, "broken": broken, "usable": i.eligible(),
+                    "version": i.version, "flavor": i.flavor, "owner": owner_label(&i.owner), "ownerKind": i.owner.kind,
+                    "root": show(&i.root), "size": i.size, "note": note, "broken": broken, "usable": i.eligible(),
                     "live": o.current.get(&rt) == Some(&i.exe), "idle": needs::idle(i).then_some(&i.root),
                 })
             };
             let live = o.current.contains_key(&rt);
-            json!({ "id": rt.id(), "name": rt.label(), "live": live, "installs": list.map(one).collect::<Vec<_>>() })
+            json!({
+                "id": rt.id(), "name": rt.label(), "live": live, "emptyDesc": empty_desc,
+                "installs": list.iter().map(one).collect::<Vec<_>>(),
+            })
         })
-        .collect();
+        .collect()
+}
+
+fn view_with_env(ctx: &Ctx, o: &Overview, env_vars: Option<Value>, step2_and_3_ready: bool) -> Value {
+    let show = |path: &Path| ctx.show(path);
+    let me = me(ctx, o.attached);
+    let spell = |text: &str| cli::spell(text, &me);
+    let runtimes = runtimes_view(ctx, o);
     let envs: Vec<Value> = o
         .envs
         .iter()
@@ -738,17 +1254,24 @@ fn view(ctx: &Ctx, o: &Overview) -> Value {
             let (own, shared) = e.size.map_or((None, None), |(own, shared)| (Some(own), Some(shared)));
             json!({
                 "kind": e.kind, "runtime": e.runtime.label(), "version": e.version, "name": title(&e.root),
-                "root": show(&e.root), "exe": e.exe.as_deref().filter(|_| e.reusable).map(|p| ctx.arg(p)),
+                "root": show(&e.root),
+                "exe": e.exe.as_deref().filter(|_| e.reusable).map(|p| ui::CommandDialect::host().call_program(p, &ctx.home)),
                 "count": e.count, "pkgs": pkgs, "own": own, "shared": shared, "linked": e.linked, "waste": e.waste,
                 "disposable": o.disposable(e),
             })
         })
         .collect();
     let gap = |g: &Gap| {
+        let fix = if !step2_and_3_ready && g.kind == Miss::Runtime {
+            String::new()
+        } else {
+            spell(&cli::command(ctx, g, None))
+        };
+        let easy = step2_and_3_ready && needs::simple(&g.fix);
+        let spare = g.spare.as_ref().filter(|_| step2_and_3_ready);
         json!({
             "kind": g.kind, "what": g.what, "text": g.text, "dir": g.dir, "place": show(&g.dir),
-            "fix": spell(&cli::command(ctx, g, None)), "easy": needs::simple(&g.fix),
-            "spare": g.spare,
+            "fix": fix, "easy": easy, "spare": spare,
         })
     };
     let projects: Vec<Value> = o
@@ -771,7 +1294,12 @@ fn view(ctx: &Ctx, o: &Overview) -> Value {
     let caches: Vec<Value> = o
         .caches
         .iter()
-        .map(|c| json!({ "dir": c.dir, "place": show(&c.dir), "name": c.name, "size": c.size, "fix": c.fix, "safe": c.safe }))
+        .map(|c| {
+            json!({
+                "dir": c.dir, "place": show(&c.dir), "name": c.name, "size": c.size,
+                "fix": c.fix, "safe": step2_and_3_ready && c.safe,
+            })
+        })
         .collect();
     let spares: Vec<Value> = o
         .spares
@@ -779,7 +1307,7 @@ fn view(ctx: &Ctx, o: &Overview) -> Value {
         .map(|s| {
             json!({
                 "spec": s.spec, "dir": s.root, "place": show(&s.root), "size": s.size, "why": s.why,
-                "fix": spell(&s.fix), "merge": s.merge,
+                "fix": spell(&s.fix), "merge": step2_and_3_ready && s.merge,
             })
         })
         .collect();
@@ -797,13 +1325,987 @@ fn view(ctx: &Ctx, o: &Overview) -> Value {
             json!({ "name": name, "file": file, "place": show(&file), "on": agents::is_on(&file), "note": note })
         })
         .collect();
+    let (healthy_text, problems_desc) = if step2_and_3_ready {
+        (
+            "终端、SSH 和 AI 代理用的版本一致，没有发现问题",
+            "终端、SSH、AI 代理各自用到的版本对不对，启动脚本有没有互相打架。",
+        )
+    } else {
+        (
+            "终端、PowerShell 和 AI 代理用的版本一致，没有发现问题",
+            "注册表环境变量、终端与 AI 代理各自用到的版本对不对，配置有没有互相冲突。",
+        )
+    };
     json!({
         "version": env!("CARGO_PKG_VERSION"), "me": me, "attached": o.attached, "at": o.at, "weighed": o.weighed,
+        "canInstall": step2_and_3_ready, "canRescue": step2_and_3_ready,
+        "canClean": step2_and_3_ready, "canAdopt": step2_and_3_ready,
+        "healthyText": healthy_text, "problemsDesc": problems_desc,
         "runtimes": runtimes, "wanting": o.wanting(), "have": o.have, "lack": o.lack, "envs": envs,
         "hidden": o.hidden().into_iter().map(|(name, path)| json!([name, show(path)])).collect::<Vec<_>>(),
         "projects": projects, "lacks": lacks, "caches": caches, "spares": spares, "quarantine": o.quarantine,
-        "findings": findings,
+        "findings": findings, "env_vars": env_vars,
         "tools": tools, "paste": agents::paste_only(&ctx.home), "prompt": agents::prompt(ctx, o), "history": history(ctx),
+    })
+}
+
+/// 在 Windows 下只读采集注册表与目录事实，生成“环境变量”页所需的全部预计算视图数据。
+#[cfg(windows)]
+fn load_windows_env_vars() -> Option<Value> {
+    use crate::win::{
+        registry::{CMD_AUTORUN_SUBKEY, RegHive, RegRoot, read_env_raw, read_value},
+        vars::{AutoRunInput, ESSENTIAL_SYSTEM_DIRS, EnvInput, Scope, expand_percent, normalize_win_path},
+    };
+
+    let root = RegRoot::from_env().ok()?;
+    let (system, user) = read_env_raw(&root).ok()?;
+
+    const BUILTIN_NAMES: &[&str] = &[
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "ALLUSERSPROFILE",
+        "ProgramData",
+        "PUBLIC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+        "COMPUTERNAME",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    let mut builtin = BTreeMap::new();
+    for &name in BUILTIN_NAMES {
+        if let Ok(val) = std::env::var(name)
+            && !val.is_empty()
+        {
+            builtin.insert(name.to_owned(), val);
+        }
+    }
+    if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemRoot")) {
+        builtin.insert("SystemRoot".to_owned(), r"C:\Windows".to_owned());
+    }
+    if !builtin.keys().any(|k| k.eq_ignore_ascii_case("SystemDrive")) {
+        builtin.insert("SystemDrive".to_owned(), "C:".to_owned());
+    }
+
+    // 构造一个粗略展开查询表用于收集所有需要核对磁盘状态的绝对路径。
+    let lookup = |name: &str| -> Option<String> {
+        user.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .or_else(|| system.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+            .map(|(_, v)| v.text.clone())
+            .or_else(|| builtin.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
+    };
+
+    let mut candidates = BTreeSet::new();
+    for &essential in ESSENTIAL_SYSTEM_DIRS {
+        candidates.insert(expand_percent(essential, &lookup).0);
+    }
+    for map in [&system, &user] {
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case("Path") {
+                for part in v.text.split(';') {
+                    let clean = part.trim().trim_matches('"').trim();
+                    if !clean.is_empty() {
+                        candidates.insert(clean.to_owned());
+                        candidates.insert(expand_percent(clean, &lookup).0);
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("JAVA_HOME") || k.eq_ignore_ascii_case("GOROOT") {
+                let clean = v.text.trim().trim_matches('"').trim();
+                if !clean.is_empty() {
+                    candidates.insert(clean.to_owned());
+                    candidates.insert(expand_percent(clean, &lookup).0);
+                }
+            }
+        }
+    }
+
+    let mut dirs = BTreeMap::new();
+    for cand in candidates {
+        // 网络共享可能要等几十秒才超时，每次刷新网页都会卡住，不去碰。
+        if !is_win_abs(&cand) || cand.starts_with(r"\\") || cand.starts_with("//") {
+            continue;
+        }
+        let norm = normalize_win_path(&cand);
+        if norm.is_empty() || dirs.contains_key(&norm) {
+            continue;
+        }
+        dirs.insert(norm, inspect_win_dir(Path::new(&cand), &cand));
+    }
+
+    let mut autoruns = Vec::new();
+    for (hive, scope) in [(RegHive::Hklm, Scope::System), (RegHive::Hkcu, Scope::User)] {
+        if let Ok(Some(raw)) = read_value(&root, hive, CMD_AUTORUN_SUBKEY, "AutoRun")
+            && !raw.text.trim().is_empty()
+        {
+            let target_exists = inspect_autorun_target(&raw.text, &lookup);
+            autoruns.push(AutoRunInput { scope, raw, target_exists });
+        }
+    }
+
+    let input = EnvInput { system, user, builtin, dirs, autoruns };
+    Some(env_vars_view(&input))
+}
+
+#[cfg(windows)]
+fn is_win_abs(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || path.starts_with(r"\\")
+        || path.starts_with("//")
+}
+
+/// 只读探测单个目录在磁盘上的事实（绝不执行目录里的任何程序）。
+#[cfg(windows)]
+fn inspect_win_dir(dir: &Path, raw_expanded: &str) -> crate::win::vars::DirInfo {
+    use crate::{owner, win::vars::DirInfo};
+
+    let norm_slash = raw_expanded.replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase();
+    let is_unc = norm_slash.starts_with(r"\\");
+    let drive_missing = !is_unc && {
+        let b = norm_slash.as_bytes();
+        b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && !Path::new(&format!("{}:\\", b[0] as char)).exists()
+    };
+    if drive_missing {
+        return DirInfo { exists: false, unreachable_drive: true, ..DirInfo::default() };
+    }
+    let exists = dir.is_dir();
+    if !exists {
+        return DirInfo { exists: false, unreachable_drive: is_unc, ..DirInfo::default() };
+    }
+    let is_oracle_javapath = norm_slash.contains(r"\common files\oracle\java\javapath")
+        || norm_slash.contains(r"\common files\oracle\java\java8path");
+    let is_win_apps_dir = norm_slash.ends_with(r"\microsoft\windowsapps");
+
+    const TRACKED: &[&str] = &[
+        "node", "npm", "npx", "corepack", "python", "python3", "pythonw", "pip", "pip3", "py", "java", "javac",
+        "javaw", "go", "gofmt", "uv", "pnpm", "yarn", "bun", "conda", "poetry", "mvn", "gradle",
+    ];
+    let file_present = |p: &Path| {
+        fs::metadata(p).map(|m| m.is_file()).or_else(|_| fs::symlink_metadata(p).map(|m| !m.is_dir())).unwrap_or(false)
+    };
+    let mut commands = Vec::new();
+    let mut has_store_stub = false;
+    for &cmd in TRACKED {
+        let hit = ["exe", "cmd", "bat", "com"]
+            .into_iter()
+            .map(|ext| dir.join(format!("{cmd}.{ext}")))
+            .find(|p| file_present(p));
+        if let Some(found) = hit {
+            if is_win_apps_dir && matches!(cmd, "python" | "python3") && owner::is_store_stub(&found) {
+                has_store_stub = true;
+            }
+            commands.push(cmd.to_owned());
+        }
+    }
+    DirInfo {
+        exists: true,
+        unreachable_drive: false,
+        commands,
+        is_windows_apps: is_win_apps_dir && has_store_stub,
+        is_oracle_javapath,
+    }
+}
+
+/// 保守检查 `cmd.exe AutoRun` 中引用的脚本路径是否已丢失；复杂命令无法可靠提取时返回 `None`。
+#[cfg(windows)]
+fn inspect_autorun_target(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    let (expanded, unresolved) = crate::win::vars::expand_percent(raw, lookup);
+    if !unresolved.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut rest = expanded.as_str();
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let end = after.find('"')?;
+        let candidate = after[..end].trim();
+        if is_win_abs(candidate) {
+            paths.push(candidate.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    if paths.is_empty() {
+        let trimmed = expanded.trim();
+        if is_win_abs(trimmed) && !trimmed.contains(['&', '|', '<', '>']) {
+            let first = trimmed.split_whitespace().next().unwrap_or_default();
+            if is_win_abs(first) {
+                paths.push(first.to_owned());
+            }
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    Some(paths.iter().all(|p| Path::new(p).exists()))
+}
+
+/// 将 `EnvInput` 纯逻辑分析结果格式化为网页“环境变量”页的全部文字、计数和状态标签。
+///
+/// 铁律：前端只负责展示这里算好的字符串与标签，绝不在浏览器端做二次计算。
+#[cfg(any(windows, test))]
+fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
+    use crate::win::{
+        registry::{RegType, RegValue},
+        vars::{
+            CMD_PATH_LIMIT, DirInfo, EntryStatus, LEGACY_PATH_LIMIT, LOADER_PATH_LIMIT, REQUIRED_PATHEXT, SETX_LIMIT,
+            Scope, analyze, contains_percent_var, expand_percent, normalize_win_path,
+        },
+    };
+
+    let report = analyze(input);
+    let badge = |text: String, tone: &str, icon: &str| json!({ "text": text, "tone": tone, "icon": icon });
+    let norm_dirs: BTreeMap<String, &DirInfo> =
+        input.dirs.iter().map(|(k, info)| (normalize_win_path(k), info)).collect();
+
+    let is_late_hklm_var = |name: &str| {
+        [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "CommonProgramFiles",
+            "CommonProgramFiles(x86)",
+            "CommonProgramW6432",
+            "ALLUSERSPROFILE",
+            "ProgramData",
+            "PUBLIC",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "TEMP",
+            "TMP",
+        ]
+        .iter()
+        .any(|late| name.eq_ignore_ascii_case(late))
+    };
+
+    // 1. 系统与用户两组 PATH 逐条状态与命令清单。
+    let mut sys_entries = Vec::new();
+    let mut usr_entries = Vec::new();
+    let (mut sys_bad, mut usr_bad) = (0usize, 0usize);
+
+    for entry in &report.entries {
+        let info = (!entry.expanded.is_empty())
+            .then(|| norm_dirs.get(&normalize_win_path(&entry.expanded)).copied())
+            .flatten();
+        let is_store_stub_dir = info.is_some_and(|d| d.exists && d.is_windows_apps);
+        let is_oracle_dir = info.is_some_and(|d| d.exists && d.is_oracle_javapath);
+        // 占位程序被前面的真 Python 挡住，正是该有的样子，不算异常。
+        let is_stub_cmd = |cmd: &str| is_store_stub_dir && matches!(cmd, "python" | "python3");
+        let stub_blocked = entry.shadowed.iter().any(|s| is_stub_cmd(&s.command));
+        let shadowed: Vec<_> = entry.shadowed.iter().filter(|s| !is_stub_cmd(&s.command)).collect();
+        let commands: Vec<String> = info
+            .filter(|d| d.exists)
+            .map(|d| {
+                d.commands
+                    .iter()
+                    .map(|c| {
+                        if d.is_windows_apps && matches!(c.as_str(), "python" | "python3") {
+                            format!("{c}（商店占位）")
+                        } else {
+                            c.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut badges = Vec::new();
+        let mut notes = Vec::new();
+        let mut abnormal = false;
+
+        match &entry.status {
+            EntryStatus::Missing => {
+                abnormal = true;
+                badges.push(badge("目录已不存在".into(), "danger", "danger"));
+            }
+            EntryStatus::Duplicate { first_scope, first_index } => {
+                abnormal = true;
+                badges.push(badge(
+                    format!("与{}第 {} 条重复", first_scope.label(), first_index + 1),
+                    "warning",
+                    "warn",
+                ));
+            }
+            EntryStatus::Empty => {
+                abnormal = true;
+                badges.push(badge("空条目".into(), "warning", "warn"));
+            }
+            EntryStatus::Unexpanded { vars, wrong_reg_type: true } => {
+                abnormal = true;
+                let names = vars.iter().map(|v| format!("%{v}%")).collect::<Vec<_>>().join("、");
+                badges.push(badge(format!("REG_SZ 导致 {names} 未展开"), "danger", "danger"));
+                notes.push("该 Path 键的类型是 REG_SZ，Windows 不会展开其中的 %变量%，导致路径失效".to_owned());
+            }
+            EntryStatus::Unexpanded { vars, wrong_reg_type: false } => {
+                abnormal = true;
+                let names = vars.iter().map(|v| format!("%{v}%")).collect::<Vec<_>>().join("、");
+                if entry.scope == Scope::System && vars.iter().any(|v| is_late_hklm_var(v)) {
+                    badges.push(badge(format!("时机不对：系统 Path 无法展开 {names}"), "danger", "danger"));
+                    notes.push(
+                        "Windows 加载系统 HKLM 时用户目录与 ProgramFiles 尚未注入，字面保留导致目录失效".to_owned(),
+                    );
+                } else {
+                    badges.push(badge(format!("{names} 未定义未展开"), "warning", "warn"));
+                }
+            }
+            EntryStatus::Relative => {
+                abnormal = true;
+                badges.push(badge("相对路径".into(), "danger", "danger"));
+                notes.push("会随当前目录变化，进入陌生仓库时有误执行其中程序的风险".to_owned());
+            }
+            EntryStatus::Unreachable => {
+                abnormal = true;
+                badges.push(badge("盘符或网络共享未连接".into(), "warning", "warn"));
+                notes.push("驱动器或网络共享当前不可用（未插入的移动盘或断开的网络盘），修复时保留不动".to_owned());
+            }
+            EntryStatus::Ok => {
+                if stub_blocked {
+                    badges.push(badge("含商店占位 python（已被前面的真 Python 挡住）".into(), "", "info"));
+                    notes.push("同目录还有 winget，切勿删除此条目".to_owned());
+                } else if is_store_stub_dir {
+                    abnormal = true;
+                    badges.push(badge("应用商店占位目录".into(), "warning", "warn"));
+                    notes.push("含未安装的 python 占位程序（同目录还有 winget，切勿删除此条目）".to_owned());
+                } else if is_oracle_dir {
+                    abnormal = true;
+                    badges.push(badge("Oracle javapath 抢先目录".into(), "warning", "warn"));
+                    notes.push("固定排在前面接管 java，不跟随 JAVA_HOME".to_owned());
+                }
+            }
+        }
+
+        if entry.quoted {
+            abnormal = true;
+            badges.push(badge("带包裹引号".into(), "warning", "warn"));
+        }
+
+        if !shadowed.is_empty() {
+            abnormal = true;
+            let mut grouped: Vec<(Scope, usize, String, bool, bool, Vec<String>)> = Vec::new();
+            for s in &shadowed {
+                if let Some(found) = grouped.iter_mut().find(|(sc, idx, _, apps, ora, _)| {
+                    *sc == s.by_scope
+                        && *idx == s.by_index
+                        && *apps == s.by_windows_apps
+                        && *ora == s.by_oracle_javapath
+                }) {
+                    found.5.push(s.command.clone());
+                } else {
+                    grouped.push((
+                        s.by_scope,
+                        s.by_index,
+                        s.by_dir.clone(),
+                        s.by_windows_apps,
+                        s.by_oracle_javapath,
+                        vec![s.command.clone()],
+                    ));
+                }
+            }
+            for (by_scope, by_idx, by_dir, by_apps, by_oracle, cmds) in grouped {
+                let cmd_list = cmds.join("、");
+                if by_apps {
+                    badges.push(badge(format!("{cmd_list} 被应用商店占位程序抢先"), "danger", "danger"));
+                    notes.push(format!(
+                        "排在{}第 {} 条（WindowsApps）后面，输入 {cmd_list} 会弹出应用商店",
+                        by_scope.label(),
+                        by_idx + 1
+                    ));
+                } else if by_oracle {
+                    badges.push(badge(format!("{cmd_list} 被 Oracle javapath 抢先"), "warning", "warn"));
+                    notes.push(format!("被{}第 {} 条（{by_dir}）抢先接管", by_scope.label(), by_idx + 1));
+                } else {
+                    badges.push(badge(
+                        format!("{cmd_list} 被{}第 {} 条抢先", by_scope.label(), by_idx + 1),
+                        "warning",
+                        "warn",
+                    ));
+                    notes.push(format!("前面 {by_dir} 已提供同名命令"));
+                }
+            }
+        }
+
+        if !abnormal {
+            badges.push(badge("有效".into(), "success", "check"));
+        }
+
+        let raw_trimmed = entry.raw.trim();
+        let raw_unquoted =
+            raw_trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw_trimmed).trim();
+        let show_expanded =
+            !entry.expanded.is_empty() && entry.expanded != raw_trimmed && entry.expanded != raw_unquoted;
+        let expanded_text = show_expanded.then(|| format!("展开后：{}", entry.expanded));
+        let raw_text =
+            if raw_trimmed.is_empty() { "（空条目：连续分号）".to_owned() } else { entry.raw.clone() };
+        let copy_path = if !entry.expanded.is_empty() { entry.expanded.clone() } else { raw_unquoted.to_owned() };
+        let copy_tip = if copy_path.is_empty() { String::new() } else { format!("复制 {copy_path}") };
+
+        let item = json!({
+            "key": format!("{}-{}", entry.scope.label(), entry.index),
+            "indexText": format!("#{}", entry.index + 1),
+            "rawText": raw_text,
+            "expandedText": expanded_text,
+            "commandsLead": "提供命令：",
+            "commands": commands,
+            "badges": badges,
+            "notes": notes,
+            "abnormal": abnormal,
+            "copyPath": copy_path,
+            "copyTip": copy_tip,
+        });
+
+        match entry.scope {
+            Scope::System => {
+                if abnormal {
+                    sys_bad += 1;
+                }
+                sys_entries.push(item);
+            }
+            Scope::User => {
+                if abnormal {
+                    usr_bad += 1;
+                }
+                usr_entries.push(item);
+            }
+        }
+    }
+
+    let group_count_text = |total: usize, bad: usize| {
+        if total == 0 {
+            "无条目".to_owned()
+        } else if bad == 0 {
+            format!("共 {total} 条 · 全部正常")
+        } else {
+            format!("共 {total} 条 · 异常 {bad} 条")
+        }
+    };
+
+    // 2. 系统 Path、用户 Path 与合并生效 PATH 概览卡片。
+    fn get_ci<'a>(
+        map: &'a BTreeMap<String, crate::win::registry::RegValue>,
+        name: &str,
+    ) -> Option<&'a crate::win::registry::RegValue> {
+        map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+    let sys_raw_path = get_ci(&input.system, "Path");
+    let usr_raw_path = get_ci(&input.user, "Path");
+
+    let reg_type_badge = |val: Option<&RegValue>, is_system: bool| -> (Value, bool) {
+        match val {
+            Some(v) if v.kind == RegType::ExpandSz => (badge("REG_EXPAND_SZ · 正常".into(), "success", "check"), false),
+            Some(v) if v.kind == RegType::Sz => {
+                if contains_percent_var(&v.text) {
+                    (badge("REG_SZ · 类型异常（不展开 %变量%）".into(), "danger", "danger"), true)
+                } else {
+                    (badge("REG_SZ · 类型异常（应为 REG_EXPAND_SZ）".into(), "warning", "warn"), true)
+                }
+            }
+            Some(v) => (badge(format!("类型异常（{}）", v.kind.to_raw()), "danger", "danger"), true),
+            None if is_system => (badge("未设置系统 Path".into(), "danger", "danger"), true),
+            None => (badge("未单独设置".into(), "", ""), false),
+        }
+    };
+
+    let scope_len_status = |len: usize| -> (Value, String, bool) {
+        let cmd_floor = CMD_PATH_LIMIT + 1; // 8192
+        if len >= LOADER_PATH_LIMIT {
+            (
+                badge("触及 32600 崩溃线".into(), "danger", "danger"),
+                format!("已达 {len} / {LOADER_PATH_LIMIT} 字符，会导致 Win32 子进程报 0xC0000017 崩溃"),
+                true,
+            )
+        } else if len >= cmd_floor {
+            (
+                badge("触发 8192 cmd 归零".into(), "danger", "danger"),
+                format!(
+                    "已达 {len} / {cmd_floor} 字符，cmd.exe 会将整条 PATH 清空归零 · 距 {LOADER_PATH_LIMIT} 崩溃线余 {} 字符",
+                    LOADER_PATH_LIMIT - len
+                ),
+                true,
+            )
+        } else if len > LEGACY_PATH_LIMIT {
+            (
+                badge("超过 2047 阈值".into(), "warning", "warn"),
+                format!(
+                    "超出 {LEGACY_PATH_LIMIT} 旧面板上限 {} 字符 · 距 {cmd_floor} cmd 归零余 {} 字符 · 距 {LOADER_PATH_LIMIT} 崩溃线余 {} 字符",
+                    len - LEGACY_PATH_LIMIT,
+                    cmd_floor - len,
+                    LOADER_PATH_LIMIT - len
+                ),
+                true,
+            )
+        } else if (SETX_LIMIT - 1..=SETX_LIMIT).contains(&len) {
+            (
+                badge("疑似 setx 1024 截断".into(), "danger", "danger"),
+                format!(
+                    "恰好 {len} 字符，吻合 setx 1024 硬截断特征 · 距 {LEGACY_PATH_LIMIT} 余 {} 字符",
+                    LEGACY_PATH_LIMIT - len
+                ),
+                true,
+            )
+        } else if len > SETX_LIMIT {
+            (
+                badge("长度正常（禁 setx）".into(), "success", "check"),
+                format!(
+                    "距 {LEGACY_PATH_LIMIT} 阈值余 {} 字符 · 距 {cmd_floor} cmd 归零余 {} 字符 · 距 {LOADER_PATH_LIMIT} 崩溃线余 {} 字符",
+                    LEGACY_PATH_LIMIT - len,
+                    cmd_floor - len,
+                    LOADER_PATH_LIMIT - len
+                ),
+                false,
+            )
+        } else {
+            (
+                badge("长度安全".into(), "success", "check"),
+                format!(
+                    "距 {LEGACY_PATH_LIMIT} 阈值余 {} 字符 · 距 {cmd_floor} cmd 归零余 {} 字符 · 距 {LOADER_PATH_LIMIT} 崩溃线余 {} 字符",
+                    LEGACY_PATH_LIMIT - len,
+                    cmd_floor - len,
+                    LOADER_PATH_LIMIT - len
+                ),
+                false,
+            )
+        }
+    };
+
+    let combined_len_status = |len: usize| -> (Value, String, bool) {
+        let cmd_floor = CMD_PATH_LIMIT + 1;
+        if len >= LOADER_PATH_LIMIT {
+            (
+                badge("触及 32600 进程崩溃线".into(), "danger", "danger"),
+                format!("合并后 {len} 字符（上限约 {LOADER_PATH_LIMIT}），新启动子进程会直接报 0xC0000017 崩溃"),
+                true,
+            )
+        } else if len >= cmd_floor {
+            (
+                badge("触发 8192 cmd 归零".into(), "danger", "danger"),
+                format!(
+                    "合并后 {len} 字符（>= {cmd_floor}），cmd.exe 会把整条 PATH 清空归零 · 距 {LOADER_PATH_LIMIT} 崩溃线余 {} 字符",
+                    LOADER_PATH_LIMIT - len
+                ),
+                true,
+            )
+        } else if len > LEGACY_PATH_LIMIT {
+            (
+                badge("超过 2047 · cmd 正常".into(), "warning", "warn"),
+                format!(
+                    "距 {cmd_floor} cmd 归零余 {} 字符 · 距 {LOADER_PATH_LIMIT} 进程崩溃余 {} 字符（已超 {LEGACY_PATH_LIMIT} 面板阈值）",
+                    cmd_floor - len,
+                    LOADER_PATH_LIMIT - len
+                ),
+                true,
+            )
+        } else {
+            (
+                badge("远低于断崖阈值".into(), "success", "check"),
+                format!(
+                    "距 {LEGACY_PATH_LIMIT} 阈值余 {} 字符 · 距 {cmd_floor} cmd 归零余 {} 字符 · 距 {LOADER_PATH_LIMIT} 进程崩溃余 {} 字符",
+                    LEGACY_PATH_LIMIT - len,
+                    cmd_floor - len,
+                    LOADER_PATH_LIMIT - len
+                ),
+                false,
+            )
+        }
+    };
+
+    let (sys_type_badge, sys_type_bad) = reg_type_badge(sys_raw_path, true);
+    let (usr_type_badge, usr_type_bad) = reg_type_badge(usr_raw_path, false);
+    let (sys_len_badge, sys_len_detail, sys_len_bad) = scope_len_status(report.system_path_len);
+    let (usr_len_badge, usr_len_detail, usr_len_bad) = scope_len_status(report.user_path_len);
+    let (eff_len_badge, eff_len_detail, eff_len_bad) = combined_len_status(report.effective_path_len);
+
+    let scopes = vec![
+        json!({
+            "id": "system",
+            "title": "系统 Path（HKLM）",
+            "regTypeBadge": sys_type_badge,
+            "lengthText": format!("{} 字符", report.system_path_len),
+            "thresholdBadge": sys_len_badge,
+            "thresholdDetail": sys_len_detail,
+            "entryCountText": group_count_text(sys_entries.len(), sys_bad),
+        }),
+        json!({
+            "id": "user",
+            "title": "用户 Path（HKCU）",
+            "regTypeBadge": usr_type_badge,
+            "lengthText": format!("{} 字符", report.user_path_len),
+            "thresholdBadge": usr_len_badge,
+            "thresholdDetail": usr_len_detail,
+            "entryCountText": group_count_text(usr_entries.len(), usr_bad),
+        }),
+        json!({
+            "id": "effective",
+            "title": "合并生效 PATH",
+            "regTypeBadge": badge("系统在前 · 用户在后".into(), "", ""),
+            "lengthText": format!("{} 字符", report.effective_path_len),
+            "thresholdBadge": eff_len_badge,
+            "thresholdDetail": eff_len_detail,
+            "entryCountText": format!("新终端实际生效 {} 个目录", report.effective_dirs.len()),
+        }),
+    ];
+
+    // 3. 6 个关键运行时环境变量：JAVA_HOME、GOROOT、PYTHONHOME、PATHEXT、NODE_OPTIONS、cmd AutoRun。
+    let lookup_var = |name: &str, scope: Scope| -> Option<String> {
+        if name.eq_ignore_ascii_case("SystemRoot") || name.eq_ignore_ascii_case("windir") {
+            return input
+                .builtin
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("SystemRoot"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| Some(r"C:\Windows".to_owned()));
+        }
+        if name.eq_ignore_ascii_case("SystemDrive") {
+            return input
+                .builtin
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("SystemDrive"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| Some("C:".to_owned()));
+        }
+        if scope == Scope::User
+            && let Some((_, v)) = get_ci(&input.user, name).map(|v| (name, v))
+        {
+            return Some(v.text.clone());
+        }
+        if let Some(v) = get_ci(&input.system, name) {
+            return Some(v.text.clone());
+        }
+        (scope == Scope::User)
+            .then(|| input.builtin.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
+            .flatten()
+    };
+
+    let pick_effective = |name: &str| -> Option<(Scope, &RegValue, &'static str)> {
+        let u = get_ci(&input.user, name);
+        let s = get_ci(&input.system, name);
+        match (u, s) {
+            (Some(uv), Some(_)) => Some((Scope::User, uv, "用户 HKCU（覆盖系统）")),
+            (Some(uv), None) => Some((Scope::User, uv, "用户 HKCU")),
+            (None, Some(sv)) => Some((Scope::System, sv, "系统 HKLM")),
+            (None, None) => None,
+        }
+    };
+
+    let mut key_vars = Vec::new();
+    let mut key_var_alerts = 0usize;
+
+    // 3.1 JAVA_HOME & 3.2 GOROOT
+    for (var_name, empty_ok_note) in [
+        ("JAVA_HOME", ("", "", "未设置", "Maven、Gradle 编译依赖 JAVA_HOME 定位 JDK")),
+        ("GOROOT", ("success", "check", "正常（无需设置）", "Go 自带编译期路径，不设 GOROOT 最稳妥")),
+    ] {
+        match pick_effective(var_name) {
+            None => {
+                let (tone, icon, st, note) = empty_ok_note;
+                key_vars.push(json!({
+                    "name": var_name, "scopeText": "", "valueText": "未设置",
+                    "badge": badge(st.into(), tone, icon), "note": note, "rawCopy": "", "copyTip": "",
+                }));
+            }
+            Some((_scope, raw, scope_label)) if raw.text.trim().is_empty() => {
+                let (tone, icon, st, note) = empty_ok_note;
+                key_vars.push(json!({
+                    "name": var_name, "scopeText": scope_label, "valueText": "（空字符串）",
+                    "badge": badge(st.into(), tone, icon), "note": note, "rawCopy": "", "copyTip": "",
+                }));
+            }
+            Some((scope, raw, scope_label)) => {
+                let trimmed = raw.text.trim();
+                let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
+                let unquoted = trimmed.trim_matches('"').trim();
+                let wrong_type = !raw.kind.expands_vars() && contains_percent_var(unquoted);
+                let (expanded, unresolved) = if raw.kind.expands_vars() {
+                    expand_percent(unquoted, &|n| lookup_var(n, scope))
+                } else {
+                    (unquoted.to_owned(), Vec::new())
+                };
+                let norm = normalize_win_path(&expanded);
+                let ends_bin = norm.ends_with(r"\bin");
+                let dead = !wrong_type
+                    && unresolved.is_empty()
+                    && norm_dirs.get(&norm).is_some_and(|d| !d.exists && !d.unreachable_drive);
+
+                let (b, note, is_bad) = if wrong_type {
+                    (
+                        badge("REG_SZ 未展开 %变量%".into(), "danger", "danger"),
+                        "注册表类型为 REG_SZ，里面的 %变量% 不会被系统展开".to_owned(),
+                        true,
+                    )
+                } else if dead {
+                    (
+                        badge("指向的目录已不存在".into(), "danger", "danger"),
+                        format!("目标目录 {expanded} 已不存在，会导致命令或构建直接报错"),
+                        true,
+                    )
+                } else if ends_bin {
+                    (
+                        badge("误指向了 bin 子目录".into(), "warning", "warn"),
+                        format!("{var_name} 应指向安装根目录，不能带末尾 \\bin"),
+                        true,
+                    )
+                } else if quoted {
+                    (
+                        badge("带有包裹引号".into(), "warning", "warn"),
+                        "环境变量值自带双引号会导致批处理拼接路径时语法破裂".to_owned(),
+                        true,
+                    )
+                } else if !unresolved.is_empty() {
+                    (
+                        badge("含有未展开变量".into(), "warning", "warn"),
+                        format!("未能展开：{}", unresolved.join("、")),
+                        true,
+                    )
+                } else if var_name == "GOROOT" {
+                    (
+                        badge("已手动指定".into(), "warning", "warn"),
+                        "多版本切换时若与实际 go.exe 版本不一致，会导致编译报错".to_owned(),
+                        false,
+                    )
+                } else {
+                    (badge("正常".into(), "success", "check"), String::new(), false)
+                };
+                if is_bad {
+                    key_var_alerts += 1;
+                }
+                let shown = if expanded != trimmed && !expanded.is_empty() {
+                    format!("{trimmed}（展开后：{expanded}）")
+                } else {
+                    trimmed.to_owned()
+                };
+                key_vars.push(json!({
+                    "name": var_name, "scopeText": scope_label, "valueText": shown,
+                    "badge": b, "note": note, "rawCopy": trimmed, "copyTip": format!("复制 {var_name}"),
+                }));
+            }
+        }
+    }
+
+    // 3.3 PYTHONHOME
+    match pick_effective("PYTHONHOME") {
+        Some((_, raw, scope_label)) if !raw.text.trim().is_empty() => {
+            key_var_alerts += 1;
+            let val = raw.text.trim();
+            key_vars.push(json!({
+                "name": "PYTHONHOME", "scopeText": scope_label, "valueText": val,
+                "badge": badge("危险：全局污染".into(), "danger", "danger"),
+                "note": "全局设置 PYTHONHOME 会让其他版本的 Python 启动时因找不到 encodings 标准库而直接崩溃",
+                "rawCopy": val, "copyTip": "复制 PYTHONHOME",
+            }));
+        }
+        _ => {
+            key_vars.push(json!({
+                "name": "PYTHONHOME", "scopeText": "", "valueText": "未设置",
+                "badge": badge("正常".into(), "success", "check"),
+                "note": "保持未设置即可，避免跨版本污染标准库路径",
+                "rawCopy": "", "copyTip": "",
+            }));
+        }
+    }
+
+    // 3.4 PATHEXT
+    match pick_effective("PATHEXT") {
+        Some((scope, raw, scope_label)) => {
+            let val = raw.text.trim();
+            let exts: Vec<String> =
+                val.split(';').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect();
+            let missing: Vec<&str> =
+                REQUIRED_PATHEXT.iter().copied().filter(|req| !exts.iter().any(|e| e == req)).collect();
+            let (b, note, is_bad) = if !missing.is_empty() {
+                let why = if scope == Scope::User {
+                    "用户在 HKCU 设置 PATHEXT 会直接覆盖系统值（不会拼接），导致基础可执行后缀丢失"
+                } else {
+                    "核心可执行扩展名缺失，不带后缀的命令将无法运行"
+                };
+                (badge(format!("缺少 {}", missing.join("、")), "danger", "danger"), why.to_owned(), true)
+            } else if scope == Scope::User {
+                (
+                    badge("用户变量覆盖系统值".into(), "warning", "warn"),
+                    "PATHEXT 不与系统变量拼接，当前完全以用户 HKCU 的值为准".to_owned(),
+                    true,
+                )
+            } else {
+                (badge("正常".into(), "success", "check"), String::new(), false)
+            };
+            if is_bad {
+                key_var_alerts += 1;
+            }
+            key_vars.push(json!({
+                "name": "PATHEXT", "scopeText": scope_label,
+                "valueText": if val.is_empty() { "（空字符串）" } else { val },
+                "badge": b, "note": note, "rawCopy": val, "copyTip": "复制 PATHEXT",
+            }));
+        }
+        None => {
+            key_var_alerts += 1;
+            key_vars.push(json!({
+                "name": "PATHEXT", "scopeText": "", "valueText": "未设置",
+                "badge": badge("注册表缺失".into(), "warning", "warn"),
+                "note": "未在注册表找到 PATHEXT，建议恢复系统默认值 .COM;.EXE;.BAT;.CMD;...",
+                "rawCopy": "", "copyTip": "",
+            }));
+        }
+    }
+
+    // 3.5 NODE_OPTIONS
+    match pick_effective("NODE_OPTIONS") {
+        Some((_, raw, scope_label)) if !raw.text.trim().is_empty() => {
+            let val = raw.text.trim();
+            let unclosed_quote = val.chars().filter(|&c| c == '"').count() % 2 != 0;
+            let fatal_flag = val.contains("--version") || val.contains(" -v") || unclosed_quote;
+            let risky = fatal_flag
+                || val.contains("openssl-legacy-provider")
+                || val.contains("--require")
+                || val.contains("-r ")
+                || val.contains("--import")
+                || val.contains("--inspect");
+            let (b, note) = if fatal_flag {
+                key_var_alerts += 1;
+                (
+                    badge("非法参数或引号未闭合".into(), "danger", "danger"),
+                    "会让本机所有 node、npm、npx 一启动即以退出码 9 失败".to_owned(),
+                )
+            } else if risky {
+                key_var_alerts += 1;
+                (
+                    badge("全局参数有兼容隐患".into(), "danger", "danger"),
+                    "对所有 Node 进程生效；不兼容版本或预加载脚本缺失时 node 会直接以退出码 9 报错退出".to_owned(),
+                )
+            } else {
+                (badge("已全局设置".into(), "warning", "warn"), "会对本机启动的每一个 Node.js 进程生效".to_owned())
+            };
+            key_vars.push(json!({
+                "name": "NODE_OPTIONS", "scopeText": scope_label, "valueText": val,
+                "badge": b, "note": note, "rawCopy": val, "copyTip": "复制 NODE_OPTIONS",
+            }));
+        }
+        _ => {
+            key_vars.push(json!({
+                "name": "NODE_OPTIONS", "scopeText": "", "valueText": "未设置",
+                "badge": badge("正常".into(), "success", "check"),
+                "note": "", "rawCopy": "", "copyTip": "",
+            }));
+        }
+    }
+
+    // 3.6 cmd AutoRun
+    let active_autoruns: Vec<_> = input.autoruns.iter().filter(|a| !a.raw.text.trim().is_empty()).collect();
+    if active_autoruns.is_empty() {
+        key_vars.push(json!({
+            "name": "cmd AutoRun", "scopeText": "", "valueText": "未设置",
+            "badge": badge("正常".into(), "success", "check"),
+            "note": "", "rawCopy": "", "copyTip": "",
+        }));
+    } else {
+        let broken = active_autoruns.iter().any(|a| a.target_exists == Some(false));
+        let scope_text = active_autoruns
+            .iter()
+            .map(|a| if a.scope == Scope::System { "系统 HKLM" } else { "用户 HKCU" })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let val = active_autoruns.iter().map(|a| a.raw.text.trim()).collect::<Vec<_>>().join(" ； ");
+        let (b, note) = if broken {
+            key_var_alerts += 1;
+            (
+                badge("钩子文件已不存在".into(), "danger", "danger"),
+                "指向的启动脚本已被卸载删除，每次打开 cmd 或跑批处理都会报错".to_owned(),
+            )
+        } else {
+            (
+                badge("已配置启动钩子".into(), "warning", "warn"),
+                "每次启动 cmd.exe（含非交互 cmd /c）都会先执行该命令".to_owned(),
+            )
+        };
+        key_vars.push(json!({
+            "name": "cmd AutoRun", "scopeText": scope_text, "valueText": val,
+            "badge": b, "note": note, "rawCopy": val, "copyTip": "复制 AutoRun",
+        }));
+    }
+
+    let total_entries = sys_entries.len() + usr_entries.len();
+    let total_bad_entries = sys_bad + usr_bad;
+    let meta_alerts = usize::from(sys_type_bad)
+        + usize::from(usr_type_bad)
+        + usize::from(sys_len_bad || usr_len_bad || eff_len_bad)
+        + usize::from(!report.missing_system_dirs.is_empty());
+    let alert_count = total_bad_entries + key_var_alerts + meta_alerts;
+
+    let missing_system_alert = (!report.missing_system_dirs.is_empty()).then(|| {
+        format!(
+            "系统 Path 缺少基本目录：{}。会导致 ping、where、powershell 等系统命令找不到。",
+            report.missing_system_dirs.join("、")
+        )
+    });
+
+    let summary_text = if alert_count == 0 {
+        format!("共核对系统与用户两处 {total_entries} 条 PATH 目录及 6 项关键变量，类型正常、长度安全。")
+    } else {
+        let mut parts = Vec::new();
+        if total_bad_entries > 0 {
+            parts.push(format!("{total_bad_entries} 条异常 PATH 目录"));
+        }
+        let other = key_var_alerts + meta_alerts;
+        if other > 0 {
+            parts.push(format!("{other} 项类型、长度或变量隐患"));
+        }
+        format!("共核对 {total_entries} 条 PATH 目录，发现 {}（只读展示，不修改注册表）。", parts.join("、"))
+    };
+
+    let (nav_badge, nav_alert) = if alert_count > 0 {
+        (alert_count.to_string(), true)
+    } else if total_entries > 0 {
+        (total_entries.to_string(), false)
+    } else {
+        (String::new(), false)
+    };
+
+    let groups = vec![
+        json!({
+            "id": "system",
+            "title": "系统环境变量 Path（HKLM · 排在前面优先生效）",
+            "countText": group_count_text(sys_entries.len(), sys_bad),
+            "emptyText": "系统 Path 没有条目",
+            "noBadText": "系统 Path 没有异常条目",
+            "entries": sys_entries,
+        }),
+        json!({
+            "id": "user",
+            "title": "用户环境变量 Path（HKCU · 排在系统 Path 之后）",
+            "countText": group_count_text(usr_entries.len(), usr_bad),
+            "emptyText": "用户未单独设置 Path",
+            "noBadText": "用户 Path 没有异常条目",
+            "entries": usr_entries,
+        }),
+    ];
+
+    json!({
+        "summaryText": summary_text,
+        "missingSystemAlert": missing_system_alert,
+        "navBadge": nav_badge,
+        "navAlert": nav_alert,
+        "alertCount": alert_count,
+        "filterAllLabel": format!("全部 {total_entries}"),
+        "filterBadLabel": format!("只看异常 {total_bad_entries}"),
+        "keyVarsHint": "除 Path 外，用户变量会直接覆盖同名系统变量",
+        "scopes": scopes,
+        "keyVars": key_vars,
+        "groups": groups,
     })
 }
 
@@ -834,65 +2336,111 @@ fn history(ctx: &Ctx) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    /// 会碰到 COM 或尚未合并的平台原语（会 panic 再被接住）的测试排队跑：Windows 上它们并发加载 shell32 与
+    /// dbghelp 时偶尔会卡在加载器锁上。
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn hub() -> Arc<Hub> {
         let (asks, _) = channel();
         Arc::new(Hub { token: "secret".into(), asks, state: Mutex::default(), bell: Condvar::new() })
     }
 
     /// 向一个临时的服务发一个请求，返回整段回答。
-    fn ask(hub: &Arc<Hub>, text: &str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.write_all(text.as_bytes()).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let _ = answer(hub, server);
+    fn ask(hub: &Arc<Hub>, text: &str) -> Result<String> {
+        ask_with_peer(hub, text, false)
+    }
+
+    fn ask_with_peer(hub: &Arc<Hub>, text: &str, foreign_peer: bool) -> Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.write_all(text.as_bytes())?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        let (server, _) = listener.accept()?;
+        let _ = answer_with_peer(hub, server, foreign_peer);
         let mut out = String::new();
-        client.read_to_string(&mut out).unwrap();
-        out
+        // Windows 上服务端不读完就关闭连接会发 RST，客户端读到的是“连接被重置”，等同于什么都没收到。
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let _ = client.read_to_string(&mut out);
+        Ok(out)
     }
 
     #[test]
-    fn nothing_can_be_read_or_done_without_the_token() {
+    fn nothing_can_be_read_or_done_without_the_token() -> Result<()> {
+        let _serial = serial();
         let hub = hub();
-        let page = ask(&hub, "GET / HTTP/1.1\r\n\r\n");
+        let page = ask(&hub, "GET / HTTP/1.1\r\n\r\n")?;
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("Content-Security-Policy: default-src 'none'"));
         for path in ["overview", "state", "have", "do", "scan", "bye", "quit"] {
             for token in ["", "X-Token: secreT\r\n", "X-Token: secret1\r\n", "Cookie: token=secret\r\n"] {
-                let out = ask(&hub, &format!("POST /api/{path} HTTP/1.1\r\n{token}Content-Length: 2\r\n\r\n{{}}"));
+                let out = ask(&hub, &format!("POST /api/{path} HTTP/1.1\r\n{token}Content-Length: 2\r\n\r\n{{}}"))?;
                 assert!(out.starts_with("HTTP/1.1 403"), "{path} {token}: {out}");
             }
         }
         assert!(!hub.lock().quit);
-        let ok = ask(&hub, "POST /api/quit HTTP/1.1\r\nx-token: secret\r\nContent-Length: 2\r\n\r\n{}");
+        let ok = ask(&hub, "POST /api/quit HTTP/1.1\r\nx-token: secret\r\nContent-Length: 2\r\n\r\n{}")?;
         assert!(ok.starts_with("HTTP/1.1 200") && hub.lock().quit, "{ok}");
+        Ok(())
     }
 
     #[test]
-    fn the_token_is_never_shown_to_a_stranger_on_the_port() {
-        let serve = |reply: fn(&Arc<Hub>, TcpStream)| {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
+    fn foreign_peer_connections_are_rejected_fail_closed() -> Result<()> {
+        let _serial = serial();
+        // Windows 上 OpenProcess 遇到其他账户返回 ERROR_ACCESS_DENIED (5)，sys::peer_uid 返回 Some(u32::MAX)。
+        assert!(peer_is_foreign(Some(u32::MAX), 1), "ERROR_ACCESS_DENIED 哨兵值必须拒绝");
+        assert!(peer_is_foreign(Some(2), 1), "其他普通账户必须拒绝");
+        assert!(!peer_is_foreign(Some(1), 1), "当前账户本人允许访问");
+        assert!(!peer_is_foreign(Some(0), 1), "root / SYSTEM 允许访问");
+        assert!(!peer_is_foreign(None, 1), "短连接已关闭时保持兼容");
+
+        let hub = hub();
+        for req in [
+            "GET / HTTP/1.1\r\n\r\n",
+            "GET /proof/0123456789abcdef0123456789abcdef HTTP/1.1\r\n\r\n",
+            "POST /api/quit HTTP/1.1\r\nX-Token: secret\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let out = ask_with_peer(&hub, req, true)?;
+            assert!(out.is_empty(), "跨账户连接即使带了令牌也必须直接断开：{req} -> {out}");
+        }
+        assert!(!hub.lock().quit);
+        Ok(())
+    }
+
+    #[test]
+    fn the_token_is_never_shown_to_a_stranger_on_the_port() -> Result<()> {
+        let _serial = serial();
+        let serve = |reply: fn(&Arc<Hub>, TcpStream)| -> Result<(Running, Running, thread::JoinHandle<()>)> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
             let at = |token: &str| Running { port, token: token.into(), version: String::new() };
-            let server = thread::spawn(move || reply(&hub(), listener.accept().unwrap().0));
-            (at("secret"), at("another"), server)
+            let server = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    reply(&hub(), stream);
+                }
+            });
+            Ok((at("secret"), at("another"), server))
         };
-        let honest = |hub: &Arc<Hub>, stream: TcpStream| answer(hub, stream).unwrap();
-        let (me, _, server) = serve(honest);
+        let honest = |hub: &Arc<Hub>, stream: TcpStream| {
+            let _ = answer(hub, stream);
+        };
+        let (me, _, server) = serve(honest)?;
         assert!(me.ours());
-        server.join().unwrap();
-        let (_, other, server) = serve(honest);
+        let _ = server.join();
+        let (_, other, server) = serve(honest)?;
         assert!(!other.ours(), "同一个账户的另一个服务，令牌不同");
-        server.join().unwrap();
+        let _ = server.join();
         // 什么都答应的冒牌货：既过不了关，也没有收到令牌。
         let (me, _, server) = serve(|_, mut stream| {
             let mut seen = [0; 4096];
-            let n = stream.read(&mut seen).unwrap();
+            let n = stream.read(&mut seen).unwrap_or(0);
             assert!(!String::from_utf8_lossy(&seen[..n]).contains("secret"));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-        });
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        })?;
         assert!(!me.ours());
-        server.join().unwrap();
+        let _ = server.join();
+        Ok(())
     }
 
     #[test]
@@ -903,7 +2451,8 @@ mod tests {
     }
 
     #[test]
-    fn broken_requests_are_dropped() {
+    fn broken_requests_are_dropped() -> Result<()> {
+        let _serial = serial();
         let hub = hub();
         for text in [
             "",
@@ -913,9 +2462,355 @@ mod tests {
             "POST /api/bye HTTP/1.1\r\nX-Token: secret\r\nContent-Length: -1\r\n\r\n",
             "POST /api/bye HTTP/1.1\r\nX-Token: secret\r\nContent-Length: 50\r\n\r\n{}",
         ] {
-            assert_eq!(ask(&hub, text), "", "{text:?}");
+            assert_eq!(ask(&hub, text)?, "", "{text:?}");
         }
-        assert!(ask(&hub, "GET /../etc/passwd HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
-        assert!(ask(&hub, "GET /api/overview HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        assert!(ask(&hub, "GET /../etc/passwd HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 404"));
+        assert!(ask(&hub, "GET /api/overview HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 404"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_env_vars_view_precomputes_all_path_statuses_lengths_owners_and_readonly_flags() -> Result<()> {
+        let _serial = serial();
+        use crate::{
+            version::Version,
+            win::{
+                registry::RegValue,
+                vars::{AutoRunInput, DirInfo, EnvInput, Scope},
+            },
+        };
+
+        let home = sys::temp_dir("web-view");
+        let ctx = Ctx::at(&home);
+
+        let mk_install = |rt: Runtime, ver: &str, dir: &str, kind: OwnerKind, owner_name: &str| -> Result<Install> {
+            let root = home.join(dir);
+            let mut sample = Install::sample(rt, ver, &root);
+            sample.version = Version::parse(rt, ver).context("无效版本")?;
+            sample.owner = Owner { kind, name: owner_name.to_owned(), remove: None };
+            Ok(sample)
+        };
+
+        let o = Overview {
+            installs: vec![
+                mk_install(Runtime::Node, "22.11.0", "n-winget", OwnerKind::Manager, "winget")?,
+                mk_install(Runtime::Node, "20.18.0", "n-scoop", OwnerKind::Manager, "scoop")?,
+                mk_install(Runtime::Node, "20.11.0", "n-nvm", OwnerKind::Manager, "nvm-windows")?,
+                mk_install(Runtime::Node, "18.20.0", "n-fnm", OwnerKind::Manager, "fnm")?,
+                mk_install(Runtime::Node, "18.19.0", "n-volta", OwnerKind::Manager, "volta")?,
+                mk_install(Runtime::Python, "3.13.1", "p-pymgr", OwnerKind::Manager, "Python 安装管理器")?,
+                mk_install(Runtime::Python, "3.12.6", "p-choco", OwnerKind::Manager, "chocolatey")?,
+                mk_install(Runtime::Python, "3.11.9", "p-uv", OwnerKind::Manager, "uv")?,
+                mk_install(Runtime::Python, "3.10.14", "p-conda", OwnerKind::Manager, "conda")?,
+                mk_install(Runtime::Java, "21.0.5", "j-msi", OwnerKind::System, "官方安装包")?,
+                mk_install(Runtime::Go, "1.23.4", "g-zip", OwnerKind::Standalone, "独立安装")?,
+            ],
+            ..Overview::default()
+        };
+
+        let ok_dir = |cmds: &[&str]| DirInfo {
+            exists: true,
+            commands: cmds.iter().map(|c| (*c).to_owned()).collect(),
+            ..DirInfo::default()
+        };
+        let mut dirs = BTreeMap::from([
+            (r"C:\Windows\system32".to_owned(), ok_dir(&["cmd", "ping", "where"])),
+            (r"C:\Windows".to_owned(), ok_dir(&[])),
+            (r"C:\Windows\System32\Wbem".to_owned(), ok_dir(&[])),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0".to_owned(), ok_dir(&["powershell"])),
+            (
+                r"C:\Common Files\Oracle\Java\javapath".to_owned(),
+                DirInfo { exists: true, commands: vec!["java".into()], is_oracle_javapath: true, ..DirInfo::default() },
+            ),
+            (r"C:\Program Files\Java\jdk-21\bin".to_owned(), ok_dir(&["java", "javac"])),
+            (r"C:\Program Files\nodejs".to_owned(), ok_dir(&["node", "npm"])),
+            (r"C:\Deleted\OldSdk\bin".to_owned(), DirInfo { exists: false, ..DirInfo::default() }),
+            (
+                r"C:\Users\Alice\AppData\Local\Microsoft\WindowsApps".to_owned(),
+                DirInfo { exists: true, commands: vec!["python".into()], is_windows_apps: true, ..DirInfo::default() },
+            ),
+            (r"C:\Users\Alice\AppData\Local\Programs\Python\Python312".to_owned(), ok_dir(&["python", "pip"])),
+            (
+                r"Z:\OfflineShare\bin".to_owned(),
+                DirInfo { exists: false, unreachable_drive: true, ..DirInfo::default() },
+            ),
+            (r"C:\Dead\Jdk".to_owned(), DirInfo { exists: false, ..DirInfo::default() }),
+            (r"C:\Dead\Go".to_owned(), DirInfo { exists: false, ..DirInfo::default() }),
+        ]);
+
+        let builtin = BTreeMap::from([
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\Alice".to_owned()),
+            ("LOCALAPPDATA".to_owned(), r"C:\Users\Alice\AppData\Local".to_owned()),
+            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+        ]);
+
+        // 1. 校验 REG_SZ 告警 + 超过 2047 阈值 + 全部逐条 PATH 状态与 6 个关键变量。
+        let pad_2100 = format!("C:\\{}", "x".repeat(2060));
+        dirs.insert(pad_2100.clone(), ok_dir(&[]));
+        let sys_path = format!(
+            r#"%SystemRoot%\system32;C:\Common Files\Oracle\Java\javapath;"C:\Program Files\nodejs";C:\Program Files\Java\jdk-21\bin;C:\Deleted\OldSdk\bin;%ProgramFiles%\late;;{pad_2100}"#
+        );
+        let input = EnvInput {
+            system: BTreeMap::from([
+                // 系统用 ExpandSz 测时机不对（%ProgramFiles%）与 >2047 阈值；用户用 REG_SZ 测类型告警！
+                ("Path".to_owned(), RegValue::expand_sz(sys_path)),
+                ("JAVA_HOME".to_owned(), RegValue::sz(r"C:\Dead\Jdk")),
+                ("GOROOT".to_owned(), RegValue::sz(r"C:\Dead\Go")),
+            ]),
+            user: BTreeMap::from([
+                (
+                    "Path".to_owned(),
+                    RegValue::sz(
+                        r"C:\Program Files\nodejs;%LOCALAPPDATA%\Microsoft\WindowsApps;C:\Users\Alice\AppData\Local\Programs\Python\Python312;.\rel-bin;Z:\OfflineShare\bin",
+                    ),
+                ),
+                ("PATHEXT".to_owned(), RegValue::sz(".PY")),
+                ("PYTHONHOME".to_owned(), RegValue::sz(r"C:\Python27")),
+                ("NODE_OPTIONS".to_owned(), RegValue::sz("--openssl-legacy-provider")),
+            ]),
+            builtin: builtin.clone(),
+            dirs: dirs.clone(),
+            autoruns: vec![AutoRunInput {
+                scope: Scope::User,
+                raw: RegValue::sz(r#""C:\Removed\conda_hook.bat""#),
+                target_exists: Some(false),
+            }],
+        };
+
+        let ev = env_vars_view(&input);
+        let serialized = serde_json::to_string(&ev)?;
+
+        // 运行时安装来源中文标签完整性
+        let runtimes = runtimes_view(&ctx, &o);
+        let owners: BTreeSet<String> = runtimes
+            .iter()
+            .flat_map(|r| r["installs"].as_array().into_iter().flatten())
+            .filter_map(|i| i["owner"].as_str().map(str::to_owned))
+            .collect();
+        for expected_owner in [
+            "winget",
+            "Scoop",
+            "Chocolatey",
+            "官方安装包",
+            "Python 安装管理器",
+            "uv",
+            "nvm-windows",
+            "fnm",
+            "Volta",
+            "conda",
+            "独立目录",
+        ]
+        .into_iter()
+        .filter(|_| cfg!(windows))
+        {
+            assert!(owners.contains(expected_owner), "缺少运行时来源标签 {expected_owner}，实际：{owners:?}");
+        }
+        if cfg!(unix) {
+            assert!(owners.contains("独立安装") && owners.contains("scoop"), "Linux 上原样显示：{owners:?}");
+        }
+
+        // 环境变量页各项状态与阈值文案完整存在
+        for expected_text in [
+            "REG_EXPAND_SZ · 正常",
+            "REG_SZ · 类型异常（不展开 %变量%）",
+            "超过 2047 阈值",
+            "系统 Path 缺少基本目录",
+            "有效",
+            "Oracle javapath 抢先目录",
+            "带包裹引号",
+            "java 被 Oracle javapath 抢先",
+            "目录已不存在",
+            "时机不对：系统 Path 无法展开 %ProgramFiles%",
+            "空条目",
+            "与系统第 3 条重复",
+            "REG_SZ 导致 %LOCALAPPDATA% 未展开",
+            "相对路径",
+            "盘符或网络共享未连接",
+            "JAVA_HOME",
+            "GOROOT",
+            "PYTHONHOME",
+            "危险：全局污染",
+            "PATHEXT",
+            "缺少 .COM、.EXE、.BAT、.CMD",
+            "NODE_OPTIONS",
+            "cmd AutoRun",
+            "钩子文件已不存在",
+        ] {
+            assert!(serialized.contains(expected_text), "环境变量页 JSON 缺少预期预计算文案：{expected_text}");
+        }
+
+        // 展开后路径与原始写法相同时绝不重复渲染 expandedText
+        let sys_group_entries = ev["groups"][0]["entries"].as_array().context("缺少系统条目")?;
+        assert_eq!(sys_group_entries[0]["rawText"], r"%SystemRoot%\system32");
+        assert_eq!(sys_group_entries[0]["expandedText"], r"展开后：C:\Windows\system32");
+        assert!(sys_group_entries[1]["expandedText"].is_null(), "字面路径未变化时 expandedText 应为空");
+
+        // 2. 单独校验 WindowsApps 应用商店占位抢先真 Python + 8192 cmd 归零线 + 32600 进程崩溃线。
+        let pad_8300 = format!("C:\\{}", "m".repeat(8250));
+        let pad_32700 = format!("D:\\{}", "n".repeat(32650));
+        let mut dirs2 = dirs;
+        dirs2.insert(pad_8300.clone(), ok_dir(&[]));
+        dirs2.insert(pad_32700.clone(), ok_dir(&[]));
+
+        let ev_8192 = env_vars_view(&EnvInput {
+            system: BTreeMap::from([("Path".into(), RegValue::expand_sz(r"%SystemRoot%\system32"))]),
+            user: BTreeMap::from([(
+                "Path".into(),
+                RegValue::expand_sz(format!(
+                    r"%LOCALAPPDATA%\Microsoft\WindowsApps;%LOCALAPPDATA%\Programs\Python\Python312;{pad_8300}"
+                )),
+            )]),
+            builtin: builtin.clone(),
+            dirs: dirs2.clone(),
+            autoruns: Vec::new(),
+        });
+        let s_8192 = ev_8192.to_string();
+        assert!(s_8192.contains("python 被应用商店占位程序抢先"), "{s_8192}");
+        assert!(s_8192.contains("触发 8192 cmd 归零"), "{s_8192}");
+
+        // 真 Python 排在 WindowsApps 前面是该有的样子：占位目录不算异常，也不说 python 被抢先。
+        let ev_ok = env_vars_view(&EnvInput {
+            system: BTreeMap::from([("Path".into(), RegValue::expand_sz(r"%SystemRoot%\system32"))]),
+            user: BTreeMap::from([(
+                "Path".into(),
+                RegValue::expand_sz(r"%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Microsoft\WindowsApps"),
+            )]),
+            builtin: builtin.clone(),
+            dirs: dirs2.clone(),
+            autoruns: Vec::new(),
+        });
+        let apps = &ev_ok["groups"][1]["entries"][1];
+        assert_eq!(apps["abnormal"], false, "{apps}");
+        assert!(apps.to_string().contains("已被前面的真 Python 挡住"), "{apps}");
+
+        let ev_32600 = env_vars_view(&EnvInput {
+            system: BTreeMap::from([("Path".into(), RegValue::expand_sz(pad_32700))]),
+            user: BTreeMap::new(),
+            builtin,
+            dirs: dirs2,
+            autoruns: Vec::new(),
+        });
+        let s_32600 = ev_32600.to_string();
+        assert!(s_32600.contains("触及 32600 进程崩溃线"), "{s_32600}");
+
+        // 校验完整视图 JSON 序列化（含 Windows 第一步只读能力门禁与 Linux 零退步）。
+        let data = view_with_env(&ctx, &o, Some(ev.clone()), false);
+        let linux_data = view_with_env(&ctx, &o, None, true);
+        for flag in ["canInstall", "canRescue", "canClean", "canAdopt"] {
+            assert_eq!(data[flag], false, "{flag}");
+        }
+        assert_eq!(data["env_vars"], ev);
+        assert_eq!(data["runtimes"], Value::Array(runtimes));
+        assert!(linux_data["env_vars"].is_null() && linux_data["canRescue"] == true);
+
+        let _ = fs::remove_dir_all(home);
+        Ok(())
+    }
+
+    fn is_emoji_char(c: char) -> bool {
+        let u = c as u32;
+        (0x1F300..=0x1FAFF).contains(&u)
+            || (0x2600..=0x27BF).contains(&u)
+            || (0xFE00..=0xFE0F).contains(&u)
+            || u == 0x200D
+    }
+
+    #[test]
+    fn static_web_assets_obey_csp_and_coda_rules_without_inline_code_or_emojis() {
+        for &(route, _, content) in PAGE {
+            if route == "/licenses.txt" {
+                continue;
+            }
+            let lower = content.to_ascii_lowercase();
+            for forbidden in ["onclick=", "onchange=", "onsubmit=", "onload=", "onerror=", "onmouseover=", "style="] {
+                assert!(!lower.contains(forbidden), "{route} 含有违反 CSP 的内联属性 {forbidden}");
+            }
+            if route != "/icon.svg" {
+                // SVG 命名空间只是标识符，不会发请求。
+                let rest = lower.replace("http://www.w3.org/2000/svg", "");
+                assert!(!rest.contains("http://") && !rest.contains("https://"), "{route} 不得包含任何外链地址");
+            }
+            if let Some(emoji) = content.chars().find(|&c| is_emoji_char(c)) {
+                panic!("{route} 含有违反 Coda 规范的 emoji 字符：U+{:04X}", emoji as u32);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_start_menu_lnk_has_magic_header_target_and_journal_record() -> Result<()> {
+        let _serial = serial();
+        use crate::journal::Record;
+
+        let sandbox = sys::temp_dir("web-lnk");
+        let fake_home = sandbox.join("Alice 张");
+        fs::create_dir_all(&fake_home)?;
+        let ctx = Ctx::at(&fake_home);
+        let program = ctx.layout.program();
+        if let Some(dir) = program.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(&program, b"MZ")?;
+
+        // 只在 $env:TEMP 沙盒内生成和校验 .lnk，绝不触碰真实开始菜单。
+        let real_menu_lnk = win_lnk::start_menu_lnk_path(&ctx);
+        let real_existed_before = real_menu_lnk.exists();
+
+        let staged_lnk = sandbox.join("staged").join("codamend.lnk");
+        let target_lnk = sandbox.join("Start Menu").join("Programs").join("codamend.lnk");
+        let want = win_lnk::desired_spec(&ctx);
+        win_lnk::write_shell_link(&staged_lnk, &want)?;
+
+        let raw_bytes = fs::read(&staged_lnk)?;
+        assert!(raw_bytes.len() > 76, ".lnk 长度应大于 76 字节头");
+        assert_eq!(&raw_bytes[..4], &[0x4C, 0x00, 0x00, 0x00], ".lnk 魔数必须为 4C 00 00 00");
+        assert_eq!(
+            &raw_bytes[4..20],
+            &[0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+            ".lnk 头必须携带 CLSID_ShellLink"
+        );
+
+        let loaded = win_lnk::read_shell_link(&staged_lnk)?;
+        assert!(
+            loaded.target.display().to_string().to_ascii_lowercase().ends_with(r"\system32\conhost.exe"),
+            "快捷方式目标应指向 System32\\conhost.exe，实际：{}",
+            loaded.target.display()
+        );
+        assert_eq!(loaded.arguments, format!("--headless \"{}\" open", program.display()));
+        assert_eq!(loaded.working_dir, fake_home);
+        assert_eq!(loaded.icon_path, program);
+        assert_eq!(loaded.icon_index, 0);
+        assert_eq!(loaded.description, "看清本机有什么、缺什么");
+
+        // 校验配合 Journal 的 Step::Move 记账结构可完整序列化并在撤销时移走目标 .lnk。
+        let step = win_lnk::build_pin_step(&ctx, staged_lnk.clone(), &target_lnk);
+        let record = Record {
+            id: "20261227-153000".to_owned(),
+            title: "放进开始菜单".to_owned(),
+            status: Status::Done,
+            steps: vec![step],
+            defaults: BTreeMap::new(),
+        };
+        let record_json = serde_json::to_string_pretty(&record)?;
+        let decoded: Record = serde_json::from_str(&record_json)?;
+        assert_eq!(decoded.title, "放进开始菜单");
+        assert!(matches!(&decoded.steps[0], Step::Move { from, to, .. } if from == &staged_lnk && to == &target_lnk));
+
+        // 实测 pin_to_path 记账落位、重复固定幂等与 Journal::undo 完整撤除目标 .lnk。
+        assert!(win_lnk::pin_to_path(&ctx, &target_lnk)?);
+        assert!(target_lnk.is_file());
+        assert!(!win_lnk::pin_to_path(&ctx, &target_lnk)?, "重复固定应当幂等跳过");
+        let journal = Journal::open(ctx.layout.journal());
+        let mut list = journal.list()?;
+        assert_eq!(list.len(), 1);
+        let half = journal.reopen(&mut list[0]);
+        let _ = journal.undo(&mut list[0], half)?;
+        assert_eq!(list[0].status, Status::Undone);
+        assert!(!target_lnk.exists(), "undo 后目标 .lnk 应当被干净撤除");
+
+        assert_eq!(real_menu_lnk.exists(), real_existed_before, "单测绝不能改动本机真实开始菜单");
+        let _ = fs::remove_dir_all(sandbox);
+        Ok(())
     }
 }
