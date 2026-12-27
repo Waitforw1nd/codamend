@@ -37,6 +37,9 @@ use crate::{git, ui};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overview {
+    /// 旧版没有清理边界和可复制标记，整批缓存建议都要重算。
+    #[cfg(windows)]
+    pub supplement: bool,
     /// 上次全盘扫描的时间。
     pub at: String,
     /// 上次量大小的时间；没量过是空的。
@@ -239,7 +242,19 @@ const RECENT: i64 = 90 * 24 * 3600;
 
 impl Overview {
     pub fn cached(ctx: &Ctx) -> Self {
-        state::read_json(&ctx.layout.overview(), "").ok().flatten().unwrap_or_default()
+        let saved: Self = state::read_json(&ctx.layout.overview(), "").ok().flatten().unwrap_or_default();
+        #[cfg(windows)]
+        let saved = {
+            // 首屏直接使用快照，不能在新扫描完成前短暂展示旧版的手写删除命令。
+            let mut data = saved;
+            if !data.supplement {
+                data.caches.clear();
+            }
+            data.caches
+                .retain(|c| (!c.safe && !c.copyable) || c.fix == format!("codamend clean --cache {}", ctx.arg(&c.dir)));
+            data
+        };
+        saved
     }
 
     /// 从盘点到的事实整理出来。大小要另外量，先沿用上次的。
@@ -285,18 +300,14 @@ impl Overview {
         for i in installs.iter_mut().filter(|i| i.size.is_none()) {
             i.size = last.installs.iter().find(|old| old.exe == i.exe).and_then(|old| old.size);
         }
-        let caches = last
-            .caches
-            .into_iter()
-            .filter(|c| {
-                c.dir.is_dir() && (!cfg!(windows) || !c.copyable || c.fix.starts_with("codamend clean --cache "))
-            })
-            .collect();
+        let caches = last.caches.into_iter().filter(|c| c.dir.is_dir()).collect();
         let spares = last.spares.into_iter().filter(|s| installs.iter().any(|i| i.root == s.root)).collect();
         let (at, attached) = (ctx.inventory().at, facts.attached);
         let (weighed, quarantine, findings) = (last.weighed, last.quarantine, last.findings);
         let tools = agents::targets(&ctx.home, &var);
         Self {
+            #[cfg(windows)]
+            supplement: true,
             at,
             weighed,
             attached,

@@ -243,7 +243,7 @@ fn dedicated(dir: &Path, entries: &[String]) -> bool {
         } else if dir.ends_with("go-build") {
             matches!(name, "README" | "trim.txt") || name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
         } else if dir.ends_with("pkg/mod") {
-            name == "cache" || dir.join(name).is_dir() && (name.contains('.') || name.contains('@'))
+            name == "cache" || dir.join(name).is_dir() && (go_module(name) || !name.contains('@') && name.contains('.'))
         } else if dir.ends_with("uv/cache") {
             matches!(name, "CACHEDIR.TAG" | ".gitignore" | ".lock")
                 || name.rsplit_once("-v").is_some_and(|(_, v)| numeric(v))
@@ -372,6 +372,9 @@ fn movable(root: &Path, source: &Path) -> io::Result<()> {
                 let rel = child.strip_prefix(root).map_err(io::Error::other)?;
                 let name = file.file_name();
                 let name = name.to_str().ok_or_else(|| io::Error::other("无法识别缓存文件名"))?;
+                if source.ends_with("pkg/mod") && meta.is_dir() && go_module(name) && !recorded_module(root, rel) {
+                    return Err(io::Error::other(format!("没有对应的 Go 下载记录：{}", rel.display())));
+                }
                 if [".git", ".hg", ".svn", "pyvenv.cfg", ".env"].iter().any(|s| name.eq_ignore_ascii_case(s))
                     || meta.is_file() && !cache_file(source, rel, name)
                 {
@@ -391,6 +394,42 @@ fn movable(root: &Path, source: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn go_module(name: &str) -> bool {
+    let Some((module, version)) = name.rsplit_once("@v") else { return false };
+    let mut parts = version.split(['-', '+']).next().unwrap_or_default().split('.');
+    !module.is_empty()
+        && module.bytes().all(|c| c.is_ascii_alphanumeric() || b"!.-_~".contains(&c))
+        && version.bytes().all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+        && (0..3).all(|_| parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        && parts.next().is_none()
+}
+
+// 目录名长得像模块还不够。Go 自己解压的模块应有对应的压缩包与校验记录。
+fn recorded_module(root: &Path, rel: &Path) -> bool {
+    let mut dir = sys::strip_verbatim(root.to_owned());
+    let mut path = rel.components();
+    while let Some(part) = path.clone().next() {
+        if !part.as_os_str().to_str().is_some_and(leftover) {
+            break;
+        }
+        dir.push(part);
+        path.next();
+    }
+    let rel = path.as_path();
+    let Some((module, version)) = rel.file_name().and_then(|s| s.to_str()).and_then(|s| s.split_once('@')) else {
+        return false;
+    };
+    let prefix = dir.join("cache/download").join(rel.with_file_name(module)).join("@v");
+    let hash = prefix.join(format!("{version}.ziphash"));
+    if sys::real_path(&prefix) != sys::strip_verbatim(prefix.clone()) {
+        return false;
+    }
+    let plain = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0);
+    plain(&prefix.join(format!("{version}.zip")))
+        && plain(&hash)
+        && sys::read_text(&hash).is_some_and(|text| text.trim().starts_with("h1:") && text.trim().len() == 47)
+}
+
 fn cache_file(source: &Path, rel: &Path, name: &str) -> bool {
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     let bucket = rel.iter().filter_map(|s| s.to_str()).find(|s| !leftover(s)).unwrap_or_default();
@@ -407,6 +446,36 @@ fn cache_file(source: &Path, rel: &Path, name: &str) -> bool {
     }
     if source.ends_with("_cacache") {
         return hex(name) || bucket == "tmp" && name.starts_with("git-clone-");
+    }
+    if source.ends_with("pkg/mod") {
+        let mut dirs =
+            rel.parent().into_iter().flat_map(Path::iter).filter_map(|s| s.to_str()).filter(|s| !leftover(s));
+        if bucket == "cache" {
+            // 只认 Go 下载列表与版本文件。VCS 工作区可能有本地修改，不猜它的用途。
+            if dirs.nth(1) != Some("download") {
+                return false;
+            }
+            let mut rest = dirs.peekable();
+            if rest.peek() == Some(&"sumdb") {
+                return match rest.nth(2) {
+                    Some("lookup") => go_module(name),
+                    Some("tile") => rest.chain([name]).all(|s| {
+                        let part = s.strip_prefix('x').unwrap_or(s);
+                        let part = part.strip_suffix(".p").unwrap_or(part);
+                        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                    }),
+                    _ => false,
+                };
+            }
+            if rest.last() != Some("@v") {
+                return false;
+            }
+            return matches!(name, "list" | "list.lock")
+                || name.rsplit_once('.').is_some_and(|(version, ext)| {
+                    matches!(ext, "zip" | "ziphash" | "info" | "mod" | "lock") && go_module(&format!("pkg@{version}"))
+                });
+        }
+        return dirs.any(go_module);
     }
     if source.ends_with("go-build") {
         return matches!(name, "README" | "trim.txt")
@@ -595,6 +664,26 @@ mod tests {
         fs::create_dir_all(bun.join("notes@work")).unwrap();
         fs::write(bun.join("notes@work/notes.txt"), "保留").unwrap();
         assert!(plan_for(&bun).is_err());
+        let go = ctx.home.join("go/pkg/mod");
+        fs::create_dir_all(go.join("cache/download")).unwrap();
+        fs::create_dir_all(go.join("notes@work")).unwrap();
+        fs::write(go.join("notes@work/notes.txt"), "保留").unwrap();
+        assert!(plan_for(&go).is_err());
+        assert!(!cache_file(&go, Path::new("notes.com/notes.txt"), "notes.txt"));
+        assert!(!cache_file(&go, Path::new("cache/download/notes@work/notes.txt"), "notes.txt"));
+        assert!(!cache_file(&go, Path::new("cache/vcs/notes.txt"), "notes.txt"));
+        assert!(!go_module("notes@v1.2.3-工作 备份"));
+        assert!(!recorded_module(&go, Path::new("notes@v1.2.3")));
+        let records = go.join("cache/download/example.org/team/pkg/@v");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join("v1.2.3.zip"), "zip").unwrap();
+        fs::write(records.join("v1.2.3.ziphash"), format!("h1:{}", "X".repeat(44))).unwrap();
+        assert!(recorded_module(&sys::long_path(&go), Path::new("example.org/team/pkg@v1.2.3")));
+        assert!(cache_file(&go, Path::new("cache/download/sumdb/sum.golang.org/tile/8/0/x001/002"), "002"));
+        assert!(!cache_file(&go, Path::new("cache/download/sumdb/sum.golang.org/tile/notes.txt"), "notes.txt"));
+        assert!(cache_file(&go, Path::new("cache/download/app/@v/v1.2.3.mod"), "v1.2.3.mod"));
+        assert!(cache_file(&go, Path::new("example.org/team/pkg@v1.2.3/src/main.go"), "main.go"));
+        assert!(cache_file(&go, Path::new("cache/download/example.org/team/@v/list"), "list"));
         for path in ["AppData/Local/go-build", "AppData/Local/npm-cache/_cacache"] {
             let root = ctx.home.join(path);
             fs::create_dir_all(&root).unwrap();

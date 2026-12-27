@@ -3047,6 +3047,20 @@ mod tests {
             ],
             ..Default::default()
         };
+        #[cfg(windows)]
+        {
+            let mut legacy = serde_json::to_value(&o)?;
+            legacy["caches"][0]["safe"] = false.into();
+            legacy["caches"][0].as_object_mut().context("缺缓存项")?.remove("copyable");
+            legacy.as_object_mut().context("缺总览")?.remove("supplement");
+            state::write_json(&ctx.layout.overview(), &legacy)?;
+            assert!(Overview::cached(&ctx).caches.is_empty());
+            let current = Overview { supplement: true, ..o.clone() };
+            current.save(&ctx)?;
+            let snapshot = Overview::cached(&ctx);
+            assert_eq!(snapshot.caches.len(), 1);
+            assert!(!snapshot.caches[0].copyable && !snapshot.caches[0].safe);
+        }
         let v_step2 = view_with_env(&ctx, &o, None, false);
         assert_eq!(v_step2["caches"][0]["safe"], true);
         assert_eq!(v_step2["caches"][0]["copyable"], true);
