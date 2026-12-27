@@ -12,9 +12,13 @@
 set -eu
 DOCKER_ARGS=${DOCKER_ARGS:-}
 cd "$(dirname "$0")/../.."
-[ $# -gt 0 ] || set -- rescue retire commands advice inuse later habits sessions remote container killed uninstall disasters shells managers switchers upgrade \
+[ $# -gt 0 ] || set -- rescue overview needs retire commands advice inuse later habits sessions remote container killed uninstall disasters shells managers switchers upgrade \
   alpine:3.22 fedora:43 ubuntu:24.04 archlinux:latest opensuse/tumbleweed:latest
 bin=$(realpath "${BIN:-dist/codamend-linux-x64}")
+# 一组最多写 5 GB。写满磁盘会连累整台机器，留足了再跑。
+room=$(df -Pk "$(docker info -f '{{.DockerRootDir}}')" 2>/dev/null | awk 'NR == 2 { print int($4 / 1048576) }')
+need=$((${JOBS:-3} * 5 + 5))
+[ "${room:-$need}" -ge "$need" ] || { echo "磁盘只剩 $room GB，同时跑 ${JOBS:-3} 组要留出 $need GB。用 JOBS=1 少跑几组，或者先腾点地方" >&2; exit 1; }
 logs=$(mktemp -d)
 export bin logs CPUS="${CPUS:-2}" DOCKER_ARGS
 for name in "$@"; do

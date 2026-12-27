@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# 见 lib.sh。
+[ ! -e "$(dirname "$0")/../../Cargo.toml" ] || { echo "它会改动整台机器，不要直接运行，只给 Dockerfile 用" >&2; exit 1; }
 cd ~
 # uv 装的 Python 3.X 所在目录
 py() { dirname "$(dirname "$(readlink -f ~/.local/bin/python3."$1")")"; }
@@ -41,6 +43,7 @@ rm -rf ~/python-old
 # 小版本漂移的环境：没有对应的 3.9 可接，只能报告。
 mkdir -p ~/work/old/.venv/{bin,lib/python3.9/site-packages}
 printf 'home = /usr/bin\nversion = 3.9.2\n' > ~/work/old/.venv/pyvenv.cfg
+echo "VIRTUAL_ENV=\"$HOME/work/old/.venv\"" > ~/work/old/.venv/bin/activate
 ln -s /usr/bin/python3 ~/work/old/.venv/bin/python
 
 ln -s ~/node-v16.20.0-linux-x64/bin/yarn ~/.local/bin/yarn

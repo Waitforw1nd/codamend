@@ -1,6 +1,8 @@
 #!/bin/bash
 # 按各工具官网的写法安装，启动脚本由它们自己去改。
 set -euo pipefail
+# 见 lib.sh。
+[ ! -e "$(dirname "$0")/../../Cargo.toml" ] || { echo "它会改动整台机器，不要直接运行，只给 Dockerfile 用" >&2; exit 1; }
 cd ~
 mkdir -p ~/work ~/.local/bin
 

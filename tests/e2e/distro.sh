@@ -5,6 +5,8 @@
 # 变量 REPO_SED 是一条 sed 表达式，用来把系统自己的 yum 源换成更快的镜像。
 # 变量 SKIP_JAVA 不为空时不下载 Java：它的版本信息只来自 Adoptium 的接口，那里下线时用。
 set -u
+# 见 lib.sh。
+[ ! -e "$(dirname "$0")/../../Cargo.toml" ] || { echo "它会改动整台机器，不要直接运行。用 tests/e2e/run.sh，在容器里跑" >&2; exit 1; }
 CM=/codamend
 # 借容器来模拟普通的机器：去掉 docker 留的标记，否则会按容器的规则诊断。
 rm -f /.dockerenv
@@ -71,6 +73,14 @@ as "$CM doctor" > /tmp/doctor; has "诊断能跑完" 同一条命令在不同入
 remote() { as "env SSH_CLIENT=127.0.0.1 ${2:-} $shell -c '$1'"; }
 mkdir $home/t; echo 'echo read' > $home/t/.bashrc; reads=no; case $(remote : HOME=$home/t) in *read*) reads=yes ;; esac; rm -r $home/t
 listed=no; grep -q 'SSH 远程命令' /tmp/doctor && listed=yes; same "ssh 远程命令读不读启动脚本，诊断得对" $reads $listed
+# 只有 requirements.txt 的项目：给出的命令照抄就能装上。Debian 要先用 root 装一个包，最小镜像里没有 sudo，直接用 root 做。
+if there python3; then
+  mkdir $home/need; echo cowsay > $home/need/requirements.txt; chown -R dev $home/need
+  fix=$(login "cd need && $CM" | sed -n 's/^本项目 .*个依赖没装[^ ]*  *//p'); echo "  命令：$fix"
+  case $fix in "sudo "*) root=${fix%% && *}; sh -c "${root#sudo }" >/dev/null 2>&1; fix=${fix#* && } ;; esac
+  as "$shell -lc 'cd need && $fix'" > /tmp/out; has "装依赖的命令照抄能用" yes "$(as "need/.venv/bin/python -c 'import cowsay; print(\"yes\")'"; tail -3 /tmp/out)"
+  rm -r $home/need
+fi
 as "$CM rescue --apply" > /tmp/apply; same "救援" 0 $?; grep -q 救援完成 /tmp/apply || cat /tmp/apply
 same "原来有的命令，版本都不变" "$was" "$(versions "$had")"
 for cmd in node python3 java; do

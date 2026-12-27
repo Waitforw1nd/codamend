@@ -11,6 +11,7 @@ has "安装 Go 1.23" go1.23 "$(agent 'CODAMEND_GO=1.23 go version')"
 agent 'codamend use node@20' > /tmp/out; has "切换默认版本" '22.24.0 → 20.20.2' "$(cat /tmp/out)"
 same "切换后新终端生效" v20.20.2 "$(login 'node -v')"
 agent 'codamend use java@17' >/dev/null; same "没有登记的版本不能切换" 1 $?
+has "本机有一份没登记过的，说在哪，不急着下载" "codamend adopt ~/jdk/jdk-17" "$(agent 'codamend scan >/dev/null 2>&1; codamend install java@17 2>&1')"
 agent 'codamend adopt ~/jdk/jdk-17* && codamend use java@17' >/dev/null; same "登记之后就能切换" 0 $?
 has "JAVA_HOME 跟着切换" 'version "17' "$(agent '"$JAVA_HOME/bin/java" -version 2>&1')"
 same "JAVA_HOME 的内容也换了" 17 "$(agent '. "$JAVA_HOME/release"; echo "${JAVA_VERSION%%.*}"')"
@@ -45,6 +46,8 @@ has "状态显示当前目录的版本" 'pom.xml 要求 17' "$(agent 'cd ~/work/
 has "ls --json 可解析" '"node"' "$(agent 'codamend ls --json | python3 -c "import json,sys;print(json.dumps([i[\"runtime\"] for i in json.load(sys.stdin)]))"')"
 has "exec 指定版本" v18 "$(agent 'codamend exec --with node@18 -- node -v')"
 cp $CM ~/mytool; has "程序文件改了名仍是管理工具" '"attached"' "$(agent '~/mytool doctor --json')"
+mkdir -p ~/mine/{bin,shims,extras}; cp $CM ~/mine/bin/codamend; echo '{"serial":7}' > ~/mine/state.json; touch ~/mine/{shims,extras}/note
+~/mine/bin/codamend scan >/dev/null 2>&1; same "旁边有别的程序的 state.json，不当成自己的" '{"serial":7} bin extras shims state.json note note' "$(cat ~/mine/state.json) $(ls ~/mine | xargs) $(ls ~/mine/shims) $(ls ~/mine/extras)"
 has "exec 对子进程同样有效" v18 "$(agent 'codamend exec --with node@18 -- npm exec -c "node -v"')"
 
 section 旧工具后来装的版本
@@ -59,6 +62,8 @@ login 'nvm uninstall 21 >/dev/null 2>&1'
 section 清理
 agent 'codamend clean' > /tmp/clean
 has "认出项目里的重复副本" 'work/shop/.tools/node' "$(cat /tmp/clean)"
+f=~/work/shop/.tools/node/README.md; cp -p $f /tmp/readme; sed -i '1s/./X/' $f; touch -r /tmp/readme $f ~/.nvm/versions/node/v18*/README.md
+agent 'codamend clean ~/work/shop/.tools/node' >/dev/null; same "长度、时间都一样，内容改过的不合并" 1 $?; has "说明是哪个文件" README.md "$(cat "$ERR")"; cp -p /tmp/readme $f
 agent 'codamend clean ~/work/shop/.tools/node' > /tmp/merged; same "合并副本" 0 $?
 same "原路径照常可用" v18 "$(~/work/shop/.tools/node/bin/node -v | cut -d. -f1)"
 agent 'codamend undo' >/dev/null; same "合并可以撤销" directory "$(stat -c %F ~/work/shop/.tools/node)"

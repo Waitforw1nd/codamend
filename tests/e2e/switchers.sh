@@ -93,7 +93,7 @@ goenv_user() {
   retired goenv 'go version' go1.22.12
 }
 pnpm_user() {
-  home pnpm; curl -fsSL https://get.pnpm.io/install.sh | SHELL=/bin/bash bash - >/dev/null 2>&1
+  home pnpm; ln -s "$REAL/.nvm" ~/.nvm; curl -fsSL https://get.pnpm.io/install.sh | SHELL=/bin/bash bash - >/dev/null 2>&1
   login 'pnpm env use --global 20' > ~/pnpm-env 2>&1; local v; v=$(login 'node -v')
   has "[pnpm] 接管前" v20. "$v$(tail -3 ~/pnpm-env)"
   apply

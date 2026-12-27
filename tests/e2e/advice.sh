@@ -77,7 +77,9 @@ same "[SYSTEM_PYTHON] 系统的改回来了" python3.13 "$(readlink /usr/bin/pyt
 same "[SYSTEM_PYTHON] 终端里的版本不变" "$was" "$(login 'python3 -V')"
 
 section 坏掉的安装
-home broken <<<"$NVM"; old=$HOME/old-home/.nvm/versions/node/v18.20.8
+# 旧家目录的备份里那份只剩半截，又留在 PATH 里。不在 PATH 里的，路径再像 nvm 也不会去运行，也就谈不上坏没坏。
+home broken <<<"$NVM
+export PATH=\"\$PATH:\$HOME/old-home/.nvm/versions/node/v18.20.8/bin\""; old=$HOME/old-home/.nvm/versions/node/v18.20.8
 mkdir -p "$old/lib/node_modules/mytool" "$old/bin" "$old/include/node"; echo '{"version":"1.2.3"}' > "$old/lib/node_modules/mytool/package.json"
 cp ~/.nvm/versions/node/v18.20.8/include/node/node_version.h "$old/include/node/"
 head -c 200000 ~/.nvm/versions/node/v18.20.8/bin/node > "$old/bin/node"; chmod 755 "$old/bin/node"

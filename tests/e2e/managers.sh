@@ -55,8 +55,34 @@ asdf_user() {
   for s in login agent; do same "[asdf] $s" v20.20.2 "$($s 'node -v')"; done
   login 'cd ~/p && asdf set nodejs 18.20.8'; same "[asdf] asdf set 生效" v18.20.8 "$(agent 'cd ~/p && node -v')"
 }
+moved_user() {
+  # 换了位置的：放版本的目录挪到大盘上，原位留个链接；用到时才加载，变量平时看不到；写在 Go 自己的设置里。
+  home moved; mkdir -p ~/disk ~/.nvm/versions ~/tools/nvm/versions/node ~/.config/go ~/gopath/pkg/mod/golang.org; cp "$REAL/.nvm/nvm.sh" ~/.nvm/; cp "$REAL/.nvm/nvm.sh" ~/tools/nvm/
+  cp -r "$REAL/.nvm/versions/node" ~/disk/nodes; ln -s ~/disk/nodes ~/.nvm/versions/node; cp -r "$N18" ~/tools/nvm/versions/node/
+  echo 'nvm() { unset -f nvm; export NVM_DIR="$HOME/tools/nvm"; . "$NVM_DIR/nvm.sh"; nvm "$@"; }' >> ~/.bashrc
+  local go; go=$(dirname "$(dirname "$(readlink -f "$(command -v go || echo /usr/local/go/bin/go)")")"); cp -r "$go" ~/gopath/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.9.linux-amd64; echo "GOPATH=$HOME/gopath" > ~/.config/go/env
+  $CM scan > ~/scan 2>&1; local at
+  for at in disk/nodes/v20 disk/nodes/v18 tools/nvm/versions/node/v18 gopath/pkg/mod/golang.org; do
+    has "[换了位置] $at 找得到" "$at" "$(cat ~/scan)"; no "[换了位置] $at 认得出来，运行过" 没有运行过 "$(grep -F "$at" ~/scan)"
+  done
+  apply; same "[换了位置] 要 18 的项目用得上" v18.20.8 "$(echo 18 > ~/p/.nvmrc; agent 'cd ~/p && node -v')"
+}
+cloned_user() {
+  # 管理器自己在一个 git 仓库里：整个 ~/.config 都进了仓库，dotfiles 里放着 nvm，克隆来的 Homebrew。接管之后它再装的，代理也要看得到。
+  local how shelf
+  for how in .config/nvm dotfiles/nvm homebrew/Cellar; do
+    home "cloned-${how%%/*}"; mkdir -p ~/"${how%%/*}/.git"
+    case $how in
+      */nvm) shelf=~/$how/versions/node; mkdir -p "$shelf"; cp "$REAL/.nvm/nvm.sh" ~/"$how"/; echo "export NVM_DIR=\"\$HOME/$how\"; . \"\$NVM_DIR/nvm.sh\"" >> ~/.bashrc ;;
+      *) shelf=~/$how/node; mkdir -p "$shelf" ~/homebrew/{bin,Library/Homebrew}; printf '#!/bin/sh\n' > ~/homebrew/bin/brew; chmod +x ~/homebrew/bin/brew
+        ln -s ../Cellar/node/v18.20.8/bin/node ~/homebrew/bin/node; echo 'export PATH="$HOME/homebrew/bin:$PATH"' >> ~/.bashrc ;;
+    esac
+    cp -r "$N18" "$shelf/"; apply; same "[$how 在仓库里] 接管后" v18.20.8 "$(agent 'node -v')"
+    cp -r "$N20" "$shelf/"; echo 20 > ~/p/.nvmrc; same "[$how 在仓库里] 之后再装的，代理也看得到" v20.20.2 "$(agent 'cd ~/p && node -v')"; rm -rf "$shelf"
+  done
+}
 section 其他版本管理器
 pids=()
-for f in mise_user volta_user sdkman_user asdf_user; do ( $f; exit "$fails" ) & pids+=($!); done
+for f in mise_user volta_user sdkman_user asdf_user moved_user cloned_user; do ( $f; exit "$fails" ) & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; fails=$((fails + $?)); done
 finish

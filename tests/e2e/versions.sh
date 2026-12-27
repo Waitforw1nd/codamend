@@ -3,6 +3,8 @@
 # 在任意 glibc 或 musl 系统里以 root 启动，自己建普通用户。变量 MIRROR 见 distro.sh。
 # 四种运行时互不依赖，用 NODES、PYTHONS、JAVAS、GOS 指定版本，设为空就跳过，可以分开同时跑。
 set -u
+# 见 lib.sh。
+[ ! -e "$(dirname "$0")/../../Cargo.toml" ] || { echo "它会改动整台机器，不要直接运行。用 tests/e2e/run.sh，在容器里跑" >&2; exit 1; }
 CM=/codamend
 fails=0
 ok() { echo "  ok    $1"; }

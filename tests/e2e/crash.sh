@@ -10,7 +10,7 @@ calls=rename,renameat,renameat2,symlink,symlinkat,link,linkat,unlink,unlinkat,mk
 cm() { $CM "$@" >/dev/null 2>&1 </dev/null; }
 names() { for s in login agent; do commands "$s" | sed "s/ .*//; s/^/$s /"; done | sort; }
 look() {
-  state; ls ~/.codamend/installs/* 2>/dev/null; readlink $T; find $T/ 2>/dev/null | wc -l
+  state; ls ~/.codamend/installs/* 2>/dev/null; readlink $T; find $T/ 2>/dev/null | wc -l; head ~/.claude/CLAUDE.md ~/.codex/AGENTS.md 2>/dev/null
   for s in login agent; do $s 'node -v; python3 -V; go version; java --version' | xargs > /tmp/$s & done; wait; cat /tmp/login /tmp/agent
 }
 joined() { grep -q 'codamend >>>' ~/.bashrc || cm rescue --apply; }
@@ -30,12 +30,15 @@ mode() {
     uninstall) cmd="uninstall node@12"; back() { joined; cm install node@12; } ;;
     clean) cmd="clean $T"; back() { joined; [ ! -L $T ] || cm undo; [ -d $T ] || twin; } ;;
     purge) cmd="clean --purge --yes"; back() { joined; twin; cm clean $T; } ;;
+    tell) cmd="agents --write" quiet="$quiet|$unseen"; back() { cm agents --remove; }
+      mkdir ~/.claude ~/.codex && made=(~/.claude ~/.codex); echo '# 我的规则' > ~/.claude/CLAUDE.md; touch ~/.codex/config.toml ;;
   esac
 }
+made=()
 trace() { strace -y -qq -e signal=none -e trace=$calls "$@" >/dev/null 2>&1 </dev/null; }
 broken() { bad "$1（第 $i 个断点，$call 第 $k 次）：$2：$(tail -2 /tmp/one | head -1 | cut -c1-160)"; }
 start=$(look)
-for m in ${MODES:-rescue undo again use install uninstall clean purge}; do
+for m in ${MODES:-rescue undo again use install uninstall clean purge tell}; do
   section "打断 $m"
   # 先走一遍：第一次会多建一些目录，断点的次序和后面几轮对不上。
   # shellcheck disable=SC2086
@@ -72,5 +75,5 @@ for m in ${MODES:-rescue undo again use install uninstall clean purge}; do
   [ $ran -gt 0 ] && ok "$m：$(wc -l < /tmp/points) 个断点里打断了 $ran 个：还没变 $same，半路 $mid，已做完 $done" || bad "$m：一个断点都没有"
 done
 # 撤销不删装好的版本，先卸掉。
-cm uninstall node@12; cm undo --all; rm -rf $T; same "最后全部撤销，回到起点" "" "$(diff <(echo "$start" | grep -v installs) <(look | grep -v installs) | grep -v '^[0-9,acd]*$' | head -5)"
+cm uninstall node@12; cm undo --all; rm -rf $T "${made[@]}"; same "最后全部撤销，回到起点" "" "$(diff <(echo "$start" | grep -v installs) <(look | grep -v installs) | grep -v '^[0-9,acd]*$' | head -5)"
 finish

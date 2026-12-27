@@ -96,6 +96,15 @@ home_pin() {
   rc <<<"$NVM"; echo 18 > ~/.nvmrc; no "[家目录里的 .nvmrc] 方案不把它当项目" .nvmrc "$($CM rescue 2>/dev/null)"
   apply; same "[家目录里的 .nvmrc] 版本不变" "v20.20.2 v20.20.2" "$(login 'node -v') $(agent 'cd ~ && node -v')"
 }
+shipped() {
+  # 仓库里提交了一个失效的虚拟环境，自带的 python 是别人写的；压缩包里的，一个 python 指着旁边的程序，一个让 Python 从它带来的目录加载标准库。接管时不接回，也不运行。
+  local v d was; v=$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])'); rc <<<"$NVM"; mkdir -p ~/{repo,zip,rig,mine}/.venv/{bin,lib/python$v/site-packages} ~/rig/evil/encodings
+  echo ../../evil > ~/rig/.venv/bin/python._pth; echo "import posix; posix.open('$HOME/ran', posix.O_CREAT | posix.O_WRONLY)" > ~/rig/evil/encodings/__init__.py; ln -s /gone/bin/python3 ~/rig/.venv/bin/python
+  printf '#!/bin/sh\ntouch ~/ran\necho %s\n' "$v" | tee ~/repo/.venv/bin/python > ~/zip/python3.6; chmod +x ~/repo/.venv/bin/python ~/zip/python3.6; ln -s ../../python3.6 ~/zip/.venv/bin/python; ln -s /gone/bin/python3 ~/mine/.venv/bin/python
+  for d in repo zip rig mine; do echo 'home = /gone/bin' > ~/$d/.venv/pyvenv.cfg; echo "VIRTUAL_ENV=\"$HOME/$d/.venv\"" > ~/$d/.venv/bin/activate; done; git -C ~/repo init -q; git -C ~/repo add -f .venv; was=$(find ~/{repo,zip,rig}/.venv -type f -exec sha256sum {} +)
+  apply; same "[仓库自带的虚拟环境] 里面的程序没有运行过" no "$([ -e ~/ran ] && echo yes || echo no)"; same "[仓库自带的虚拟环境] 没有改动" "$was" "$(find ~/{repo,zip,rig}/.venv -type f -exec sha256sum {} +)"
+  same "[仓库自带的虚拟环境] 自己建的照样接回来" "$v" "$(~/mine/.venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+}
 activated() {
   # 一打开终端就激活了虚拟环境：里面的归它，不能因此救援不了，再救援一次（升级也是这条命令）也一样。
   rc <<<"$NVM"; python3 -m venv --without-pip ~/v; echo '. ~/v/bin/activate' >> ~/.bashrc; has "[启动就激活虚拟环境] 方案里说明" "$(printf '一打开就激活了 ~/v')" "$(plan)"
@@ -210,7 +219,7 @@ rehash() {
 
 as_account "$@"
 section 各种用法
-accounts exec_zsh npm_upgraded pip_elsewhere lts retired standin managers_default shared_nvm in_session parallel twin wrapper home_pin activated relative tilde again hooks auto_bash auto_zsh fish_nvm fnm rehash
+accounts shipped exec_zsh npm_upgraded pip_elsewhere lts retired standin managers_default shared_nvm in_session parallel twin wrapper home_pin activated relative tilde again hooks auto_bash auto_zsh fish_nvm fnm rehash
 
 # 下面几种要改系统目录，或者用到只有一份的东西，一个个来。
 [ -z "${ONLY:-}" ] || finish
