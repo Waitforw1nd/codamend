@@ -35,6 +35,7 @@ const ICONS = {
   merge: ["M5 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M5 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M15 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M7 8l0 8", "M7 8a4 4 0 0 0 4 4h4"],
   wand: ["M6 21l15 -15l-3 -3l-15 15l3 3", "M15 6l3 3", "M9 3a2 2 0 0 0 2 2a2 2 0 0 0 -2 2a2 2 0 0 0 -2 -2a2 2 0 0 0 2 -2", "M19 13a2 2 0 0 0 2 2a2 2 0 0 0 -2 2a2 2 0 0 0 -2 -2a2 2 0 0 0 2 -2"],
   stack: ["M12 4l-8 4l8 4l8 -4l-8 -4", "M4 12l8 4l8 -4", "M4 16l8 4l8 -4"],
+  sliders: ["M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 6l8 0", "M16 6l4 0", "M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 12l2 0", "M10 12l10 0", "M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 18l11 0", "M19 18l1 0"],
   spinner: ["M12 3v3", "M18.4 5.6l-2.1 2.1", "M21 12h-3", "M18.4 18.4l-2.1 -2.1", "M12 21v-3", "M5.6 18.4l2.1 -2.1", "M3 12h3", "M5.6 5.6l2.1 2.1"],
 };
 
@@ -101,6 +102,7 @@ function button(label, act, { arg, look = "fill", size = "", lead, tip, off } = 
 }
 
 const tag = (text, look = "", lead, tip) => h("span", { class: `tag ${look}`, "data-tip": tip }, lead && icon(lead, 14), text);
+const statusTag = (b) => b && tag(b.text, b.tone, b.icon || null);
 const card = (title, side, ...kids) =>
   h("section", { class: "card" }, title && h("div", { class: "cardHead" }, h("h2", null, title), side), kids);
 const alert = (look, lead, text, side) => h("div", { class: `alert ${look}` }, icon(lead, 18), h("div", null, text), side);
@@ -196,6 +198,7 @@ const app = {
   view: "name",
   kind: "all",
   need: "all",
+  envFilter: "all",
 };
 
 /** 记在浏览器里，刷新之后还在。给了值就先存下。浏览器不让存也不要紧。 */
@@ -332,7 +335,7 @@ function haveCard(d) {
   return card(
     "有什么",
     h("a", { class: "btn", href: "#/packages" }, "看有哪些包", icon("chevron")),
-    d.runtimes.map(runtimeRow),
+    d.runtimes.map((rt) => runtimeRow(rt, d)),
     row({
       lead: "terminal",
       title: "命令",
@@ -347,15 +350,18 @@ function haveCard(d) {
 const adopt = (root) => button("用它", "adopt", { arg: root, lead: "check", off: busy() });
 
 /** 一种运行时：先说正在用的那份，展开是全部。 */
-function runtimeRow(rt) {
+function runtimeRow(rt, d) {
   const rank = (i) => (i.live ? 0 : i.usable ? 1 : i.idle ? 2 : 3);
   const all = [...rt.installs].sort((a, b) => rank(a) - rank(b));
   const [main] = all;
   if (!main || !(main.live || main.usable)) {
     const title = h("span", { class: "quiet" }, rt.name);
-    if (main?.idle) return row({ lead: rt.id, title, desc: `有一份 ${main.version}，没有运行过，要你确认一下 · ${main.root}`, side: adopt(main.idle), key: rt.id });
-    const side = button("安装", "install", { arg: rt.id, lead: "download", off: busy() });
-    const desc = all.length > 0 ? `没有。别的应用自带的有 ${all.length} 份，不能拿来用` : "没有";
+    if (main?.idle) {
+      const side = d.canAdopt ? adopt(main.idle) : button("复制路径", "copy", { arg: main.root, lead: "copy", tip: main.root });
+      return row({ lead: rt.id, title: [title, main.owner && tag(main.owner)], desc: `有一份 ${main.version}，没有运行过，要你确认一下 · ${main.root}`, side, key: rt.id });
+    }
+    const side = d.canInstall && button("安装", "install", { arg: rt.id, lead: "download", off: busy() });
+    const desc = rt.emptyDesc ?? (all.length > 0 ? `没有。别的应用自带的有 ${all.length} 份，不能拿来用` : "没有");
     return row({ lead: rt.id, title, desc, side, key: rt.id });
   }
   const rest = all.filter((i) => i.usable && i !== main).length;
@@ -366,17 +372,21 @@ function runtimeRow(rt) {
       h(
         "div",
         null,
-        h("div", { class: "rowTitle" }, i.version, i.flavor && tag(i.flavor), i.live && tag("正在用", "success", "check"), i.broken && tag("装坏了", "danger", "danger")),
-        h("div", { class: "rowDesc" }, [i.owner, i.root, i.note].filter(Boolean).join(" · ")),
+        h("div", { class: "rowTitle" }, i.version, i.owner && tag(i.owner), i.flavor && tag(i.flavor), i.live && tag("正在用", "success", "check"), i.broken && tag("装坏了", "danger", "danger")),
+        h("div", { class: "rowDesc" }, [i.root, i.note].filter(Boolean).join(" · ")),
       ),
-      i.idle ? adopt(i.idle) : h("span", { class: "amount" }, size(i.size)),
+      i.idle && d.canAdopt
+        ? adopt(i.idle)
+        : i.idle
+          ? button("复制路径", "copy", { arg: i.root, lead: "copy", tip: i.root })
+          : h("span", { class: "amount" }, size(i.size)),
     );
   return fold(
     rt.id,
     {
       lead: rt.id,
-      title: [rt.name, h("b", null, main.version), !rt.live && tag("不在 PATH 里", "warning")],
-      desc: `${main.owner} · ${main.root}`,
+      title: [rt.name, h("b", null, main.version), main.owner && tag(main.owner), !rt.live && tag("不在 PATH 里", "warning")],
+      desc: main.root,
       side: rest > 0 && tag(`还有 ${rest} 份能用`),
     },
     () => all.map(one),
@@ -384,10 +394,10 @@ function runtimeRow(rt) {
 }
 
 /** 缺的东西怎么补：能直接装的给按钮，有命令的给命令，都没有就让 AI 去装。 */
-function remedy(gap, names) {
-  if (gap.spare) return adopt(gap.spare);
-  if (gap.kind === "runtime") return button("安装", "install", { arg: gap.dir, lead: "download", off: busy() });
-  if (gap.easy) return button("安装", "tool", { arg: gap.what, lead: "download", off: busy() });
+function remedy(gap, names, d) {
+  if (gap.spare && d.canAdopt) return adopt(gap.spare);
+  if (gap.kind === "runtime" && d.canInstall) return button("安装", "install", { arg: gap.dir, lead: "download", off: busy() });
+  if (gap.easy && d.canInstall) return button("安装", "tool", { arg: gap.what, lead: "download", off: busy() });
   if (gap.fix) return button("复制命令", "copy", { arg: gap.fix, lead: "copy", tip: gap.fix });
   const text = `请在这台机器上装好 ${gap.what}，${names}要用它，现在没有。装之前先看看本机已有的 Java、Node.js、Python 能不能直接用，不要重复安装。`;
   return button("让 AI 装", "handOver", { arg: text, lead: "ai", tip: "各个系统的装法不一样。复制一段话，粘贴给 AI" });
@@ -395,17 +405,19 @@ function remedy(gap, names) {
 
 /** 项目叫什么：`repo`、`web` 这样说明不了什么的，带上上一级。 */
 function short(path) {
-  const parts = path.split("/");
+  const sep = path.includes("\\") ? "\\" : "/";
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return path;
   const vague = /^(repo|src|app|web|api|main|code|server|client|backend|frontend|project|workspace)$/i.test(parts.at(-1));
-  return parts.slice(vague ? -2 : -1).join("/");
+  return parts.slice(vague ? -2 : -1).join(sep);
 }
 
 function lackCard(d) {
   const bare = repos(d).filter((p) => p.gaps.some((g) => g.kind === "deps"));
   const rows = d.lacks.slice(0, 6).map(({ gap, projects }) => {
     const names = few(projects.map(short), 3);
-    const desc = `${projects.length} 个项目要用：${names}${gap.spare ? "。本机有一份没有运行过的，要你确认一下" : ""}`;
-    return row({ title: gap.what, desc, side: remedy(gap, names), key: gap.what });
+    const desc = `${projects.length} 个项目要用：${names}${gap.spare && d.canAdopt ? "。本机有一份没有运行过的，要你确认一下" : ""}`;
+    return row({ title: gap.what, desc, side: remedy(gap, names, d), key: gap.what });
   });
   const none = rows.length === 0 && bare.length === 0;
   return card(
@@ -485,7 +497,7 @@ function healthCard(d) {
       h("h2", null, "环境"),
       d.findings.length > 0 && h("a", { class: "btn", href: "#/problems" }, "全部", icon("chevron")),
     ),
-    items.length === 0 && h("p", { class: "fine" }, icon("ok", 20), "终端、SSH 和 AI 代理用的版本一致，没有发现问题"),
+    items.length === 0 && h("p", { class: "fine" }, icon("ok", 20), d.healthyText || "终端、SSH 和 AI 代理用的版本一致，没有发现问题"),
     rows.length > 0 && h("div", null, rows),
     mending(d),
   );
@@ -495,6 +507,9 @@ const fixable = (d) => d.findings.some((f) => f.fix.kind === "rescue");
 
 /** 能自动修的就去看方案；没有要修的、只是还没接入，也说一声接入了有什么好处。 */
 function mending(d) {
+  if (!d.canRescue) {
+    return d.envVars ? h("div", null, h("a", { class: "btn fill md", href: "#/env" }, icon("sliders", 16), "查看环境变量")) : false;
+  }
   const look = (label) => button(label, "run", { arg: "plan", look: "ink", size: "md", lead: "health", off: busy() });
   if (fixable(d)) return h("div", null, look("看看怎么修"));
   if (d.attached) return false;
@@ -510,7 +525,8 @@ function mending(d) {
 function index(d) {
   if (app.index) return app.index;
   const projects = [...d.projects].sort((a, b) => b.root.length - a.root.length);
-  const homeOf = (env) => projects.find((p) => env.root === p.root || env.root.startsWith(`${p.root}/`))?.repo ?? env.root;
+  const homeOf = (env) =>
+    projects.find((p) => env.root === p.root || env.root.startsWith(`${p.root}/`) || env.root.startsWith(`${p.root}\\`))?.repo ?? env.root;
   const all = new Map();
   for (const env of d.envs) {
     const home = env.kind === "modules" ? homeOf(env) : env.root;
@@ -608,7 +624,7 @@ function repos(d) {
   return [...all.values()];
 }
 
-function projectRow(p) {
+function projectRow(p, d) {
   const real = p.gaps.filter((g) => g.kind !== "deps");
   const state = real.length > 0 ? tag(`缺 ${some(real.map((g) => g.what), 2)}`, "warning") : p.gaps.length > 0 && tag("依赖没装齐");
   const rest = p.uses.slice(3);
@@ -618,7 +634,7 @@ function projectRow(p) {
       { class: "part" },
       h("div", null, g.text, g.place !== p.root && h("div", { class: "rowDesc" }, g.place)),
       g.fix && command(g.fix),
-      g.kind !== "deps" && (g.easy || g.kind === "runtime" || !g.fix) && h("div", null, remedy(g, short(p.repo))),
+      g.kind !== "deps" && ((d.canInstall && (g.easy || g.kind === "runtime")) || !g.fix) && h("div", null, remedy(g, short(p.repo), d)),
     );
   return fold(
     `project ${p.root}`,
@@ -638,7 +654,68 @@ function projectsPage(d) {
   return [
     pageHead("项目", "按最近动过的排。声明了要用、本机却没有的，会列在展开的内容里。"),
     h("div", { class: "actions" }, seg("need", "看哪些", [["all", `全部 ${all.length}`], ["lack", `缺东西的 ${lacking.length}`]])),
-    card(null, null, items.length === 0 && empty("folders", app.need === "all" ? "没有找到项目" : "都齐了"), list("projects", items, projectRow)),
+    card(null, null, items.length === 0 && empty("folders", app.need === "all" ? "没有找到项目" : "都齐了"), list("projects", items, (p) => projectRow(p, d))),
+  ];
+}
+
+/* ---------- 环境变量（Windows） ---------- */
+
+function envVarsPage(d) {
+  const ev = d.envVars;
+  if (!ev) return overviewPage(d);
+  const scopeCard = (s) =>
+    h(
+      "section",
+      { class: "card envStat", "data-key": s.id },
+      h("div", { class: "cardHead" }, h("h2", null, s.title), statusTag(s.regTypeBadge)),
+      h("div", { class: "envValue" }, h("span", { class: "envLen" }, s.lengthText), statusTag(s.thresholdBadge)),
+      h("div", { class: "rowDesc" }, s.thresholdDetail),
+      h("div", { class: "quiet small" }, s.entryCountText),
+    );
+  const keyVarRow = (v) =>
+    row({
+      title: [h("code", null, v.name), v.scopeText && tag(v.scopeText), statusTag(v.badge)],
+      desc: [h("span", { class: "mono" }, v.valueText), v.note && h("div", null, v.note)],
+      side: v.rawCopy && button("", "copy", { arg: v.rawCopy, look: "", lead: "copy", tip: v.copyTip }),
+      key: v.name,
+    });
+  const pathEntryRow = (e) =>
+    h(
+      "div",
+      { class: "row pathRow", "data-key": e.key },
+      h("span", { class: "pathIdx" }, e.indexText),
+      h(
+        "div",
+        { class: "rowText" },
+        h("div", { class: "rowTitle" }, h("code", { class: "pathRaw" }, e.rawText), e.badges.map(statusTag)),
+        (e.expandedText || e.commands.length > 0 || e.notes.length > 0) &&
+          h(
+            "div",
+            { class: "rowDesc" },
+            e.expandedText && h("div", { class: "mono" }, e.expandedText),
+            e.commands.length > 0 &&
+              h("div", { class: "chips pathCmds" }, h("span", { class: "quiet small" }, e.commandsLead), e.commands.map((c) => tag(c))),
+            e.notes.map((n) => h("div", null, n)),
+          ),
+      ),
+      e.copyPath && h("div", { class: "rowSide" }, button("", "copy", { arg: e.copyPath, look: "", lead: "copy", tip: e.copyTip })),
+    );
+  const groupCard = (g) => {
+    const onlyBad = app.envFilter === "bad";
+    const items = onlyBad ? g.entries.filter((e) => e.abnormal) : g.entries;
+    return card(
+      g.title,
+      h("span", { class: "quiet small" }, g.countText),
+      items.length === 0 ? empty(onlyBad ? "ok" : "info", onlyBad ? g.noBadText : g.emptyText, onlyBad ? "good" : "") : items.map(pathEntryRow),
+    );
+  };
+  return [
+    pageHead("环境变量", ev.summaryText),
+    ev.missingSystemAlert && alert("danger", "danger", ev.missingSystemAlert),
+    h("div", { class: "envGrid" }, ev.scopes.map(scopeCard)),
+    card("关键运行时环境变量", h("span", { class: "quiet small" }, ev.keyVarsHint), ev.keyVars.map(keyVarRow)),
+    h("div", { class: "actions" }, seg("envFilter", "筛选 PATH 条目", [["all", ev.filterAllLabel], ["bad", ev.filterBadLabel]])),
+    ev.groups.map(groupCard),
   ];
 }
 
@@ -652,7 +729,10 @@ function spacePage(d) {
     row({
       title: c.name,
       desc: [c.place, h("div", null, c.fix)],
-      side: [h("span", { class: "amount" }, size(c.size)), c.safe && button("清理", "cache", { arg: c.dir, off: busy() })],
+      side: [
+        h("span", { class: "amount" }, size(c.size)),
+        d.canClean ? c.safe && button("清理", "cache", { arg: c.dir, off: busy() }) : c.fix && button("复制命令", "copy", { arg: c.fix, lead: "copy", tip: c.fix }),
+      ],
       key: c.dir,
     });
   const spare = (s) =>
@@ -661,12 +741,13 @@ function spacePage(d) {
       desc: [s.place, h("div", null, s.why)],
       side: [
         h("span", { class: "amount" }, size(s.size)),
-        s.merge ? button("合并", "merge", { arg: s.dir, off: busy() }) : s.fix && button("复制命令", "copy", { arg: s.fix, lead: "copy", tip: s.fix }),
+        s.merge && d.canClean ? button("合并", "merge", { arg: s.dir, off: busy() }) : s.fix && button("复制命令", "copy", { arg: s.fix, lead: "copy", tip: s.fix }),
       ],
       key: s.dir,
     });
   const env = (e) => {
-    const place = e.kind === "modules" ? `${e.root}/node_modules` : e.root;
+    const sep = e.root.includes("\\") ? "\\" : "/";
+    const place = e.kind === "modules" ? `${e.root}${sep}node_modules` : e.root;
     const waste = e.waste > 10 << 20 && tag(`${size(e.waste)} 重复`);
     return row({ title: [called(e), waste], desc: place, side: h("span", { class: "amount" }, size(e.own)), key: `${e.kind} ${e.root}` });
   };
@@ -676,6 +757,7 @@ function spacePage(d) {
     d.caches.length > 0 && card("下载缓存", h("span", { class: "quiet small" }, "清掉之后，用到时会重新下载或编译"), d.caches.map(cache)),
     d.spares.length > 0 && card("重复或闲置的运行时", null, d.spares.map(spare)),
     d.quarantine > 0 &&
+      d.canClean &&
       card(
         "隔离区",
         null,
@@ -700,15 +782,22 @@ function problemsPage(d) {
     return h(
       "section",
       { class: "card finding", "data-key": f.title },
-      h("div", { class: "rowTitle" }, icon(lead, 18, f.level), h("span", { class: "srOnly" }, name), h("span", { class: "rowName" }, f.title), kind === "rescue" && tag("可以自动修复", "success")),
+      h(
+        "div",
+        { class: "rowTitle" },
+        icon(lead, 18, f.level),
+        h("span", { class: "srOnly" }, name),
+        h("span", { class: "rowName" }, f.title),
+        d.canRescue && kind === "rescue" && tag("可以自动修复", "success"),
+      ),
       f.detail?.length > 0 && h("ul", null, f.detail.map((line) => h("li", null, line))),
       kind === "command" && command(how),
       kind === "advice" && h("p", null, how),
     );
   };
   return [
-    pageHead("环境", "终端、SSH、AI 代理各自用到的版本对不对，启动脚本有没有互相打架。"),
-    (fixable(d) || !d.attached) && h("section", { class: "card finding" }, mending(d)),
+    pageHead("环境", d.problemsDesc || "终端、SSH、AI 代理各自用到的版本对不对，启动脚本有没有互相打架。"),
+    d.canRescue && (fixable(d) || !d.attached) && h("section", { class: "card finding" }, mending(d)),
     items.length === 0 && card(null, null, empty("ok", "没有发现问题", "good")),
     items.map(one),
   ];
@@ -823,6 +912,7 @@ const PAGES = {
   "": ["总览", "home", overviewPage],
   packages: ["包", "package", packagesPage],
   projects: ["项目", "folders", projectsPage],
+  env: ["环境变量", "sliders", envVarsPage],
   space: ["空间", "chart", spacePage],
   problems: ["环境", "health", problemsPage],
   ai: ["给 AI", "ai", aiPage],
@@ -838,6 +928,17 @@ function navigation(d) {
   };
   const query = $("search").value.trim();
   const item = ([path, [name, lead]]) => {
+    if (path === "env") {
+      const badge = d.envVars?.navBadge;
+      const isAlert = Boolean(d.envVars?.navAlert);
+      return h(
+        "a",
+        { class: "navItem", href: "#/env", "aria-current": route() === "env" && query === "" && "page" },
+        icon(lead, 18),
+        name,
+        badge && h("span", { class: `count ${isAlert ? "alert" : ""}` }, badge),
+      );
+    }
     const count = counts?.[path];
     return h(
       "a",
@@ -847,7 +948,8 @@ function navigation(d) {
       count > 0 && h("span", { class: `count ${path === "problems" ? "alert" : ""}` }, `${count}`),
     );
   };
-  const items = Object.entries(PAGES).map(item);
+  const entries = Object.entries(PAGES).filter(([path]) => path !== "env" || d?.envVars != null);
+  const items = entries.map(item);
   return [...items.slice(0, -1), h("div", { class: "navGap" }), items.at(-1)];
 }
 

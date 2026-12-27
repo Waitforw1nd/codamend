@@ -514,6 +514,60 @@ kbd {
   background: var(--uiBgSurface);
 }
 
+.envGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.envStat {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+
+.envValue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+}
+
+.envLen {
+  font: 600 22px/28px var(--uiFontSans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.015em;
+}
+
+.pathRow {
+  align-items: flex-start;
+}
+
+.pathIdx {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 24px;
+  margin-top: 1px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--uiFillSubtle);
+  color: var(--uiTextTertiary);
+  font: 600 12px/16px var(--uiFontMono);
+  font-variant-numeric: tabular-nums;
+}
+
+.pathRaw {
+  word-break: break-all;
+}
+
+.pathCmds {
+  align-items: center;
+  margin-top: 2px;
+}
+
 /* 放不下时说明换到下一行，标题不能被挤成一字一行。 */
 .cardHead {
   display: flex;
@@ -1489,6 +1543,10 @@ dialog.ask .stack {
 
 /* 平板：两栏并成一栏。 */
 @media (max-width: 1000px) {
+  .envGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .cols {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1520,6 +1578,7 @@ dialog.ask .stack {
   }
 
   .brand {
+    min-height: 44px;
     margin-bottom: 8px;
     padding: 0;
   }
@@ -1555,9 +1614,24 @@ dialog.ask .stack {
     padding: 4px 16px 12px;
   }
 
-  .search,
-  .seg {
+  .search {
     height: 44px;
+  }
+
+  .seg {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .seg button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  button.tag {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 6px 12px;
   }
 
   .search input {
