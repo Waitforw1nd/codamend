@@ -1,0 +1,26 @@
+name: Windows Disposable Env Probe
+
+on:
+  push:
+    branches:
+      - ci/win-probe
+  workflow_dispatch:
+
+jobs:
+  base-probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout ci/win-probe
+        uses: actions/checkout@v4
+
+      - name: Run baseline Windows environment probe
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci-probe/probe-base.ps1
+
+      - name: Upload probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-probe-output
+          path: probe-out/**
