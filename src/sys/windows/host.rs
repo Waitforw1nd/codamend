@@ -7,7 +7,6 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
         io::AsRawHandle,
         process::CommandExt,
     },
@@ -27,6 +26,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
+const TOKEN_OWNER_CLASS: u32 = 4;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
@@ -67,6 +67,7 @@ const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -116,6 +117,11 @@ struct SidAndAttributes {
 #[repr(C)]
 struct TokenUser {
     user: SidAndAttributes,
+}
+
+#[repr(C)]
+struct TokenOwner {
+    owner: Psid,
 }
 
 #[repr(C)]
@@ -308,6 +314,7 @@ unsafe extern "system" {
         template_file: Handle,
     ) -> Handle;
     fn GetFileType(file: Handle) -> u32;
+    fn GetFileAttributesW(file_name: *const u16) -> u32;
     fn ReadFile(
         file: Handle,
         buffer: *mut u8,
@@ -672,6 +679,37 @@ const NT_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 5];
 const WORLD_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 1];
 const TRUSTED_INSTALLER_SUBS: [u32; 6] = [80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631, 2_271_478_464];
 
+fn is_admins_sid(sid: Psid) -> bool {
+    sid_parts(sid).is_some_and(|(auth, subs)| auth == NT_AUTHORITY && subs.as_slice() == [32, 544])
+}
+
+/// 当前进程新建的对象属主是不是 `BUILTIN\Administrators`：提权的管理员令牌如此，建出来的目录不写个人 SID。
+fn creates_as_admins() -> bool {
+    static ADMINS: OnceLock<bool> = OnceLock::new();
+    *ADMINS.get_or_init(|| {
+        let mut raw_token: Handle = null_mut();
+        // SAFETY: 只以 `TOKEN_QUERY` 打开当前进程自己的令牌。
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return false;
+        }
+        let Some(token) = OwnedHandle::new(raw_token) else { return false };
+        let mut buf = [0u64; 16];
+        let mut needed = 0u32;
+        // SAFETY: `buf` 按 8 字节对齐，128 字节足以容纳 `TOKEN_OWNER` 及其后的 SID。
+        let ok = unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TOKEN_OWNER_CLASS,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut needed,
+            )
+        };
+        // SAFETY: 调用成功时 `buf` 开头就是 `TOKEN_OWNER`。
+        ok != 0 && is_admins_sid(unsafe { (*buf.as_ptr().cast::<TokenOwner>()).owner })
+    })
+}
+
 /// 系统核心特权组：`LOCAL SYSTEM`、`BUILTIN\Administrators` 与 `NT SERVICE\TrustedInstaller`。
 fn is_root_sid(sid: Psid) -> bool {
     let Some((auth, subs)) = sid_parts(sid) else { return false };
@@ -752,15 +790,54 @@ pub fn euid() -> u32 {
 }
 
 /// 文件或目录属主的数值标识（当前用户返回 `Some(1)`，管理员/SYSTEM/TrustedInstaller 返回 `Some(0)`，其他返回稳定非 0 非 1 哈希值）。
+///
+/// 提权的管理员进程建的东西，属主写的是 `Administrators` 而不是个人 SID，只看属主会把用户自己的项目当成系统的。
+/// 所以属主是 `Administrators`、又不在别人家目录里时，再看 DACL：直接给了本人写权限，或者本进程就以
+/// `Administrators` 身份建东西、而这里也不是只有管理员能写，都算本人的。
 pub fn uid_of(path: &Path) -> Option<u32> {
-    let info = query_security(path, OWNER_SECURITY_INFORMATION)?;
-    if is_current_user_sid(info.owner) {
-        Some(euid())
-    } else if is_root_sid(info.owner) {
-        Some(0)
-    } else {
-        hash_sid(info.owner)
+    let info = query_security(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
+    let mine = || other_user(path, true).is_none();
+    owner_uid(info.owner, info.dacl, mine, creates_as_admins())
+}
+
+fn owner_uid(owner: Psid, dacl: *const Acl, mine: impl FnOnce() -> bool, admin_creator: bool) -> Option<u32> {
+    if is_current_user_sid(owner) {
+        return Some(euid());
     }
+    if is_admins_sid(owner) && !dacl.is_null() && mine() {
+        let granted = current_user_sid().is_some_and(|me| dacl_grants_write(dacl, me.as_psid()));
+        if granted || (admin_creator && !dacl_root_only(dacl)) {
+            return Some(euid());
+        }
+    }
+    if is_root_sid(owner) { Some(0) } else { hash_sid(owner) }
+}
+
+/// 按 ACE 顺序看 `sid` 本身有没有写权限：先遇到拒绝写的算没有。只看直接写给它的，不展开组。
+fn dacl_grants_write(dacl: *const Acl, sid: Psid) -> bool {
+    // SAFETY: 调用方保证 `dacl` 指向有效 ACL。
+    let count = unsafe { (*dacl).ace_count } as u32;
+    for i in 0..count {
+        let mut ace_ptr: *mut c_void = null_mut();
+        // SAFETY: `0 <= i < ace_count`。
+        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: 所有 ACE 头部均为 `AceHeader`。
+        let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+        if (header.ace_flags & INHERIT_ONLY_ACE) != 0
+            || !matches!(header.ace_type, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE)
+        {
+            continue;
+        }
+        // SAFETY: 允许与拒绝两种 ACE 布局相同。
+        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+        let ace_sid: Psid = (&raw const ace.sid_start).cast_mut().cast();
+        if (ace.mask & WRITE_MASK) != 0 && sid_equal(ace_sid, sid) {
+            return header.ace_type == ACCESS_ALLOWED_ACE_TYPE;
+        }
+    }
+    false
 }
 
 /// 当前进程是否已通过 UAC 提权为管理员。
@@ -788,20 +865,21 @@ pub fn is_elevated() -> bool {
 
 /// 只有管理员和 SYSTEM 才能写入的受保护目录（例如 `C:\Program Files`；`C:\` 根下普通新建目录继承 `Authenticated Users` 写权限，返回 `false`）。
 pub fn only_root_writes(dir: &Path) -> bool {
-    let Some(info) = query_security(dir, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION) else {
-        return false;
-    };
-    // NULL DACL 在 Windows 中代表不设防（任何人拥有全部权限）。
-    if info.dacl.is_null() {
+    query_security(dir, DACL_SECURITY_INFORMATION).is_some_and(|info| dacl_root_only(info.dacl))
+}
+
+/// DACL 里能写的只有 SYSTEM、Administrators、TrustedInstaller，且至少有一个。NULL DACL 等于谁都能写。
+fn dacl_root_only(dacl: *const Acl) -> bool {
+    if dacl.is_null() {
         return false;
     }
-    // SAFETY: `info.dacl` 在 `info._guard` 存活期间有效。
-    let count = unsafe { (*info.dacl).ace_count } as u32;
+    // SAFETY: 调用方保证 `dacl` 指向有效 ACL。
+    let count = unsafe { (*dacl).ace_count } as u32;
     let mut has_root_writer = false;
     for i in 0..count {
         let mut ace_ptr: *mut c_void = null_mut();
         // SAFETY: `0 <= i < ace_count`。
-        if unsafe { GetAce(info.dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
             return false;
         }
         // SAFETY: 所有 ACE 头部均为 `AceHeader`。
@@ -1276,12 +1354,11 @@ fn query_process_image(pid: u32) -> Option<PathBuf> {
     None
 }
 
-/// 启动本进程的父进程可执行文件与参数。
-pub fn parent() -> Option<(PathBuf, Vec<String>)> {
-    // SAFETY: 创建全系统进程快照以查找当前进程的父进程 PID。
+/// 全系统进程快照：(进程号, 父进程号, 程序文件名)。
+fn snapshot_processes() -> Option<Vec<(u32, u32, OsString)>> {
+    // SAFETY: 创建全系统进程快照，句柄由 `OwnedHandle` 关闭。
     let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     let snap = OwnedHandle::new(raw_snap)?;
-    let me = unsafe { GetCurrentProcessId() };
     let mut entry = ProcessEntry32W {
         dw_size: size_of::<ProcessEntry32W>() as u32,
         cnt_usage: 0,
@@ -1294,29 +1371,33 @@ pub fn parent() -> Option<(PathBuf, Vec<String>)> {
         dw_flags: 0,
         sz_exe_file: [0u16; MAX_PATH],
     };
+    let mut out = Vec::new();
     // SAFETY: `entry.dw_size` 已初始化为 `ProcessEntry32W` 精确大小。
-    if unsafe { Process32FirstW(snap.raw(), &raw mut entry) } == 0 {
+    let mut more = unsafe { Process32FirstW(snap.raw(), &raw mut entry) } != 0;
+    while more {
+        out.push((entry.th32_process_id, entry.th32_parent_process_id, from_wide_nul(&entry.sz_exe_file)));
+        // SAFETY: 继续枚举快照中的下一条进程记录。
+        more = unsafe { Process32NextW(snap.raw(), &raw mut entry) } != 0;
+    }
+    Some(out)
+}
+
+/// 启动本进程的父进程可执行文件与参数。
+pub fn parent() -> Option<(PathBuf, Vec<String>)> {
+    let procs = snapshot_processes()?;
+    // SAFETY: 无参数查询当前进程号。
+    let me = unsafe { GetCurrentProcessId() };
+    let ppid = procs.iter().find(|(pid, ..)| *pid == me)?.1;
+    if ppid == 0 {
         return None;
     }
-    loop {
-        if entry.th32_process_id == me {
-            let ppid = entry.th32_parent_process_id;
-            if ppid == 0 {
-                return None;
-            }
-            let exe = query_process_image(ppid).or_else(|| {
-                let name = from_wide_nul(&entry.sz_exe_file);
-                (!name.is_empty()).then(|| PathBuf::from(name))
-            })?;
-            let arg0 = exe.display().to_string();
-            return Some((exe, vec![arg0]));
-        }
-        // SAFETY: 继续枚举快照中的下一条进程记录。
-        if unsafe { Process32NextW(snap.raw(), &raw mut entry) } == 0 {
-            break;
-        }
-    }
-    None
+    // 打不开父进程（别的账户、受保护进程）时，退回快照里父进程自己的那一条，只有文件名。
+    let exe = query_process_image(ppid).or_else(|| {
+        let name = &procs.iter().find(|(pid, ..)| *pid == ppid)?.2;
+        (!name.is_empty()).then(|| PathBuf::from(name))
+    })?;
+    let arg0 = exe.display().to_string();
+    Some((exe, vec![arg0]))
 }
 
 fn filetime_to_u64(ft: FileTime) -> u64 {
@@ -1398,32 +1479,8 @@ fn wait_job_empty(job: &OwnedHandle) {
 
 /// 兜底清理已脱离作业对象的后代进程树，确保超时后不留孤儿进程。
 fn kill_descendant_tree(root_pid: u32) {
-    // SAFETY: 创建进程快照，查找以 `root_pid` 为祖先的残留进程。
-    let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    let Some(snap) = OwnedHandle::new(raw_snap) else { return };
-    let mut pairs = Vec::new();
-    let mut entry = ProcessEntry32W {
-        dw_size: size_of::<ProcessEntry32W>() as u32,
-        cnt_usage: 0,
-        th32_process_id: 0,
-        th32_default_heap_id: 0,
-        th32_module_id: 0,
-        cnt_threads: 0,
-        th32_parent_process_id: 0,
-        pc_pri_class_base: 0,
-        dw_flags: 0,
-        sz_exe_file: [0u16; MAX_PATH],
-    };
-    // SAFETY: `entry.dw_size` 已正确设置。
-    if unsafe { Process32FirstW(snap.raw(), &raw mut entry) } != 0 {
-        loop {
-            pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
-            // SAFETY: 枚举下一条快照项。
-            if unsafe { Process32NextW(snap.raw(), &raw mut entry) } == 0 {
-                break;
-            }
-        }
-    }
+    let Some(procs) = snapshot_processes() else { return };
+    let pairs: Vec<(u32, u32)> = procs.into_iter().map(|(pid, ppid, _)| (pid, ppid)).collect();
     let mut tree = HashSet::from([root_pid]);
     let mut grew = true;
     while grew {
@@ -1734,9 +1791,11 @@ fn binary_arch_depth(path: &Path, depth: u8) -> Option<String> {
     if depth > 2 || is_device_or_pipe_path(path) {
         return None;
     }
-    let sym_meta = fs::symlink_metadata(path).ok()?;
-    let attrs = sym_meta.file_attributes();
-    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+    // 属性也用扩展宽路径读：`LongPathsEnabled = 0` 时标准库取元数据遇到超长路径会直接失败。
+    let wide = to_wide_path(path)?;
+    // SAFETY: `wide` 以 NUL 结尾；不跟随重解析点，读到的是链接本身的属性。
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
         return None;
     }
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -1755,7 +1814,6 @@ fn binary_arch_depth(path: &Path, depth: u8) -> Option<String> {
         return binary_arch_depth(&target, depth + 1);
     }
 
-    let wide = to_wide_path(path)?;
     // SAFETY: 打开文件后立即用 `GetFileType` 校验必须为磁盘普通文件，防止命名管道或字符设备阻塞。
     let raw = unsafe {
         CreateFileW(
@@ -1887,6 +1945,78 @@ mod tests {
     }
 
     #[test]
+    fn admins_owned_objects_belong_to_the_user_only_when_the_dacl_says_so() {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn InitializeAcl(acl: *mut Acl, len: u32, revision: u32) -> i32;
+            fn AddAccessAllowedAce(acl: *mut Acl, revision: u32, mask: u32, sid: Psid) -> i32;
+            fn AddAccessDeniedAce(acl: *mut Acl, revision: u32, mask: u32, sid: Psid) -> i32;
+        }
+        #[repr(C, align(8))]
+        struct RawSid<const N: usize> {
+            rev: u8,
+            count: u8,
+            auth: [u8; 6],
+            subs: [u32; N],
+        }
+        fn nt<const N: usize>(subs: [u32; N]) -> RawSid<N> {
+            RawSid { rev: 1, count: N as u8, auth: NT_AUTHORITY, subs }
+        }
+        fn psid<const N: usize>(sid: &RawSid<N>) -> Psid {
+            (sid as *const RawSid<N>).cast_mut().cast()
+        }
+        // (允许否, 权限, SID)
+        fn acl(entries: &[(bool, u32, Psid)]) -> Vec<u64> {
+            let mut buf = vec![0u64; 128];
+            let acl = buf.as_mut_ptr().cast::<Acl>();
+            unsafe {
+                assert_ne!(InitializeAcl(acl, 1024, 2), 0);
+                for &(allow, mask, sid) in entries {
+                    let ok = if allow {
+                        AddAccessAllowedAce(acl, 2, mask, sid)
+                    } else {
+                        AddAccessDeniedAce(acl, 2, mask, sid)
+                    };
+                    assert_ne!(ok, 0);
+                }
+            }
+            buf
+        }
+        const MODIFY: u32 = 0x0013_01BF;
+        const READ_EXEC: u32 = 0x0012_00A9;
+        let (admins, system, auth_users, users) = (nt([32, 544]), nt([18]), nt([11]), nt([32, 545]));
+        let me = current_user_sid().unwrap().as_psid();
+        let at = |buf: &Vec<u64>| buf.as_ptr().cast::<Acl>();
+
+        // 提权进程建的目录：属主是 Administrators，DACL 直接给了本人写权限。
+        let own = acl(&[(true, MODIFY, psid(&admins)), (true, MODIFY, me)]);
+        assert_eq!(owner_uid(psid(&admins), at(&own), || true, false), Some(euid()));
+        assert_eq!(owner_uid(psid(&admins), at(&own), || true, true), Some(euid()));
+        // 在别人的家目录里就不算。
+        assert_eq!(owner_uid(psid(&admins), at(&own), || false, true), Some(0));
+
+        // 只有管理员和 SYSTEM 能写（`C:\Program Files` 那样），提权与否都是系统的。
+        let locked =
+            acl(&[(true, MODIFY, psid(&admins)), (true, MODIFY, psid(&system)), (true, READ_EXEC, psid(&users))]);
+        assert_eq!(owner_uid(psid(&admins), at(&locked), || true, false), Some(0));
+        assert_eq!(owner_uid(psid(&admins), at(&locked), || true, true), Some(0));
+
+        // 继承了 Authenticated Users 写权限的工作目录（`D:\a\_temp` 那样）：只有本进程以 Administrators 身份建东西时才算本人的。
+        let shared = acl(&[(true, MODIFY, psid(&admins)), (true, MODIFY, psid(&auth_users))]);
+        assert_eq!(owner_uid(psid(&admins), at(&shared), || true, true), Some(euid()));
+        assert_eq!(owner_uid(psid(&admins), at(&shared), || true, false), Some(0));
+
+        // 先拒绝后允许：拒绝生效。
+        let denied = acl(&[(false, FILE_WRITE_DATA, me), (true, MODIFY, me), (true, MODIFY, psid(&admins))]);
+        assert_eq!(owner_uid(psid(&admins), at(&denied), || true, false), Some(0));
+
+        // 属主就是本人；属主是 SYSTEM 时 DACL 再宽也是系统的。
+        assert_eq!(owner_uid(me, at(&locked), || true, false), Some(euid()));
+        assert_eq!(owner_uid(psid(&system), at(&own), || true, true), Some(0));
+        assert!(dacl_root_only(at(&locked)) && !dacl_root_only(at(&shared)) && !dacl_root_only(null()));
+    }
+
+    #[test]
     fn peer_uid_matches_loopback_and_fails_closed_on_system_pid() {
         // 1. IPv4 本机真实回环连接匹配当前用户。
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1981,6 +2111,17 @@ mod tests {
         assert_eq!(binary_arch(Path::new(r"\\.\pipe\codamend-nonexistent")), None);
         assert_eq!(binary_arch(Path::new("NUL")), None);
 
+        // 超过 260 字符的路径：`LongPathsEnabled = 0` 时也要认得出来。
+        let mut deep = dir.clone();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-rather-long-directory-name-for-testing");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let far = deep.join("node.exe");
+        fs::copy(&cmd_exe, &far).unwrap();
+        assert!(far.as_os_str().len() > 260);
+        assert_eq!(binary_arch(&far), arch);
+
         // 只读检查本机 WindowsApps 下的 python3.exe：若为未安装商店占位程序则必须返回 None，若是真装的则返回架构。
         if let Some(local_app_data) = super::super::env("LOCALAPPDATA").map(PathBuf::from) {
             let alias = local_app_data.join(r"Microsoft\WindowsApps\python3.exe");
@@ -2017,6 +2158,8 @@ mod tests {
         assert!(token_profile_dir().is_some_and(|p| p.is_absolute()));
         assert!(login_shell().is_file());
         assert!(parent().is_some_and(|(exe, args)| exe.is_file() && !args.is_empty()));
+        let me = std::env::current_exe().unwrap();
+        assert!(parent().is_some_and(|(exe, _)| exe.file_name() != me.file_name()), "父进程不是自己");
 
         assert!(is_valid_loopback_http_url("http://127.0.0.1:8421/#abcdef"));
         assert!(is_valid_loopback_http_url("http://[::1]:8421/"));
