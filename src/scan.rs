@@ -3131,10 +3131,13 @@ mod tests {
                     .unwrap_or_else(|| panic!("应静态识别出 {}，实际：{:#?}", exe.display(), scan.installs))
             };
             let n1 = find_by_exe(&repo_node_exe);
-            assert_eq!(
-                (n1.version.to_string().as_str(), &n1.health, n1.owner.kind),
-                ("20.18.1", &Health::Unverified, OwnerKind::Project)
+            assert_eq!((n1.version.to_string().as_str(), &n1.health), ("20.18.1", &Health::Unverified));
+            assert!(
+                matches!(n1.owner.kind, OwnerKind::Project | OwnerKind::Temp),
+                "临时目录下的克隆仓库二进制应归为 Project 或 Temp，实际：{:?}",
+                n1.owner
             );
+            assert!(!n1.owner.adoptable());
 
             let n2 = find_by_exe(&pe_only_node_exe);
             assert_eq!((n2.version.to_string().as_str(), &n2.health), ("18.20.4", &Health::Unverified));

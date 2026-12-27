@@ -157,7 +157,9 @@ pub fn files(root: &Path, visit: impl Fn(&Path, Vec<Weight>) + Sync) {
 }
 
 /// 逐个目录给出里面每个文件占多大地方（Windows 目录级批量取 `AllocationSize` 与 128 位 `FileId`）。
+// Windows 下 `pkgs.rs` 走自身的三态硬链接批量统计，保留与 Unix 对称的遍历接口供单测与后续模块调用。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn files(root: &Path, visit: impl Fn(&Path, Vec<Weight>) + Sync) {
     let each = |dir: &Path, entries: &[Entry]| {
         if let Some(batch) = win_dir_file_records(dir, true) {
