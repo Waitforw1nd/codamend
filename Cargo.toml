@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "点开就看到本机有什么、缺什么，一键告诉 AI 去哪里用，也能修好乱掉的环境（Node.js / Python / Java / Go）"
+license = "MIT"
 publish = false
 
 [dependencies]

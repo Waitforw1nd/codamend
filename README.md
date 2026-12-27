@@ -205,3 +205,7 @@ tests/e2e/run.sh rescue shells  # 只跑其中几组
 tests/e2e/run.sh fedora:43      # 在某个发行版的镜像里走一遍基本流程
 tests/e2e/run.sh versions@debian:13-slim  # 逐个版本安装并使用，下载量大
 ```
+
+## 许可证
+
+[MIT](LICENSE)。网页的样式取自 Coda，图标取自 [Tabler Icons](https://tabler.io/icons)，也都是 MIT，见 [web/licenses.txt](web/licenses.txt)。
