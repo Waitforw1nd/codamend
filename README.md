@@ -10,7 +10,7 @@
 - **补得上。** 缺的版本、包管理器点一下就装好，本机有的不会再下载。环境乱了也能修，每一步都能撤销。
 - **告诉 AI。** 一键把清单写进 Claude Code、Codex、Gemini CLI 等二十多种 AI 工具的规则文件，环境变了自动更新。以后的新对话先用已有的，确实没有才装。
 
-目前支持 **Linux**，验收过的系统见[下面](#支持哪些系统)。Windows 和 macOS 版还没做，移植要点见 [docs/porting.md](docs/porting.md)。
+目前支持 **Linux**，验收过的系统见[下面](#支持哪些系统)。Windows 和 macOS 版还没做：Windows 版照 [docs/windows-prompt.md](docs/windows-prompt.md) 开工，命令可以直接照抄；移植要点见 [docs/porting.md](docs/porting.md)。
 
 ## 开始用
 

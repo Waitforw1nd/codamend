@@ -4,16 +4,51 @@
 
 ## 开始之前（你来做）
 
-1. 装好 [Git for Windows](https://git-scm.com/downloads/win)、[Rust](https://rustup.rs)（按提示一起装上 Visual Studio 生成工具）、[GitHub CLI](https://cli.github.com)。
-2. `gh auth login -h github.com -s workflow`。多出来的 `workflow` 权限用来让 GitHub 上的一次性 Windows 机器跑破坏性测试，公开仓库免费。
-3. `gh repo clone Waitforw1nd/codamend`，在这个目录里打开 Claude Code，选择信任该目录。
-4. 依次输入：
-   - `/effort ultracode`：允许它自己安排大规模工作流，同时运行的子代理也不再受默认数量限制。
-   - `/config workflowSizeGuideline=unrestricted`：取消“每个工作流 10 个代理以内”的默认建议。
-5. 权限模式用默认的自动模式（auto），每个操作由分类器审查，不会让几十个子代理轮流弹窗问你。原生 Windows 没有沙盒，不要用跳过全部权限检查的模式。
-6. 把下面分隔线之后的内容整段发给它，或者只发这一句：
+下面的命令都在 PowerShell 里运行，不用管理员身份，整段复制进去就行。
 
-   > ultracode：读 docs/windows-prompt.md，按分隔线之后的要求开工。
+1. 装工具。本机已经有的不再装，不管当初是怎么装的：
+
+   ```powershell
+   $tools = [ordered]@{ git = 'Git.Git'; gh = 'GitHub.cli'; rustup = 'Rustlang.Rustup'; claude = 'Anthropic.ClaudeCode' }
+   foreach ($t in $tools.Keys) {
+     if (Get-Command $t -ErrorAction SilentlyContinue) { "$t 已经有了" } else { winget install -e --id $tools[$t] }
+   }
+   ```
+
+2. 装微软的 C++ 生成工具，Rust 编译要用，上一步不会顺带装。它有几个 GB，会弹出 Visual Studio 安装程序，点“安装”。装过“使用 C++ 的桌面开发”的跳过这一步。
+
+   ```powershell
+   winget install --id Microsoft.VisualStudio.Community --source winget --force --override "--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.28000 --addProductLang En-us"
+   ```
+
+3. **关掉这个窗口，新开一个 PowerShell**，刚装的命令才找得到。把 Claude Code 更新到最新，旧版没有后面要用的设置；再登录 GitHub，用能推送这个仓库的账号，一路选 HTTPS 和浏览器登录。多出来的 `workflow` 权限用来让 GitHub 上的一次性 Windows 机器跑破坏性测试，公开仓库免费。
+
+   ```powershell
+   claude update
+   gh auth login -h github.com -s workflow
+   ```
+
+4. 取下仓库。中间两行让这个仓库沿用已有提交的署名，免得把这台电脑的 git 里设的真实邮箱写进公开仓库。
+
+   ```powershell
+   gh repo clone Waitforw1nd/codamend
+   cd codamend
+   git config user.name (git log -1 --format=%an)
+   git config user.email (git log -1 --format=%ae)
+   claude
+   ```
+
+5. Claude Code 打开后选择信任该目录，然后一行一行地发给它：
+
+   ```text
+   /effort ultracode
+   /config workflowSizeGuideline=unrestricted
+   ultracode：读 docs/windows-prompt.md，按分隔线之后的要求开工。
+   ```
+
+   第一行允许它自己安排大规模工作流，同时运行的子代理也不再受默认数量限制；第二行取消“每个工作流 10 个代理以内”的默认建议。
+
+权限模式用默认的自动模式（auto），每个操作由分类器审查，不会让几十个子代理轮流弹窗问你。原生 Windows 没有沙盒，不要用跳过全部权限检查的模式。
 
 这样跑会消耗大量额度。中途可以随时用 `/workflows` 查看进度或停止。
 
