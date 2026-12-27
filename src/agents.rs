@@ -523,29 +523,31 @@ fn known_documents_dir() -> Option<PathBuf> {
 fn registry_personal_dir() -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-    const HKEY_CURRENT_USER: isize = -0x7fff_ffffisize; // 0x80000001
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn RegOpenKeyExW(hkey: isize, subkey: *const u16, options: u32, sam: u32, result: *mut isize) -> u32;
+        fn RegOpenKeyExW(hkey: Hkey, sub_key: *const u16, options: u32, sam_desired: u32, phk_result: *mut Hkey)
+        -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
         fn RegQueryValueExW(
-            hkey: isize,
+            hkey: Hkey,
             value_name: *const u16,
-            reserved: *const u32,
-            reg_type: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> u32;
-        fn RegCloseKey(hkey: isize) -> u32;
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
     }
 
     let wide_nul = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain([0]).collect() };
     let subkey = wide_nul(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
     let name = wide_nul("Personal");
-    let mut key: isize = 0;
+    let mut key: Hkey = 0;
     // SAFETY: 只读查询当前用户 `User Shell Folders\Personal`，缓冲区按字节长度读取并在退出前关闭句柄。
     unsafe {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
@@ -553,16 +555,23 @@ fn registry_personal_dir() -> Option<PathBuf> {
         }
         let mut kind: u32 = 0;
         let mut bytes: u32 = 0;
-        let rc = RegQueryValueExW(key, name.as_ptr(), core::ptr::null(), &mut kind, core::ptr::null_mut(), &mut bytes);
+        let rc =
+            RegQueryValueExW(key, name.as_ptr(), core::ptr::null_mut(), &mut kind, core::ptr::null_mut(), &mut bytes);
         if rc != 0 || !matches!(kind, REG_SZ | REG_EXPAND_SZ) || !(2..=65_536).contains(&bytes) {
-            RegCloseKey(key);
+            _ = RegCloseKey(key);
             return None;
         }
         let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         let mut actual = (buf.len() * 2) as u32;
-        let rc =
-            RegQueryValueExW(key, name.as_ptr(), core::ptr::null(), &mut kind, buf.as_mut_ptr().cast(), &mut actual);
-        RegCloseKey(key);
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr().cast(),
+            &mut actual,
+        );
+        _ = RegCloseKey(key);
         if rc != 0 {
             return None;
         }
@@ -1025,26 +1034,26 @@ fn today() -> String {
 fn today() -> String {
     #[repr(C)]
     #[derive(Default)]
-    struct SystemTimeWin {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
+    struct SystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        fn GetLocalTime(system_time: *mut SystemTime);
     }
 
-    let mut st = SystemTimeWin::default();
+    let mut st = SystemTime::default();
     // SAFETY: `st` 为栈上有效 `SYSTEMTIME` 结构体，`GetLocalTime` 无失败路径且完整填充各字段。
     unsafe { GetLocalTime(&mut st) };
-    format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
+    format!("{:04}-{:02}-{:02}", st.w_year, st.w_month, st.w_day)
 }
 
 /// 写进 AI 清单的可执行文件或环境调用路径。
@@ -1529,8 +1538,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_targets_resolve_appdata_documents_onedrive_and_claude_sharing() {
-        // 只读校验 Win32 KnownFolder 接口本身可解析出绝对路径，绝不往真实目录写入任何字节。
+        // 只读校验 Win32 KnownFolder 与注册表回退接口本身可解析出绝对路径，绝不往真实目录写入任何字节。
         assert!(known_documents_dir().is_some_and(|p| p.is_absolute()));
+        assert!(registry_personal_dir().is_none_or(|p| p.is_absolute()));
 
         let sandbox = sys::temp_dir("win-agents");
         let home = sandbox.join("home");
