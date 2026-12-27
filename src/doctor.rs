@@ -15,7 +15,8 @@ use crate::win::{
     registry::{CMD_AUTORUN_SUBKEY, RegHive, RegRoot, RegType, RegValue},
     vars::{
         self, AutoRunInput, CMD_PATH_LIMIT, DEFAULT_PATHEXT, DirInfo, ESSENTIAL_SYSTEM_DIRS, EntryStatus, EnvInput,
-        LEGACY_PATH_LIMIT, LOADER_PATH_LIMIT, MAX_ENV_VAR_LIMIT, REQUIRED_PATHEXT, SETX_LIMIT, Scope, VarsReport,
+        LEGACY_PATH_LIMIT, LOADER_PATH_LIMIT, MAX_ENV_VAR_LIMIT, REQUIRED_PATHEXT, SETX_LIMIT, Scope, VarCode,
+        VarsReport,
     },
 };
 use crate::{
@@ -464,6 +465,26 @@ pub struct WinDiagInput {
     pub ps_profiles: Vec<PathBuf>,
     /// 实际生效 `PATH` 中会被 PowerShell 优先命中的 `.ps1` 包装脚本（同一或更前目录无同名 `.exe`）：`(命令名, 脚本路径)`。
     pub ps1_wrappers: Vec<(String, PathBuf)>,
+    /// 本机固定磁盘的盘符。只读这些盘上的路径，网络盘、可移动盘一律不碰。
+    pub fixed_drives: Vec<char>,
+}
+
+/// 本机固定磁盘的盘符（大写）。
+#[cfg(windows)]
+fn local_fixed_letters() -> Vec<char> {
+    let drives = sys::local_fixed_drives();
+    let letters = drives.iter().filter_map(|d| d.to_str()?.chars().next());
+    letters.filter(char::is_ascii_alphabetic).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// 只读本机固定磁盘上的路径：断开的网络盘、UNC 共享，一次查询就可能卡到 SMB 超时，几十秒。
+#[cfg(windows)]
+fn is_local_fixed(path: &str, fixed: &[char]) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2
+        && b[1] == b':'
+        && b[0].is_ascii_alphabetic()
+        && fixed.iter().any(|d| d.eq_ignore_ascii_case(&char::from(b[0])))
 }
 
 pub fn diagnose(ctx: &Ctx, facts: &Facts) -> Vec<Finding> {
@@ -1042,19 +1063,22 @@ fn collect_win_diag_input(ctx: &Ctx, facts: &Facts) -> Option<WinDiagInput> {
         }
     }
 
+    let fixed_drives = local_fixed_letters();
     let mut dirs = BTreeMap::new();
     let mut store_stubs = (false, false);
     for dir_str in candidate_dirs {
         if !looks_like_win_abs(&dir_str) || vars::contains_percent_var(&dir_str) {
             continue;
         }
-        let (info, stubs) = inspect_win_dir(Path::new(&dir_str), &dir_str, store_python_installed);
-        if stubs.0 {
-            store_stubs.0 = true;
-        }
-        if stubs.1 {
-            store_stubs.1 = true;
-        }
+        // 不在本机固定磁盘上的不去读，标为不可达：修复时保留，也不报成已删除。
+        let info = if is_local_fixed(&dir_str, &fixed_drives) {
+            let (info, stubs) = inspect_win_dir(Path::new(&dir_str), &dir_str, store_python_installed);
+            store_stubs.0 |= stubs.0;
+            store_stubs.1 |= stubs.1;
+            info
+        } else {
+            DirInfo { exists: false, unreachable_drive: true, ..DirInfo::default() }
+        };
         dirs.insert(dir_str, info);
     }
 
@@ -1063,7 +1087,7 @@ fn collect_win_diag_input(ctx: &Ctx, facts: &Facts) -> Option<WinDiagInput> {
         if let Ok(Some(raw)) = crate::win::registry::read_value(&root, hive, CMD_AUTORUN_SUBKEY, "AutoRun")
             && !raw.text.trim().is_empty()
         {
-            let target_exists = check_autorun_target_exists(&raw.text, &merged_vars);
+            let target_exists = check_autorun_target_exists(&raw.text, &merged_vars, &fixed_drives);
             autoruns.push(AutoRunInput { scope, raw, target_exists });
         }
     }
@@ -1075,7 +1099,14 @@ fn collect_win_diag_input(ctx: &Ctx, facts: &Facts) -> Option<WinDiagInput> {
     let ps_profiles = existing_ps5_profiles(&ctx.home, docs_override.as_deref());
     let ps1_wrappers = find_ps1_wrappers_on_path(&preview.effective_dirs);
 
-    Some(WinDiagInput { env: env_input, store_python_stubs: store_stubs, ps_policy, ps_profiles, ps1_wrappers })
+    Some(WinDiagInput {
+        env: env_input,
+        store_python_stubs: store_stubs,
+        ps_policy,
+        ps_profiles,
+        ps1_wrappers,
+        fixed_drives,
+    })
 }
 
 #[cfg(windows)]
@@ -1088,17 +1119,6 @@ fn looks_like_win_abs(path: &str) -> bool {
 
 #[cfg(windows)]
 fn inspect_win_dir(path: &Path, raw: &str, store_python_installed: bool) -> (DirInfo, (bool, bool)) {
-    let is_unc = raw.starts_with(r"\\") || raw.starts_with("//");
-    if is_unc {
-        if !path.is_dir() {
-            return (DirInfo { exists: false, unreachable_drive: true, ..DirInfo::default() }, (false, false));
-        }
-    } else if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
-        let drive_root = format!("{}:\\", raw.as_bytes()[0] as char);
-        if !Path::new(&drive_root).exists() {
-            return (DirInfo { exists: false, unreachable_drive: true, ..DirInfo::default() }, (false, false));
-        }
-    }
     if !path.is_dir() {
         return (DirInfo { exists: false, unreachable_drive: false, ..DirInfo::default() }, (false, false));
     }
@@ -1153,7 +1173,11 @@ fn inspect_win_dir(path: &Path, raw: &str, store_python_installed: bool) -> (Dir
 
 /// 解析 `cmd.exe` `AutoRun` 中引用的脚本或程序是否存在；含未知语法无法判断时返回 `None`。
 #[cfg(windows)]
-pub(crate) fn check_autorun_target_exists(raw: &str, vars_table: &BTreeMap<String, String>) -> Option<bool> {
+pub(crate) fn check_autorun_target_exists(
+    raw: &str,
+    vars_table: &BTreeMap<String, String>,
+    fixed: &[char],
+) -> Option<bool> {
     let expanded = vars::expand_percent(raw, &|name| {
         vars_table.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
     })
@@ -1172,7 +1196,11 @@ pub(crate) fn check_autorun_target_exists(raw: &str, vars_table: &BTreeMap<Strin
     if paths.is_empty() {
         let trimmed = expanded.trim();
         let token = trimmed.split_whitespace().next().unwrap_or_default();
-        if looks_like_win_abs(trimmed) && !vars::contains_percent_var(trimmed) && Path::new(trimmed).exists() {
+        if looks_like_win_abs(trimmed)
+            && !vars::contains_percent_var(trimmed)
+            && is_local_fixed(trimmed, fixed)
+            && Path::new(trimmed).exists()
+        {
             return Some(true);
         }
         if looks_like_win_abs(token) && !vars::contains_percent_var(token) {
@@ -1182,18 +1210,18 @@ pub(crate) fn check_autorun_target_exists(raw: &str, vars_table: &BTreeMap<Strin
     if paths.is_empty() {
         return None;
     }
+    // 网络盘上的看不准，不下结论。
+    let mut checked = false;
     for p in paths {
-        if p.len() >= 2 && p.as_bytes()[1] == b':' {
-            let drive = format!("{}:\\", p.as_bytes()[0] as char);
-            if !Path::new(&drive).exists() {
-                continue;
-            }
+        if !is_local_fixed(&p, fixed) {
+            continue;
         }
+        checked = true;
         if !Path::new(&p).exists() {
             return Some(false);
         }
     }
-    Some(true)
+    checked.then_some(true)
 }
 
 #[cfg(windows)]
@@ -1361,7 +1389,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
             detail.push("注册表值类型为 REG_SZ 时 Windows 不会展开 %SystemRoot%，导致系统目录整批失效".into());
         }
         let advice = "在系统环境变量中把 %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem;%SYSTEMROOT%\\System32\\WindowsPowerShell\\v1.0\\ 补回系统 Path 最前面（若系统 Path 类型为 REG_SZ，需先导出备份再重建为 REG_EXPAND_SZ），切勿使用 setx";
-        r.add("WIN_PATH_NO_SYSTEM32", Level::Critical, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::PathMissingSystem32.as_str(), Level::Critical, title, detail, Fix::Advice(advice.into()));
     }
 
     // 2. WIN_PATH_REG_SZ：Path 类型误写成 REG_SZ（含 % 升级告警，不含 % 作为隐患提示）以及 HKLM Path 误写延迟/用户变量。
@@ -1394,7 +1422,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                     "先导出该注册表项 .reg 备份，再将{}环境变量中的 Path 重建为 REG_EXPAND_SZ 类型并写入原文本（切勿使用 setx 或 .NET SetEnvironmentVariable），重开终端后生效",
                     scope.label()
                 );
-                r.add("WIN_PATH_REG_SZ", level, title, detail, Fix::Advice(advice));
+                r.add(VarCode::PathRegSz.as_str(), level, title, detail, Fix::Advice(advice));
             } else {
                 let title = format!(
                     "{} Path 的注册表类型是 REG_SZ 而非 REG_EXPAND_SZ，日后写入 %变量% 将不会展开",
@@ -1408,7 +1436,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                     "若后续要在{} Path 中引用 %变量%，需先备份注册表并将该 Path 重建为 REG_EXPAND_SZ 类型（切勿使用 setx）",
                     scope.label()
                 );
-                r.add("WIN_PATH_REG_SZ", Level::Info, title, detail, Fix::Advice(advice));
+                r.add(VarCode::PathRegSz.as_str(), Level::Info, title, detail, Fix::Advice(advice));
             }
         }
     }
@@ -1441,7 +1469,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
         let names = late_vars.into_iter().collect::<Vec<_>>().join("、");
         let title = format!("系统 Path 里引用的 {names} 在创建环境块时不会展开，对应目录在终端里无效");
         let advice = "在系统 Path（HKLM）中请将 %ProgramFiles% 等公共位置改写为字面绝对路径（如 C:\\Program Files\\...），将引用 %USERPROFILE%、%LOCALAPPDATA% 等个人目录的条目移到用户 Path（HKCU\\Environment）";
-        r.add("WIN_PATH_REG_SZ", Level::Warning, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::PathRegSz.as_str(), Level::Warning, title, detail, Fix::Advice(advice.into()));
     }
 
     // 3. WIN_PATH_SETX_TRUNCATED 与 WIN_PATH_TOO_LONG：1024 截断与 1024 / 2047 / 8192 / 32600 断崖。
@@ -1461,7 +1489,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                 detail.push(format!("末尾疑似被截断成半截的失效路径：{}", last.raw));
             }
             let advice = "绝不要再用 setx 修改 Path。可从尚未关闭的旧终端或资源管理器进程的 $env:PATH、codamend 扫描出的安装目录及常见默认目录找回丢失条目，在系统“环境变量”面板或以 REG_EXPAND_SZ 补回";
-            r.add("WIN_PATH_SETX_TRUNCATED", level, title, detail, Fix::Advice(advice.into()));
+            r.add(VarCode::PathTruncatedSetx.as_str(), level, title, detail, Fix::Advice(advice.into()));
         }
     }
 
@@ -1476,7 +1504,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                 .into(),
         ];
         let advice = "紧急清理系统和用户 Path 中的重复项与已删除目录，把合并后的 PATH 长度压回安全范围（建议低于 2047 字符），切勿使用 setx";
-        r.add("WIN_PATH_TOO_LONG", Level::Critical, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::PathTooLong.as_str(), Level::Critical, title, detail, Fix::Advice(advice.into()));
     } else if report.effective_path_len > CMD_PATH_LIMIT || max_single > CMD_PATH_LIMIT {
         let shown = report.effective_path_len.max(max_single);
         let title = format!(
@@ -1487,7 +1515,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                 .into(),
         ];
         let advice = "清理系统和用户 Path 中的重复项与已删除目录，将合并展开后的总长度降到 8191 字符以下（建议低于 2047 字符），切勿使用 setx";
-        r.add("WIN_PATH_TOO_LONG", Level::Critical, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::PathTooLong.as_str(), Level::Critical, title, detail, Fix::Advice(advice.into()));
     } else if report.system_path_len > LEGACY_PATH_LIMIT
         || report.user_path_len > LEGACY_PATH_LIMIT
         || report.effective_path_len > LEGACY_PATH_LIMIT
@@ -1505,7 +1533,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                 .into(),
         ];
         let advice = "清理 Path 中的已删除目录与重复条目，把长度压回 2047 字符以内；切勿使用 setx";
-        r.add("WIN_PATH_TOO_LONG", Level::Warning, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::PathTooLong.as_str(), Level::Warning, title, detail, Fix::Advice(advice.into()));
     } else {
         for (scope, len) in [(Scope::System, report.system_path_len), (Scope::User, report.user_path_len)] {
             if len > SETX_LIMIT && !setx_scopes.contains(&scope) {
@@ -1515,7 +1543,7 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
                         .into(),
                 ];
                 let advice = "平时无需改动，但切勿对 Path 运行 setx；清理失效和重复目录可进一步缩短长度";
-                r.add("WIN_PATH_TOO_LONG", Level::Info, title, detail, Fix::Advice(advice.into()));
+                r.add(VarCode::PathTooLong.as_str(), Level::Info, title, detail, Fix::Advice(advice.into()));
             }
         }
     }
@@ -1526,16 +1554,16 @@ fn win_diagnostics(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report)
     // 5. WIN_STORE_STUB：WindowsApps 下的 python.exe / python3.exe 应用商店占位程序。
     check_win_store_stub(ctx, facts, win, &report, r);
 
-    // 6. WIN_ORACLE_JAVAPATH 与 JAVA_HOME_SPLIT / WIN_JAVA_HOME_DEAD。
+    // 6. WIN_ORACLE_JAVAPATH 与 JAVA_HOME_SPLIT / JAVA_HOME_DEAD。
     check_win_java(ctx, facts, win, &report, r);
 
     // 7. WIN_PATHEXT_BROKEN：PATHEXT 缺失核心扩展名或被用户变量覆盖抹掉。
     check_win_pathext(win, &report, r);
 
-    // 8. WIN_GOROOT_DEAD、WIN_PYTHONHOME_SET、WIN_NODE_OPTIONS_SET。
+    // 8. GOROOT_SPLIT、PYTHONHOME、NODE_OPTIONS，代号沿用第 0 步 VarCode 与 Linux 版。
     check_win_runtime_vars(ctx, facts, win, r);
 
-    // 9. WIN_CMD_AUTORUN_BROKEN：HKLM / HKCU Command Processor\AutoRun 指向已删除脚本或强制自动进环境。
+    // 9. WIN_CMD_AUTORUN_DEAD / WIN_CMD_AUTORUN：AutoRun 指向已删除的脚本，或每次都自动进环境。
     check_win_cmd_autorun(win, r);
 
     // 10. WIN_PS_EXECUTION_POLICY 与 WIN_NPM_PS1_BLOCKED：PowerShell 执行策略拦截 $PROFILE 或 npm.ps1。
@@ -1607,7 +1635,7 @@ fn check_win_path_messy(report: &VarsReport, r: &mut Report) {
     }
     let title = format!("Path 中有 {total} 处{}，拖慢查找或引发误命中", parts.join("、"));
     let advice = "在环境变量编辑器中移除确认已卸载的本地目录、重复项、外层双引号和相对路径（未连接的网络盘与看不懂的变量保留不动），切勿用 setx 保存";
-    r.add("WIN_PATH_MESSY", level, title, detail, Fix::Advice(advice.into()));
+    r.add(VarCode::PathMessyEntries.as_str(), level, title, detail, Fix::Advice(advice.into()));
 }
 
 #[cfg(windows)]
@@ -1651,7 +1679,7 @@ fn check_win_store_stub(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &V
         let mut detail = shorten(py_shadows, 6);
         detail.push("WindowsApps 下的 python.exe 是未装商店版时的重定向占位程序（!PythonRedirector）".into());
         r.add(
-            "WIN_STORE_STUB",
+            VarCode::WindowsAppsStub.as_str(),
             Level::Warning,
             "输入 python 会弹出应用商店或报错：WindowsApps 占位程序排在了真 Python 前面".into(),
             detail,
@@ -1674,7 +1702,7 @@ fn check_win_store_stub(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &V
             detail.push(format!("本机其实已装有 {}，只是还没有加入 Path", on_disk.join("、")));
         }
         r.add(
-            "WIN_STORE_STUB",
+            VarCode::WindowsAppsStub.as_str(),
             Level::Warning,
             "输入 python 会弹出应用商店或报错：当前 PATH 里命中的是 WindowsApps 占位程序".into(),
             detail,
@@ -1687,7 +1715,7 @@ fn check_win_store_stub(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &V
                 .into(),
         ];
         r.add(
-            "WIN_STORE_STUB",
+            VarCode::WindowsAppsStub.as_str(),
             Level::Warning,
             "输入 python3 会弹出应用商店或报错：官方 Python 无 python3.exe，落到了 WindowsApps 占位程序".into(),
             detail,
@@ -1777,7 +1805,7 @@ fn dir_is_known_missing(win: &WinDiagInput, path_str: &str) -> bool {
     if let Some((_, d)) = win.env.dirs.iter().find(|(k, _)| vars::normalize_win_path(k) == norm) {
         return !d.exists && !d.unreachable_drive;
     }
-    !Path::new(path_str).is_dir()
+    is_local_fixed(path_str, &win.fixed_drives) && !Path::new(path_str).is_dir()
 }
 
 #[cfg(windows)]
@@ -1819,10 +1847,10 @@ fn check_win_java(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &VarsRep
         } else {
             "在系统环境变量 Path 中把目标 JDK 的 bin 目录移到 Common Files\\Oracle\\Java\\javapath 前面（或移除 javapath 条目），并让 JAVA_HOME 指向同一份 JDK 根目录"
         };
-        r.add("WIN_ORACLE_JAVAPATH", Level::Warning, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::OracleJavapath.as_str(), Level::Warning, title, detail, Fix::Advice(advice.into()));
     }
 
-    // 2. JAVA_HOME 检查：WIN_JAVA_HOME_DEAD 与 JAVA_HOME_SPLIT。
+    // 2. JAVA_HOME 检查：JAVA_HOME_DEAD 与 JAVA_HOME_SPLIT，代号与 Linux 版相同。
     let reg_java = resolve_win_var(win, "JAVA_HOME");
     let probe_java = facts.probes.ok.first().and_then(|p| get_env_ci(&p.env, "JAVA_HOME")).map(str::to_owned);
     let Some((scope_label, raw_text, raw_kind, expanded)) = reg_java
@@ -1839,22 +1867,20 @@ fn check_win_java(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &VarsRep
     let is_quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
     let unquoted = trim_quotes(trimmed).trim();
     let norm = vars::normalize_win_path(unquoted);
-    if dir_is_known_unreachable(win, &norm) {
+    let wrong_type = raw_kind == Some(RegType::Sz) && vars::contains_percent_var(&raw_text);
+    // 类型不对、带引号的，不用读盘就能断定；其余只读本机固定磁盘上的。
+    let checkable = !wrong_type && !is_quoted;
+    let local = is_local_fixed(unquoted, &win.fixed_drives) && !dir_is_known_unreachable(win, &norm);
+    if checkable && !local {
         return;
     }
-    let wrong_type = raw_kind == Some(RegType::Sz) && vars::contains_percent_var(&raw_text);
-    let points_to_bin = norm.ends_with(r"\bin")
-        && !Path::new(unquoted).join("bin").join("java.exe").is_file()
-        && (Path::new(unquoted).join("java.exe").is_file() || !Path::new(unquoted).join("bin").is_dir());
-    let dir_missing = !wrong_type && !points_to_bin && dir_is_known_missing(win, unquoted);
     let java_exe = Path::new(unquoted).join("bin").join("java.exe");
-    // 若目录来自纯内存单测快照（`win.env.dirs` 显式标 `exists: true`），即使磁盘无实体文件也视为目录有效。
-    let in_mock_ok = win
-        .env
-        .dirs
-        .iter()
-        .any(|(k, d)| vars::normalize_win_path(k) == norm && d.exists && !Path::new(unquoted).is_dir());
-    let missing_java_exe = !wrong_type && !points_to_bin && !dir_missing && !in_mock_ok && !java_exe.is_file();
+    let points_to_bin = checkable
+        && norm.ends_with(r"\bin")
+        && !java_exe.is_file()
+        && (Path::new(unquoted).join("java.exe").is_file() || !Path::new(unquoted).join("bin").is_dir());
+    let dir_missing = checkable && !points_to_bin && dir_is_known_missing(win, unquoted);
+    let missing_java_exe = checkable && !points_to_bin && !dir_missing && !java_exe.is_file();
 
     if wrong_type || is_quoted || points_to_bin || dir_missing || missing_java_exe {
         let title = if wrong_type {
@@ -1873,7 +1899,7 @@ fn check_win_java(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &VarsRep
                 .into(),
         ];
         let advice = "在环境变量中把 JAVA_HOME 设为真实存在的 JDK 根目录（去掉外层双引号和末尾的 \\bin，切勿用 setx）；若暂时不用可在当前 PowerShell 先运行 $env:JAVA_HOME = $null";
-        r.add("WIN_JAVA_HOME_DEAD", Level::Critical, title, detail, Fix::Advice(advice.into()));
+        r.add(VarCode::JavaHomeDead.as_str(), Level::Critical, title, detail, Fix::Advice(advice.into()));
         return;
     }
 
@@ -1916,25 +1942,30 @@ fn check_win_java(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, report: &VarsRep
 
 #[cfg(windows)]
 fn check_win_pathext(win: &WinDiagInput, report: &VarsReport, r: &mut Report) {
-    let usr_ext = get_reg_ci(&win.env.user, "PATHEXT").map(|(_, v)| v);
-    let sys_ext = get_reg_ci(&win.env.system, "PATHEXT").map(|(_, v)| v);
-    let pathext_src = usr_ext.map(|v| (Scope::User, v)).or_else(|| sys_ext.map(|v| (Scope::System, v)));
-
-    if let Some((scope, val)) = pathext_src {
+    // 按展开后的实际生效值判断：用户在 HKCU 用 REG_EXPAND_SZ 写 `%PATHEXT%;.PY` 展开后包含完整系统后缀，是合法写法；
+    // 若误写成 REG_SZ `%PATHEXT%;.PY` 或直接写 `.PY`，展开后缺少核心后缀，才报损坏。
+    if let Some((scope, raw, expanded)) = resolve_win_var(win, "PATHEXT") {
         let exts: Vec<String> =
-            val.text.split(';').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect();
+            expanded.split(';').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect();
         let missing: Vec<&str> =
             REQUIRED_PATHEXT.iter().copied().filter(|req| !exts.iter().any(|e| e == req)).collect();
         if !missing.is_empty() {
-            let title = if scope == Scope::User {
+            let wrong_reg_type = raw.kind == RegType::Sz && vars::contains_percent_var(&raw.text);
+            let title = if wrong_reg_type {
                 format!(
-                    "不带扩展名的命令（如 node、npm）找不到：用户环境变量设置了 PATHEXT，直接覆盖系统默认值并丢失 {}",
+                    "不带扩展名的命令（如 node、npm）找不到：{} PATHEXT 类型是 REG_SZ，里面的 {} 未展开",
+                    scope.label(),
+                    raw.text
+                )
+            } else if scope == Scope::User {
+                format!(
+                    "不带扩展名的命令（如 node、npm）找不到：用户环境变量里的 PATHEXT 直接覆盖了系统默认值并丢失 {}",
                     missing.join("、")
                 )
             } else {
                 format!("不带扩展名的命令无法直接运行：系统 PATHEXT 缺少 {}", missing.join("、"))
             };
-            let current = if val.text.trim().is_empty() { "（空字符串）" } else { val.text.as_str() };
+            let current = if expanded.trim().is_empty() { "（空字符串）" } else { expanded.as_str() };
             let mut detail = vec![format!("当前生效值：{current}")];
             if scope == Scope::User {
                 detail.push(
@@ -1948,16 +1979,16 @@ fn check_win_pathext(win: &WinDiagInput, report: &VarsReport, r: &mut Report) {
             }
             let advice = if scope == Scope::User {
                 format!(
-                    "在用户环境变量（HKCU\\Environment）中删除自定义 PATHEXT 以恢复使用系统默认值，或将其补全为 {DEFAULT_PATHEXT};<你的扩展名>"
+                    "在用户环境变量（HKCU\\Environment）中删除自定义 PATHEXT 以恢复使用系统默认值，或改用 REG_EXPAND_SZ 写成 %PATHEXT%;<你的扩展名>（默认值：{DEFAULT_PATHEXT}）"
                 )
             } else {
                 format!("在系统环境变量中将 PATHEXT 恢复为默认值 {DEFAULT_PATHEXT}")
             };
-            r.add("WIN_PATHEXT_BROKEN", Level::Critical, title, detail, Fix::Advice(advice));
+            r.add(VarCode::PathextBroken.as_str(), Level::Critical, title, detail, Fix::Advice(advice));
         }
-    } else if !win.env.system.is_empty() && report.issues.iter().any(|i| i.code == vars::VarCode::PathextBroken) {
+    } else if !win.env.system.is_empty() && report.issues.iter().any(|i| i.code == VarCode::PathextBroken) {
         r.add(
-            "WIN_PATHEXT_BROKEN",
+            VarCode::PathextBroken.as_str(),
             Level::Critical,
             "系统与用户环境变量均缺少 PATHEXT，不带后缀的命令在 PowerShell 中无法运行".into(),
             Vec::new(),
@@ -1970,7 +2001,7 @@ fn check_win_pathext(win: &WinDiagInput, report: &VarsReport, r: &mut Report) {
 fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut Report) {
     let probe_env = facts.probes.ok.first().map(|p| &p.env);
 
-    // 1. WIN_GOROOT_DEAD：不存在、带双引号、误指 \bin、REG_SZ 未展开，或与实际运行的 go 版本不匹配。
+    // 1. GOROOT_SPLIT：不存在、带双引号、误指 \bin、REG_SZ 未展开，或与实际运行的 go 不是同一份。代号与 Linux 版相同。
     let reg_go = resolve_win_var(win, "GOROOT");
     let goroot_src = reg_go.map(|(s, raw, exp)| (s.label(), raw.text, Some(raw.kind), exp)).or_else(|| {
         probe_env.and_then(|e| get_env_ci(e, "GOROOT")).map(|v| ("终端", v.to_owned(), None, v.to_owned()))
@@ -1981,12 +2012,15 @@ fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut 
             let is_quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
             let unquoted = trim_quotes(trimmed).trim();
             let norm = vars::normalize_win_path(unquoted);
-            if !dir_is_known_unreachable(win, &norm) {
-                let wrong_type = raw_kind == Some(RegType::Sz) && vars::contains_percent_var(&raw_text);
-                let points_to_bin = norm.ends_with(r"\bin")
+            let wrong_type = raw_kind == Some(RegType::Sz) && vars::contains_percent_var(&raw_text);
+            let checkable = !wrong_type && !is_quoted;
+            let local = is_local_fixed(unquoted, &win.fixed_drives) && !dir_is_known_unreachable(win, &norm);
+            if !checkable || local {
+                let points_to_bin = checkable
+                    && norm.ends_with(r"\bin")
                     && !Path::new(unquoted).join("bin").join("go.exe").is_file()
                     && (Path::new(unquoted).join("go.exe").is_file() || !Path::new(unquoted).join("src").is_dir());
-                let dir_missing = !wrong_type && !points_to_bin && dir_is_known_missing(win, unquoted);
+                let dir_missing = checkable && !points_to_bin && dir_is_known_missing(win, unquoted);
 
                 let go_advice = Fix::Advice(
                     "在系统或用户环境变量中直接删除 GOROOT（现代 Go 自带编译期路径，完全不需要设置此变量）；当前 PowerShell 窗口可先运行 $env:GOROOT = $null 立即恢复"
@@ -2023,7 +2057,7 @@ fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut 
                         )
                     };
                     r.add(
-                        "WIN_GOROOT_DEAD",
+                        VarCode::GorootDead.as_str(),
                         Level::Critical,
                         title,
                         vec![detail_line.into(), "现代 Go 已内嵌自身位置，无需设置 GOROOT".into()],
@@ -2039,13 +2073,13 @@ fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut 
                         format!("PATH 实际命中的 go 位于 {}", ctx.show(&used_root)),
                         "GOROOT 与运行的 go.exe 不一致时会报 compile: version does not match go tool version".into(),
                     ];
-                    r.add("WIN_GOROOT_DEAD", Level::Warning, title, detail, go_advice);
+                    r.add(VarCode::GorootDead.as_str(), Level::Warning, title, detail, go_advice);
                 }
             }
         }
     }
 
-    // 2. WIN_PYTHONHOME_SET：全局设置 PYTHONHOME 导致其他 Python 退出码 1 `No module named 'encodings'`。
+    // 2. PYTHONHOME：全局设置后其他 Python 运行代码就以退出码 1 报 `No module named 'encodings'`。
     let pyhome_src = resolve_win_var(win, "PYTHONHOME")
         .map(|(s, raw, _)| (s.label(), raw.text))
         .or_else(|| probe_env.and_then(|e| get_env_ci(e, "PYTHONHOME")).map(|v| ("终端", v.to_owned())));
@@ -2060,18 +2094,18 @@ fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut 
                     .into(),
             ];
             let advice = "在系统或用户环境变量中删除 PYTHONHOME（Python 会自动按可执行文件位置定位标准库）；当前 PowerShell 窗口可先运行 $env:PYTHONHOME = $null";
-            r.add("WIN_PYTHONHOME_SET", Level::Critical, title, detail, Fix::Advice(advice.into()));
+            r.add(VarCode::PythonHomeSet.as_str(), Level::Critical, title, detail, Fix::Advice(advice.into()));
         }
     }
 
-    // 3. WIN_NODE_OPTIONS_SET：全局 NODE_OPTIONS 含非法/禁入/版本绑定参数导致 node/npm/npx 以退出码 9 崩溃。
+    // 3. NODE_OPTIONS：全局设置了非法、禁入或绑定版本的参数，node、npm、npx 以退出码 9 退出。
     let node_opts_src = resolve_win_var(win, "NODE_OPTIONS")
         .map(|(s, raw, _)| (s.label(), raw.text))
         .or_else(|| probe_env.and_then(|e| get_env_ci(e, "NODE_OPTIONS")).map(|v| ("终端", v.to_owned())));
     if let Some((scope_label, val)) = node_opts_src {
         let trimmed = val.trim();
         if !trimmed.is_empty()
-            && let Some((level, why)) = classify_node_options(trimmed, facts)
+            && let Some((level, why)) = classify_node_options(trimmed, facts, &win.fixed_drives)
         {
             let title = if level == Level::Critical {
                 format!("node、npm、npx 一运行就以退出码 9 崩溃：{scope_label}全局设置了 NODE_OPTIONS={trimmed}")
@@ -2079,13 +2113,13 @@ fn check_win_runtime_vars(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: &mut 
                 format!("{scope_label}全局设置了 NODE_OPTIONS={trimmed}，换用其他 Node 版本时极易以退出码 9 崩溃")
             };
             let advice = "从系统或用户环境变量中删除全局 NODE_OPTIONS，只在确实需要它的单个项目脚本中局部设置；当前 PowerShell 窗口可先运行 $env:NODE_OPTIONS = $null";
-            r.add("WIN_NODE_OPTIONS_SET", level, title, vec![why], Fix::Advice(advice.into()));
+            r.add(VarCode::NodeOptionsSet.as_str(), level, title, vec![why], Fix::Advice(advice.into()));
         }
     }
 }
 
 #[cfg(windows)]
-fn classify_node_options(text: &str, facts: &Facts) -> Option<(Level, String)> {
+fn classify_node_options(text: &str, facts: &Facts, fixed: &[char]) -> Option<(Level, String)> {
     // 奇数个未转义双引号：Node 解析 NODE_OPTIONS 直接退出码 9。
     let unescaped_quotes = text
         .as_bytes()
@@ -2144,6 +2178,7 @@ fn classify_node_options(text: &str, facts: &Facts) -> Option<(Level, String)> {
         };
         if let Some(target) = arg
             && looks_like_win_abs(target)
+            && is_local_fixed(target, fixed)
             && !Path::new(target).exists()
         {
             return Some((
@@ -2174,11 +2209,8 @@ fn classify_node_options(text: &str, facts: &Facts) -> Option<(Level, String)> {
                 .into(),
         ));
     }
-    // 其他未知以 `--` 开头的非标准或拼写错误开关也提示用户核查。
-    Some((
-        Level::Info,
-        "全局 NODE_OPTIONS 会注入本机所有 Node 版本与工具链，若换用的版本不支持其中开关将以退出码 9 失败".into(),
-    ))
+    // `--max-old-space-size` 这类无害开关不必打扰用户。
+    None
 }
 
 #[cfg(windows)]
@@ -2205,7 +2237,7 @@ fn check_win_cmd_autorun(win: &WinDiagInput, r: &mut Report) {
             let advice = format!(
                 r"先导出 {hive}\Software\Microsoft\Command Processor 备份，再删除或修正其中失效的 AutoRun 键值（临时跳过可运行 cmd /d）"
             );
-            r.add("WIN_CMD_AUTORUN_BROKEN", Level::Warning, title, detail, Fix::Advice(advice));
+            r.add(VarCode::CmdAutorunBroken.as_str(), Level::Warning, title, detail, Fix::Advice(advice));
         } else {
             let activates_env = text.to_ascii_lowercase().contains("conda")
                 || text.to_ascii_lowercase().contains("activate")
@@ -2223,7 +2255,8 @@ fn check_win_cmd_autorun(win: &WinDiagInput, r: &mut Report) {
             let advice = format!(
                 r"若不想每次启动 cmd 都自动运行该钩子，可先备份注册表后清理 {hive}\Software\Microsoft\Command Processor\AutoRun（单次跳过可用 cmd /d）"
             );
-            r.add("WIN_CMD_AUTORUN_BROKEN", level, title, detail, Fix::Advice(advice));
+            // 没坏，只是每次都会运行：单独一个代号，失效的才是 WIN_CMD_AUTORUN_DEAD。
+            r.add("WIN_CMD_AUTORUN", level, title, detail, Fix::Advice(advice));
         }
     }
 }
@@ -2256,7 +2289,7 @@ fn check_win_powershell_policy(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: 
                 .into(),
         );
         let advice = if locked_by_gpo {
-            "当前执行策略由系统组策略（Group Policy）锁定，Set-ExecutionPolicy -Scope CurrentUser 无法覆盖；可单次运行 powershell -ExecutionPolicy Bypass，或直接把需要的工具目录配进用户环境变量 Path".into()
+            "当前执行策略由组策略锁定，是管理员定的，不要设法绕过；把需要的工具目录加进用户环境变量 Path，就不必依赖 $PROFILE".into()
         } else {
             "若确认本机 $PROFILE 脚本安全，可在 PowerShell 中为当前用户放开本地脚本执行：Set-ExecutionPolicy -Scope CurrentUser RemoteSigned（无需管理员权限）".into()
         };
@@ -2287,7 +2320,7 @@ fn check_win_powershell_policy(ctx: &Ctx, facts: &Facts, win: &WinDiagInput, r: 
 /// 当无法读取注册表时的兜底环境变量检查（仅依赖 `facts`）。
 #[cfg(windows)]
 fn win_fallback_variables(ctx: &Ctx, facts: &Facts, r: &mut Report) {
-    let empty = WinDiagInput::default();
+    let empty = WinDiagInput { fixed_drives: local_fixed_letters(), ..WinDiagInput::default() };
     check_win_java(ctx, facts, &empty, &vars::analyze(&empty.env), r);
     check_win_runtime_vars(ctx, facts, &empty, r);
     check_win_powershell_policy(ctx, facts, &empty, r);
@@ -2839,6 +2872,13 @@ mod win_tests {
         ])
     }
 
+    /// 测试只读临时目录所在的盘和 C 盘。
+    fn test_fixed() -> Vec<char> {
+        let temp = std::env::temp_dir();
+        let first = temp.to_str().and_then(|s| s.chars().next()).map(|c| c.to_ascii_uppercase());
+        ['C'].into_iter().chain(first).collect()
+    }
+
     const STD_SYS_PATH: &str =
         r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\";
 
@@ -2919,6 +2959,7 @@ mod win_tests {
                 dirs: dirs.clone(),
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let findings_a = diagnose_with_win(&ctx, &facts, Some(&win_a));
@@ -2941,6 +2982,7 @@ mod win_tests {
                 dirs,
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let findings_b = diagnose_with_win(&ctx, &facts, Some(&win_b));
@@ -2972,6 +3014,7 @@ mod win_tests {
                 dirs: dirs.clone(),
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_1024 = diagnose_with_win(&ctx, &facts, Some(&win_1024));
@@ -2988,6 +3031,7 @@ mod win_tests {
                 dirs: dirs.clone(),
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_2200 = diagnose_with_win(&ctx, &facts, Some(&win_2200));
@@ -3010,6 +3054,7 @@ mod win_tests {
                 dirs: dirs.clone(),
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_8200 = diagnose_with_win(&ctx, &facts, Some(&win_8200));
@@ -3036,6 +3081,7 @@ mod win_tests {
                 dirs,
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_32700 = diagnose_with_win(&ctx, &facts, Some(&win_32700));
@@ -3077,6 +3123,7 @@ mod win_tests {
                 autoruns: Vec::new(),
             },
             store_python_stubs: (true, true),
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_shadow = diagnose_with_win(&ctx, &empty_facts(), Some(&win_shadow));
@@ -3095,6 +3142,7 @@ mod win_tests {
                 autoruns: Vec::new(),
             },
             store_python_stubs: (true, true),
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_py3 = diagnose_with_win(&ctx, &empty_facts(), Some(&win_py3));
@@ -3154,6 +3202,7 @@ mod win_tests {
                 dirs,
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
 
@@ -3176,13 +3225,18 @@ mod win_tests {
         fs::write(&live_hook, "@echo off\r\n").unwrap();
         let vars_map = BTreeMap::from([("TEST_HOME".to_owned(), home.display().to_string())]);
         assert_eq!(
-            check_autorun_target_exists(r#"if exist "%TEST_HOME%\hook.bat" call "%TEST_HOME%\hook.bat""#, &vars_map),
+            check_autorun_target_exists(
+                r#"if exist "%TEST_HOME%\hook.bat" call "%TEST_HOME%\hook.bat""#,
+                &vars_map,
+                &test_fixed()
+            ),
             Some(true)
         );
         assert_eq!(
             check_autorun_target_exists(
                 r#"if exist "%TEST_HOME%\gone_conda_hook.bat" call "%TEST_HOME%\gone_conda_hook.bat""#,
-                &vars_map
+                &vars_map,
+                &test_fixed()
             ),
             Some(false)
         );
@@ -3237,12 +3291,14 @@ mod win_tests {
             ps_policy: Some(("Restricted".into(), "系统默认")),
             ps_profiles: existing_ps5_profiles(&home, None),
             ps1_wrappers: wrappers,
+            fixed_drives: test_fixed(),
         };
 
         let findings = diagnose_with_win(&ctx, &empty_facts(), Some(&win));
         assert_step1_fix_redlines(&findings);
         let codes: BTreeSet<&str> = findings.iter().map(|f| f.code.as_str()).collect();
-        assert!(codes.contains("WIN_CMD_AUTORUN_BROKEN"), "{codes:?}");
+        assert!(codes.contains("WIN_CMD_AUTORUN_DEAD"), "{codes:?}");
+        assert!(!codes.contains("WIN_CMD_AUTORUN"), "失效的 AutoRun 不应再报成正常钩子：{codes:?}");
         assert!(codes.contains("WIN_PS_EXECUTION_POLICY"), "{codes:?}");
         assert!(codes.contains("WIN_NPM_PS1_BLOCKED"), "{codes:?}");
         assert!(codes.contains("WIN_PATHEXT_BROKEN"), "{codes:?}");
@@ -3283,6 +3339,7 @@ mod win_tests {
                 dirs: dirs.clone(),
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let findings = diagnose_with_win(&ctx, &empty_facts(), Some(&win));
@@ -3291,19 +3348,19 @@ mod win_tests {
             findings.iter().find(|f| f.code == code).unwrap_or_else(|| panic!("缺少 {code}: {findings:?}"))
         };
 
-        let goroot = find("WIN_GOROOT_DEAD");
+        let goroot = find("GOROOT_SPLIT");
         assert_eq!(goroot.level, Level::Critical);
         assert!(goroot.title.contains("退出码 2"));
 
-        let jhome = find("WIN_JAVA_HOME_DEAD");
+        let jhome = find("JAVA_HOME_DEAD");
         assert_eq!(jhome.level, Level::Critical);
         assert!(jhome.title.contains("双引号"));
 
-        let pyhome = find("WIN_PYTHONHOME_SET");
+        let pyhome = find("PYTHONHOME");
         assert_eq!(pyhome.level, Level::Critical);
         assert!(pyhome.title.contains("encodings"));
 
-        let nopts = find("WIN_NODE_OPTIONS_SET");
+        let nopts = find("NODE_OPTIONS");
         assert_eq!(nopts.level, Level::Critical);
         assert!(nopts.title.contains("退出码 9"));
 
@@ -3321,13 +3378,91 @@ mod win_tests {
                 dirs,
                 autoruns: Vec::new(),
             },
+            fixed_drives: test_fixed(),
             ..WinDiagInput::default()
         };
         let out_bin = diagnose_with_win(&ctx, &empty_facts(), Some(&win_bin));
         assert_step1_fix_redlines(&out_bin);
-        let jbin =
-            out_bin.iter().find(|f| f.code == "WIN_JAVA_HOME_DEAD").expect("误指 bin 子目录应报 WIN_JAVA_HOME_DEAD");
+        let jbin = out_bin.iter().find(|f| f.code == "JAVA_HOME_DEAD").expect("误指 bin 子目录应报 JAVA_HOME_DEAD");
         assert!(jbin.title.contains("bin 子目录"), "{}", jbin.title);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn codes_follow_the_shared_interface_and_advice_never_bypasses_policy() {
+        let home = sys::temp_dir("doc-codes");
+        let ctx = Ctx::at(&home);
+        let hook = home.join("vsdev.bat");
+        fs::write(&hook, "@echo off\r\n").unwrap();
+        let node_dir = home.join("nodejs");
+        fs::create_dir_all(&node_dir).unwrap();
+        fs::write(node_dir.join("npm.cmd"), "@echo off\r\n").unwrap();
+        fs::write(node_dir.join("npm.ps1"), "Write-Host npm\r\n").unwrap();
+        let win = WinDiagInput {
+            env: EnvInput {
+                system: BTreeMap::from([
+                    ("Path".into(), RegValue::expand_sz(STD_SYS_PATH)),
+                    ("PATHEXT".into(), RegValue::sz(DEFAULT_PATHEXT)),
+                ]),
+                // 无害的开关不报；合法的 REG_EXPAND_SZ `%PATHEXT%;.PY` 展开后包含完整系统后缀，也不误报。
+                user: BTreeMap::from([
+                    ("NODE_OPTIONS".into(), RegValue::sz("--max-old-space-size=4096")),
+                    ("PATHEXT".into(), RegValue::expand_sz("%PATHEXT%;.PY")),
+                ]),
+                builtin: builtin(),
+                dirs: base_dirs(),
+                autoruns: vec![AutoRunInput {
+                    scope: Scope::System,
+                    raw: RegValue::sz(format!(r#"call "{}""#, hook.display())),
+                    target_exists: check_autorun_target_exists(
+                        &format!(r#"call "{}""#, hook.display()),
+                        &BTreeMap::new(),
+                        &test_fixed(),
+                    ),
+                }],
+            },
+            ps_policy: Some(("Restricted".into(), "MachinePolicy")),
+            ps1_wrappers: find_ps1_wrappers_on_path(&[node_dir.display().to_string()]),
+            fixed_drives: test_fixed(),
+            ..WinDiagInput::default()
+        };
+        let findings = diagnose_with_win(&ctx, &empty_facts(), Some(&win));
+        assert_step1_fix_redlines(&findings);
+        let codes: BTreeSet<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("WIN_CMD_AUTORUN") && !codes.contains("WIN_CMD_AUTORUN_DEAD"), "{codes:?}");
+        assert!(!codes.contains("NODE_OPTIONS"), "无害的 NODE_OPTIONS 不应报：{codes:?}");
+        assert!(
+            !codes.contains("WIN_PATHEXT_BROKEN"),
+            "合法的 REG_EXPAND_SZ %PATHEXT%;.PY 展开后齐全，不应误报：{codes:?}"
+        );
+        let blocked = findings.iter().find(|f| f.code == "WIN_NPM_PS1_BLOCKED").expect("应检出 npm.ps1 被拦");
+        let Fix::Advice(advice) = &blocked.fix else { panic!("必须是 Fix::Advice") };
+        assert!(!advice.to_ascii_lowercase().contains("bypass"), "组策略锁定时不能教人绕过：{advice}");
+        assert!(findings.iter().all(|f| match &f.fix {
+            Fix::Advice(a) | Fix::Command(a) => !a.to_ascii_lowercase().contains("executionpolicy bypass"),
+            Fix::Rescue => true,
+        }));
+
+        // 修复建议里给出的代号与第 0 步接口一致，清单（agents.rs）才认得出来。
+        for code in [
+            VarCode::GorootDead,
+            VarCode::JavaHomeDead,
+            VarCode::PythonHomeSet,
+            VarCode::NodeOptionsSet,
+            VarCode::CmdAutorunBroken,
+        ] {
+            assert!(
+                ["GOROOT_SPLIT", "JAVA_HOME_DEAD", "PYTHONHOME", "NODE_OPTIONS", "WIN_CMD_AUTORUN_DEAD"]
+                    .contains(&code.as_str())
+            );
+        }
+
+        // 网络盘、UNC、可移动盘上的路径不去读。
+        let fixed = ['C'];
+        assert!(is_local_fixed(r"C:\Tools", &fixed) && is_local_fixed(r"c:\tools", &fixed));
+        assert!(!is_local_fixed(r"Z:\TeamShare\bin", &fixed));
+        assert!(!is_local_fixed(r"\\server\share\bin", &fixed));
+        assert_eq!(check_autorun_target_exists(r#"call "\\server\share\hook.bat""#, &BTreeMap::new(), &fixed), None);
         let _ = fs::remove_dir_all(home);
     }
 
