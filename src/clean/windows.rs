@@ -430,6 +430,46 @@ fn recorded_module(root: &Path, rel: &Path) -> bool {
         && sys::read_text(&hash).is_some_and(|text| text.trim().starts_with("h1:") && text.trim().len() == 47)
 }
 
+// Go 的 sumdb/tile 用高度、层号、三位一组的编号和可选宽度定位文件。
+// 只认规范写法，避免把任意数字文件名当成下载缓存。
+fn tile<'a>(mut path: impl Iterator<Item = &'a str>) -> bool {
+    fn number(s: &str) -> Option<u64> {
+        let n = s.parse::<u64>().ok()?;
+        (s == n.to_string() && n <= i64::MAX as u64).then_some(n)
+    }
+    let Some(height @ 1..=30) = path.next().and_then(number) else { return false };
+    if !path.next().is_some_and(|level| level == "data" || number(level).is_some()) {
+        return false;
+    }
+    let mut index = 0u64;
+    while let Some(part) = path.next() {
+        let digits = part.strip_prefix('x').or_else(|| part.strip_suffix(".p")).unwrap_or(part);
+        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Some(next) = digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| index.checked_mul(1000)?.checked_add(n))
+            .filter(|n| *n <= i64::MAX as u64)
+        else {
+            return false;
+        };
+        index = next;
+        if part.starts_with('x') {
+            if index == 0 {
+                return false;
+            }
+            continue;
+        }
+        if part.ends_with(".p") && !path.next().and_then(number).is_some_and(|w| w > 0 && w < 1 << height) {
+            return false;
+        }
+        return path.next().is_none();
+    }
+    false
+}
+
 fn cache_file(source: &Path, rel: &Path, name: &str) -> bool {
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     let bucket = rel.iter().filter_map(|s| s.to_str()).find(|s| !leftover(s)).unwrap_or_default();
@@ -459,11 +499,7 @@ fn cache_file(source: &Path, rel: &Path, name: &str) -> bool {
             if rest.peek() == Some(&"sumdb") {
                 return match rest.nth(2) {
                     Some("lookup") => go_module(name),
-                    Some("tile") => rest.chain([name]).all(|s| {
-                        let part = s.strip_prefix('x').unwrap_or(s);
-                        let part = part.strip_suffix(".p").unwrap_or(part);
-                        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
-                    }),
+                    Some("tile") => tile(rest.chain([name])),
                     _ => false,
                 };
             }
@@ -637,6 +673,16 @@ mod tests {
         assert!(used.blocks_dir(&ctx.home).unwrap().contains("旧终端"));
         assert!(running(std::env::current_exe().unwrap().parent().unwrap()).is_some());
         fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn go_tiles_require_the_full_coordinate() {
+        for good in ["8/0/x001/002", "8/data/000", "8/1/x001/x000/001.p/255"] {
+            assert!(tile(good.split('/')), "{good}");
+        }
+        for bad in ["2026", "8/0/002/1", "8/0/x000/001", "0/0/001", "31/1/001", "8/0/002.p/256", "8/0/002.p", "8/1/2"] {
+            assert!(!tile(bad.split('/')), "{bad}");
+        }
     }
 
     #[test]
