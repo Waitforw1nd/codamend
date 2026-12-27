@@ -637,10 +637,8 @@ fn is_system(dir: &Path) -> bool {
         } else {
             return false;
         };
-        ["/windows", "/program files", "/program files (x86)", "/programdata"].iter().any(|sys_prefix| {
-            after == *sys_prefix
-                || (after.starts_with(sys_prefix) && after.as_bytes().get(sys_prefix.len()) == Some(&b'/'))
-        })
+        let first_seg = after.trim_start_matches('/').split('/').next().unwrap_or_default();
+        matches!(first_seg, "windows" | "programdata" | "program files") || first_seg.starts_with("program files (")
     }
 }
 
@@ -668,21 +666,35 @@ fn is_project(dir: &Path, home: &Path) -> bool {
             .windows(2)
             .any(|w| w[0].as_os_str().eq_ignore_ascii_case("pkg") && w[1].as_os_str().eq_ignore_ascii_case("mod"));
         let norm = norm_win_key(dir);
-        let is_win_temp = ["/appdata/local/temp/", "/windows/temp/", "/downloads/", "/下载/"]
-            .iter()
-            .any(|m| format!("{norm}/").contains(m));
+        let slashed = format!("{norm}/");
+        let is_win_temp =
+            ["/appdata/local/temp/", "/windows/temp/", "/downloads/", "/下载/"].iter().any(|m| slashed.contains(m));
+        let is_non_project_tree = [
+            "/resources/app/",
+            "/resources/default_app/",
+            "/npm-cache/",
+            "/_npx/",
+            "/codex-runtimes/",
+            "/codex-runtime/",
+            "/dsh-runtimes/",
+            "/language-servers/",
+            "/sandbox_runtime/",
+        ]
+        .iter()
+        .any(|m| slashed.contains(m));
         let in_appdata = {
             let appdata = format!("{}/appdata/", norm_win_key(home));
-            format!("{norm}/").starts_with(&appdata)
+            slashed.starts_with(&appdata)
         };
-        let mine = !is_other_windows_user_dir(&norm, home) && query_uid_of(dir) == Some(query_euid());
         !cached
             && !is_system(dir)
             && !in_appdata
+            && !is_non_project_tree
             && !owner::is_hidden(dir)
             && !owner::is_temp(dir)
             && !is_win_temp
-            && mine
+            && !is_other_windows_user_dir(&norm, home)
+            && query_uid_of(dir) == Some(query_euid())
     }
 }
 
@@ -1090,12 +1102,13 @@ fn resolve_windows_apps_alias(path: &Path) -> WinAppsResolution {
 fn is_excluded_win_shim(exe: &Path) -> bool {
     let norm = norm_win_key(exe);
     // 1. Oracle Java 的 Common Files\Oracle\Java\javapath* 与 java8path*（含解开 Junction 后的 javapath_target_*），
-    //    以及 CPython 标准库自带的虚拟环境启动器模板 Lib\venv\scripts\nt\python.exe（缺少 pyvenv.cfg 无法直接运行）
+    //    CPython 标准库自带的虚拟环境启动器模板 Lib\venv\scripts\nt\python.exe（缺少 pyvenv.cfg 无法直接运行），
+    //    以及任意临时/构建目录下 Bun 生成的 bun-node-* 转发跳板
     if norm.contains("/lib/venv/scripts/")
         || norm.contains("/common files/oracle/java/")
         || exe.components().any(|c| {
             let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-            s.starts_with("javapath") || s.starts_with("java8path")
+            s.starts_with("javapath") || s.starts_with("java8path") || s.starts_with("bun-node-")
         })
     {
         return true;
@@ -3407,6 +3420,56 @@ mod tests {
             assert!(scan.installs.iter().any(|i| i.runtime == Runtime::Go && same_path_ci(&i.root, &reg_go)));
 
             fs::remove_dir_all(sandbox_dir).unwrap();
+        }
+
+        #[test]
+        fn windows_filters_bun_node_anywhere_and_excludes_app_resources_or_npx_projects() {
+            let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let sandbox = sys::real_path(&sys::temp_dir("win-scan-noise"));
+            let home = sandbox.join("Users/Alice");
+            let work = sandbox.join("work");
+            fs::create_dir_all(&home).unwrap();
+
+            // 1. 非 %TEMP% 下的项目构建临时目录 `.build\tmp\bun-node-*`（即使直接把该目录加入 path_dirs）也必须被跳过，绝不作为 Node 登记
+            let bun_shim_dir = work.join("coda/.build/tmp/bun-node-34cbb9a40");
+            fs::create_dir_all(&bun_shim_dir).unwrap();
+            let fake_node_pe =
+                build_mock_pe(Some((26, 3, 0, 0)), Some("26.3.0"), None, b"nodejs.org/download/release/v26.3.0/");
+            fs::write(bun_shim_dir.join("node.exe"), &fake_node_pe).unwrap();
+            assert!(walk::win_should_skip(&work.join("coda/.build/tmp"), OsStr::new("bun-node-34cbb9a40")));
+            assert!(walk::win_should_skip(&work.join("DevCaches/Local/npm-cache"), OsStr::new("_npx")));
+
+            // 2. Program Files (x64)、Electron resources\app / default_app、npm-cache\_npx、codex-runtimes\language-servers 均不算用户项目；
+            //    当前工作目录（真实存在的非临时用户项目目录）只读判定应为 true。
+            let real_home = sys::home_dir().map(|h| sys::real_path(&h)).unwrap_or_else(|| home.clone());
+            let cwd = sys::real_path(&std::env::current_dir().unwrap());
+            assert!(is_project(&cwd, &real_home), "真实工作区目录应判为用户项目: {}", cwd.display());
+            for bad in [
+                PathBuf::from(r"D:\Program Files (x64)\Devin\resources\app"),
+                cwd.join(r"resources\app"),
+                cwd.join(r"app\resources\default_app"),
+                cwd.join(r"DevCaches\Local\npm-cache\_npx\a1b2c3d4"),
+                cwd.join(r"harness\codex\codex-runtimes\language-servers\ts"),
+            ] {
+                assert!(!is_project(&bad, &real_home), "非用户项目目录不应通过 is_project: {}", bad.display());
+            }
+
+            let ctx = Ctx::at(&home);
+            let test_reg =
+                crate::win::registry::RegRoot::redirected("Software\\codamend-test\\scan_noise_empty").unwrap();
+            let scan = run_with_reg_root(
+                &ctx,
+                &Options { roots: vec![work.clone()], path_dirs: vec![bun_shim_dir], ..Default::default() },
+                Some(&test_reg),
+            );
+
+            assert!(
+                !scan.installs.iter().any(|i| norm_win_key(&i.root).contains("bun-node-")),
+                "任意目录下的 bun-node-* 跳板都不应作为运行时登记: {:?}",
+                scan.installs.iter().map(|i| &i.root).collect::<Vec<_>>()
+            );
+
+            fs::remove_dir_all(sandbox).unwrap();
         }
     }
 }

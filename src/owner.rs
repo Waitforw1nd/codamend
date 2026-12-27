@@ -1144,8 +1144,40 @@ const BUNDLED: &[&str] = &[
 ];
 
 #[cfg(windows)]
-const WIN_BUNDLED: &[&str] =
-    &["/android/android studio/", "/microsoft visual studio/", "/adobe/", "/amazon/awscliv2/", "/pymanager/"];
+const WIN_BUNDLED: &[&str] = &[
+    "/android/android studio/",
+    "/microsoft visual studio/",
+    "/visualstudio/",
+    "/common7/ide/",
+    "/adobe/",
+    "/amazon/awscliv2/",
+    "/pymanager/",
+    "/mysql/mysql workbench",
+    "/mysql/mysql shell",
+    "/pgadmin ",
+    "/pgadmin4/",
+    "/formatfactory/",
+    "/wegameapps/",
+    "/toolchains/llvm/prebuilt/",
+    "/dependencies/node/",
+    "/dependencies/python/",
+    "/resources/cua_node/",
+    "/resources/runtimes/",
+    "/resources/runtime/",
+    "/resources/app/",
+    "/resources/default_app/",
+    "/resources/helpers/",
+    "/sandbox_runtime/bases/",
+    "/codex-runtime/",
+    "/codex-runtimes/",
+    "/dsh-runtimes/",
+    "/user data/",
+];
+
+#[cfg(windows)]
+fn is_win_bundled_path(lower: &str) -> bool {
+    WIN_BUNDLED.iter().any(|m| lower.contains(m)) || (lower.contains("/blender-") && lower.ends_with("/python/"))
+}
 
 /// 应用私有运行时的惯用位置：Omnibus 的 embedded、jpackage 的 lib/runtime。
 const PRIVATE: &[&str] = &["/runtimes/", "/lib/runtime/", "/embedded/"];
@@ -1362,9 +1394,8 @@ fn path_within_ci(child: &Path, base: &Path) -> bool {
     let c_trim = c_norm.trim_end_matches('/');
     let b_trim = b_norm.trim_end_matches('/');
     !b_trim.is_empty()
-        && c_trim.len() >= b_trim.len()
-        && c_trim[..b_trim.len()].eq_ignore_ascii_case(b_trim)
-        && (c_trim.len() == b_trim.len() || c_trim.as_bytes()[b_trim.len()] == b'/')
+        && c_trim.get(..b_trim.len()).is_some_and(|s| s.eq_ignore_ascii_case(b_trim))
+        && (c_trim.len() == b_trim.len() || c_trim.as_bytes().get(b_trim.len()) == Some(&b'/'))
 }
 
 #[cfg(windows)]
@@ -2139,13 +2170,67 @@ fn win_in_app_dir(path: &Path, dir: &Path) -> bool {
     true
 }
 
-fn find_matching_installer<'a>(installers: &'a [InstallerEntry], norm_root: &str) -> Option<&'a InstallerEntry> {
+fn find_matching_installer<'a>(
+    installers: &'a [InstallerEntry],
+    rt: Runtime,
+    norm_root: &str,
+) -> Option<&'a InstallerEntry> {
     let target = norm_root.trim_end_matches('/');
     installers.iter().find(|e| {
         let loc = e.install_location.display().to_string().replace('\\', "/");
         let loc_trim = loc.trim_end_matches('/');
-        !loc_trim.is_empty() && loc_trim.eq_ignore_ascii_case(target)
+        !loc_trim.is_empty() && loc_trim.eq_ignore_ascii_case(target) && installer_matches_runtime(e, rt)
     })
+}
+
+fn installer_matches_runtime(entry: &InstallerEntry, rt: Runtime) -> bool {
+    match &entry.managed_by {
+        Some(WindowsPackageSource::PythonManager { .. }) => return rt == Runtime::Python,
+        Some(
+            WindowsPackageSource::Winget { .. }
+            | WindowsPackageSource::Scoop { .. }
+            | WindowsPackageSource::Chocolatey { .. }
+            | WindowsPackageSource::MicrosoftStore { .. },
+        ) => {}
+        None | Some(WindowsPackageSource::OfficialInstaller) => {}
+    }
+    let raw = if entry.display_name.trim().is_empty() { &entry.key_name } else { &entry.display_name };
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return !matches!(entry.managed_by, None | Some(WindowsPackageSource::OfficialInstaller));
+    }
+    // 宿主桌面软件（如 MySQL Workbench、pgAdmin、Blender、LibreOffice、FormatFactory）的 MSI 绝不能当成运行时自己的官方安装包。
+    const HOST_APPS: &[&str] =
+        &["mysql", "workbench", "pgadmin", "blender", "libreoffice", "formatfactory", "gimp", "qgis", "visual studio"];
+    if HOST_APPS.iter().any(|app| low.contains(app)) {
+        return false;
+    }
+    match rt {
+        Runtime::Node => low.contains("node") || low.contains("io.js"),
+        Runtime::Python => {
+            low.contains("python") || low.contains("pypy") || low.contains("conda") || low.contains("miniforge")
+        }
+        Runtime::Java => [
+            "java",
+            "jdk",
+            "jre",
+            "temurin",
+            "openjdk",
+            "corretto",
+            "zulu",
+            "graal",
+            "liberica",
+            "sapmachine",
+            "semeru",
+            "dragonwell",
+        ]
+        .iter()
+        .any(|k| low.contains(k)),
+        Runtime::Go => {
+            low.contains("golang")
+                || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "go" || tok.starts_with("go1"))
+        }
+    }
 }
 
 pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Owner {
@@ -2202,7 +2287,7 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
     //   （例如 `pymanager` 的 `"<pymanager.exe>" uninstall --yes --by-id "<id>"` 比目录名猜测更准）。
     if !active_installers.is_empty()
         && not_stray
-        && let Some(entry) = find_matching_installer(active_installers, &norm)
+        && let Some(entry) = find_matching_installer(active_installers, rt, &norm)
         && matches!(
             entry.managed_by,
             Some(
@@ -2245,27 +2330,31 @@ pub fn classify(rt: Runtime, version: &Version, root: &Path, place: Place) -> Ow
         }
     }
 
-    // 7. Windows 官方 `.msi` / WiX Burn `.exe` 安装包（不在仓库内部）。
-    if !active_installers.is_empty()
-        && not_stray
-        && let Some(entry) = find_matching_installer(active_installers, &norm)
-    {
-        let (kind, name) = entry.owner_kind_and_name();
-        return Owner { kind, name: name.into(), remove: entry.uninstaller_command() };
-    }
-
-    // 8. IDE 或应用内嵌的私有运行时。
+    // 7. IDE 或第三方宿主软件内嵌的私有运行时（优先于官方 MSI 安装包，防止把宿主软件自身的 MSI 当作运行时安装包）。
     let is_bundled =
         BUNDLED.iter().any(|m| path.contains(m) || (cfg!(windows) && lower.contains(&m.to_ascii_lowercase()))) || {
             #[cfg(windows)]
             {
-                WIN_BUNDLED.iter().any(|m| lower.contains(m))
+                is_win_bundled_path(&lower)
             }
             #[cfg(not(windows))]
             {
                 false
             }
         };
+    if !on_path && is_bundled {
+        return own(OwnerKind::Bundled, "应用自带");
+    }
+
+    // 8. Windows 官方 `.msi` / WiX Burn `.exe` 安装包（不在仓库内部）。
+    if !active_installers.is_empty()
+        && not_stray
+        && let Some(entry) = find_matching_installer(active_installers, rt, &norm)
+    {
+        let (kind, name) = entry.owner_kind_and_name();
+        return Owner { kind, name: name.into(), remove: entry.uninstaller_command() };
+    }
+
     if is_bundled {
         return own(OwnerKind::Bundled, "应用自带");
     }
@@ -5487,6 +5576,78 @@ mod tests {
         assert!(!in_app_data(Path::new(r"E:\1234567890123456789\学习\proj\.venv"), &apps_27));
 
         win_test_helpers::cleanup_test_tree(&test_home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_embedded_third_party_runtimes_are_bundled_and_never_hijack_host_app_msi() {
+        use Runtime::*;
+        let home = Path::new(r"C:\Users\Administrator");
+        let managed = Path::new(r"C:\Users\Administrator\.codamend\installs");
+
+        // 宿主软件 MySQL Workbench 8.0 在 Uninstall 注册表中有自己的 MSI 记录，但内嵌的 python.exe 必须归为“应用自带”且无卸载命令！
+        let installers = [InstallerEntry {
+            install_location: PathBuf::from(r"C:\Program Files\MySQL\MySQL Workbench 8.0"),
+            display_name: "MySQL Workbench 8.0 CE".into(),
+            display_version: Some("8.0.40".into()),
+            publisher: Some("Oracle Corporation".into()),
+            key_name: "{5DB37C50-C843-42EC-B379-755B6B436E1D}".into(),
+            uninstall_string: Some("MsiExec.exe /I{5DB37C50-C843-42EC-B379-755B6B436E1D}".into()),
+            is_msi: true,
+            is_machine_wide: true,
+            managed_by: Some(WindowsPackageSource::OfficialInstaller),
+        }];
+
+        let check = |rt: Runtime, ver: &str, raw_root: &str| -> Owner {
+            let v = Version::parse(rt, ver).unwrap();
+            let place = Place { managed, home, on_path: false, grounds: &[], installers: &installers };
+            classify(rt, &v, Path::new(raw_root), place)
+        };
+
+        let wb = check(Python, "3.12.2", r"C:\Program Files\MySQL\MySQL Workbench 8.0");
+        assert_eq!(wb.kind, OwnerKind::Bundled, "MySQL Workbench 内嵌 Python 绝不能归为官方安装包: {wb:?}");
+        assert_eq!(wb.remove, None, "绝不能给出卸载宿主软件 MySQL Workbench 的 msiexec 命令");
+
+        let bundled_cases = [
+            (Python, "3.12.2", r"C:\Program Files\MySQL\MySQL Shell 8.0\lib\Python3.12"),
+            (Python, "3.11.4", r"D:\PostgreSQL\12\pgAdmin 4\python"),
+            (Python, "3.7.4", r"D:\Program Files (x64)\FormatFactory\FFModules\python"),
+            (Node, "18.15.0", r"D:\vsstudio\MSBuild\Microsoft\VisualStudio\NodeJs"),
+            (Python, "3.11.3", r"D:\vsstudio\Common7\IDE\CommonExtensions\Microsoft\VC\SecurityIssueAnalysis\python"),
+            (Python, "3.11.11", r"E:\tools\blender-4.5.3-windows-x64\4.5\python"),
+            (Python, "3.11.13", r"E:\WeGameApps\英雄联盟（含经典模式）\Cross\coach\agent\lol_ai_coach\Python311"),
+            (
+                Python,
+                "3.10.3",
+                r"D:\Android\android-sdk\ndk\26.3.11579264\toolchains\llvm\prebuilt\windows-x86_64\python3",
+            ),
+            (Node, "24.24.0", r"E:\harness\codex\codex-runtimes\codex-primary-runtime\dependencies\node"),
+            (Python, "3.12.16", r"E:\harness\codex\codex-runtimes\codex-primary-runtime\dependencies\python"),
+            (Node, "24.22.1", r"E:\harness\codex\app\app\resources\cua_node"),
+            (Node, "24.21.0", r"E:\harness\dsh\resources\runtime\primary-runtime\dependencies\node"),
+            (Node, "24.21.0", r"D:\DeepSeekHarness\data\dsh-runtimes\dsh-primary-runtime\dependencies\node"),
+            (Node, "22.23.2", r"C:\Users\Administrator\AppData\Local\Doubao\User Data\sandbox_runtime\bases\c98c\node"),
+            (
+                Python,
+                "3.14.6",
+                r"C:\Users\Administrator\AppData\Local\Quark\User Data\quark-agent\resources\runtimes\python\3.14.6",
+            ),
+            (
+                Node,
+                "20.18.0",
+                r"C:\Users\Administrator\AppData\Roaming\zcbrowser\agent\codex-runtime\bin\codex-resources\node",
+            ),
+        ];
+        for (rt, ver, raw) in bundled_cases {
+            let o = check(rt, ver, raw);
+            assert_eq!(o.kind, OwnerKind::Bundled, "宿主软件内嵌运行时必须归为应用自带: {raw} -> {o:?}");
+            assert!(!o.adoptable(), "{raw} 不应可被推荐 adopt");
+        }
+
+        // 用户自己解压放在 D:\tool\node 的真独立 Node 必须保持 OwnerKind::Standalone（可推荐 adopt）
+        let real_standalone = check(Node, "24.21.0", r"D:\tool\node");
+        assert_eq!(real_standalone.kind, OwnerKind::Standalone);
+        assert!(real_standalone.adoptable());
     }
 
     #[cfg(unix)]

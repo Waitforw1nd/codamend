@@ -262,6 +262,8 @@ pub const WIN_SKIP_NAMES: &[&str] = &[
     ".svn",
     "lost+found",
     "_cacache",
+    "_npx",
+    "npm-cache",
     "overlay2",
     "io.containerd.snapshotter.v1.overlayfs",
     "fnm_multishells",
@@ -307,6 +309,7 @@ const WIN_SKIP_SUFFIXES: &[&[&str]] = &[
     &[".m2", "repository"],
     &[".gradle", "caches"],
     &[".bun", "install", "cache"],
+    &["Lib", "venv", "scripts"],
     &["chocolatey", "lib-bad"],
     &["chocolatey", "lib-bkp"],
 ];
@@ -315,6 +318,9 @@ const WIN_SKIP_SUFFIXES: &[&[&str]] = &[
 #[cfg(windows)]
 pub fn win_should_skip(dir: &Path, name: &OsStr) -> bool {
     if WIN_SKIP_NAMES.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+        return true;
+    }
+    if name.to_str().is_some_and(|s| s.to_ascii_lowercase().starts_with("bun-node-")) {
         return true;
     }
     WIN_SKIP_SUFFIXES.iter().any(|parts| ends_with_components_ci(dir, name, parts))

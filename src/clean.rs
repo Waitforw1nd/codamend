@@ -52,8 +52,8 @@ pub struct Used {
 }
 
 impl Used {
-    /// 默认版本、各个入口实际运行到的、旧管理器设为默认的、虚拟环境依赖的，以及被别处写死了路径的。
-    pub fn gather(ctx: &Ctx, facts: &Facts) -> Self {
+    /// 默认版本、各个入口实际运行到的、旧管理器设为默认的、虚拟环境依赖的（不含全盘文本引用，供只读快速查缓存占用）。
+    pub fn quick(ctx: &Ctx, facts: &Facts) -> Self {
         let mut by: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
         let mut note = |exe: PathBuf, who: String| {
             let list = by.entry(exe).or_default();
@@ -65,7 +65,6 @@ impl Used {
         for (probe, hits) in facts.probes.ok.iter().zip(&facts.hits) {
             hits.values().filter_map(|h| h.exe.clone()).for_each(|exe| note(exe, probe.label()));
         }
-        // 接管之后，旧管理器的默认版本暂时用不上；可一旦撤销，就又要靠它。
         let usable: Vec<&Install> = facts.scan.installs.iter().filter(|i| i.eligible()).collect();
         let env = |name: &str| facts.main().env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         let homes: BTreeSet<PathBuf> =
@@ -78,6 +77,18 @@ impl Used {
         for v in &facts.scan.venvs {
             venv::base(v).into_iter().for_each(|exe| note(exe, format!("虚拟环境 {}", ctx.show(v))));
         }
+        Self { by, before: ctx.state.before.clone(), blind: facts.probes.blind.clone() }
+    }
+
+    /// 默认版本、各个入口实际运行到的、旧管理器设为默认的、虚拟环境依赖的，以及被别处写死了路径的。
+    pub fn gather(ctx: &Ctx, facts: &Facts) -> Self {
+        let mut base = Self::quick(ctx, facts);
+        let mut note = |exe: PathBuf, who: String| {
+            let list = base.by.entry(exe).or_default();
+            if !list.contains(&who) {
+                list.push(who);
+            }
+        };
         let refs = Refs::gather(ctx, &facts.scan.links, &facts.scan.projects, &facts.bins);
         for i in &facts.scan.installs {
             // 链接也可能指向配置仓库里的一个文件，路径写在那里面。
@@ -87,7 +98,7 @@ impl Used {
                 .into_iter()
                 .for_each(|who| note(i.exe.clone(), format!("{}（{}）", ctx.show(who), kind(who))));
         }
-        Self { by, before: ctx.state.before.clone(), blind: facts.probes.blind.clone() }
+        base
     }
 
     /// 都有谁在用。
@@ -432,6 +443,7 @@ enum Purge {
 }
 
 /// (相对家目录的路径, 用途, 怎么清)。
+#[cfg(unix)]
 const CACHES: &[(&str, &str, Purge)] = &[
     (".npm/_cacache", "npm 下载缓存", Purge::Remove),
     (".cache/pip", "pip 下载缓存", Purge::Remove),
@@ -458,6 +470,7 @@ const CACHES: &[(&str, &str, Purge)] = &[
 /// 清理一块缓存的命令，照抄就能用；不能放心照抄的，返回该怎么办。
 ///
 /// `call` 告诉我们一个工具现在怎么运行，`link` 是这个目录本身是个链接：删掉链接腾不出地方。
+#[cfg(unix)]
 fn purge(
     dir: &str,
     how: &Purge,
@@ -495,12 +508,20 @@ pub struct Cache {
 }
 
 /// 清理这个目录的命令。
+#[cfg(unix)]
 pub fn command(ctx: &Ctx, dir: &Path, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let (place, _, how) = CACHES.iter().find(|(place, ..)| ctx.home.join(place) == dir)?;
     purge(place, how, dir.is_symlink(), env, call).ok()
 }
 
+/// Windows 第一步严格只读，不开放网页/命令行一键删除缓存。
+#[cfg(windows)]
+pub fn command(_ctx: &Ctx, _dir: &Path, _env: &Vars, _call: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    None
+}
+
 /// 家目录里的大块缓存。`env` 是用户终端里的环境变量。
+#[cfg(unix)]
 pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> Vec<Cache> {
     let cache = |(place, name, how): &(&str, &str, Purge)| {
         let dir = ctx.home.join(place);
@@ -519,6 +540,185 @@ pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<
     let mut out: Vec<Cache> = CACHES.iter().filter_map(cache).filter(|c| c.size > 50 << 20).collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.size));
     out
+}
+
+#[cfg(windows)]
+fn win_env_ci<'a>(env: &'a Vars, want: &str) -> Option<&'a str> {
+    env.iter().find(|(k, v)| k.eq_ignore_ascii_case(want) && !v.trim().is_empty()).map(|(_, v)| v.trim())
+}
+
+/// Windows 只读扫描常见包管理器与构建缓存体积（按 `sys::real_path` 去重，第一步保持 `safe: false` 不开放删除动作）。
+#[cfg(windows)]
+pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> Vec<Cache> {
+    let env_ci = |want: &str| win_env_ci(env, want);
+    let local_app = env_ci("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| ctx.home.join(r"AppData\Local"));
+    let roaming_app = env_ci("APPDATA").map(PathBuf::from).unwrap_or_else(|| ctx.home.join(r"AppData\Roaming"));
+
+    let mut spots: Vec<(PathBuf, &'static str, Purge)> = Vec::new();
+    let local_items: &[(&str, &'static str, Purge)] = &[
+        ("npm-cache", "npm 下载缓存", Purge::Remove),
+        (r"pip\Cache", "pip 下载缓存", Purge::Remove),
+        (r"uv\cache", "uv 缓存", Purge::Tool("uv cache prune", "UV_CACHE_DIR")),
+        (r"Yarn\Cache", "Yarn 缓存", Purge::Remove),
+        (r"Yarn\Berry\cache", "Yarn Berry 缓存", Purge::Remove),
+        (r"node-gyp\Cache", "node-gyp 头文件", Purge::Remove),
+        ("go-build", "Go 编译缓存", Purge::Remove),
+        (r"pnpm\store", "pnpm 仓库", Purge::Linked("pnpm store prune")),
+        (r"conda\conda\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"miniforge3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"miniconda3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"anaconda3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"pypoetry\Cache\cache", "Poetry 下载缓存", Purge::Remove),
+        (r"pypoetry\Cache\artifacts", "Poetry 构建缓存", Purge::Remove),
+    ];
+    for (rel, name, how) in local_items {
+        spots.push((local_app.join(rel), name, how.clone_purge()));
+    }
+
+    for drive in sys::local_fixed_drives() {
+        spots.push((drive.join(".pnpm-store"), "pnpm 仓库", Purge::Linked("pnpm store prune")));
+    }
+
+    let home_items: &[(&str, &'static str, Purge)] = &[
+        (r".bun\install\cache", "Bun 下载缓存", Purge::Remove),
+        (r"go\pkg\mod", "Go 模块缓存", Purge::Unlock),
+        (r".gradle\caches", "Gradle 缓存", Purge::Remove),
+        (r".m2\repository", "Maven 本地仓库", Purge::Ask("其中自己 mvn install 的包无法重新下载，只删确定不要的")),
+        (r".conda\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"miniforge3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"miniconda3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"anaconda3\pkgs", "conda 包缓存", Purge::Linked("conda clean --all --yes")),
+        (r"scoop\cache", "Scoop 下载缓存", Purge::Remove),
+    ];
+    for (rel, name, how) in home_items {
+        spots.push((ctx.home.join(rel), name, how.clone_purge()));
+    }
+
+    // 环境变量与配置文件迁移过的缓存位置（如 `%GOPATH%\pkg\mod`、`%AppData%\go\env`、`.npmrc` 的 `cache=`）。
+    if let Some(gomod) = env_ci("GOMODCACHE").and_then(sys::noted_path) {
+        spots.push((gomod, "Go 模块缓存", Purge::Unlock));
+    }
+    if let Some(gopath) = env_ci("GOPATH") {
+        for gp in sys::path_dirs(gopath) {
+            spots.push((gp.join(r"pkg\mod"), "Go 模块缓存", Purge::Unlock));
+        }
+    }
+    if let Some(go_env_text) = sys::read_text(&roaming_app.join(r"go\env")) {
+        for line in go_env_text.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("GOMODCACHE=").and_then(|v| sys::noted_path(v.trim_matches('"'))) {
+                spots.push((val, "Go 模块缓存", Purge::Unlock));
+            } else if let Some(val) = trimmed.strip_prefix("GOPATH=") {
+                for gp in sys::path_dirs(val.trim_matches('"')) {
+                    spots.push((gp.join(r"pkg\mod"), "Go 模块缓存", Purge::Unlock));
+                }
+            } else if let Some(val) =
+                trimmed.strip_prefix("GOCACHE=").and_then(|v| sys::noted_path(v.trim_matches('"')))
+            {
+                spots.push((val, "Go 编译缓存", Purge::Remove));
+            }
+        }
+    }
+    if let Some(gocache) = env_ci("GOCACHE").and_then(sys::noted_path) {
+        spots.push((gocache, "Go 编译缓存", Purge::Remove));
+    }
+    if let Some(uv_cache) = env_ci("UV_CACHE_DIR").and_then(sys::noted_path) {
+        spots.push((uv_cache, "uv 缓存", Purge::Tool("uv cache prune", "UV_CACHE_DIR")));
+    }
+    if let Some(pip_cache) = env_ci("PIP_CACHE_DIR").and_then(sys::noted_path) {
+        spots.push((pip_cache, "pip 下载缓存", Purge::Remove));
+    }
+    if let Some(npm_cache) = env_ci("npm_config_cache").and_then(sys::noted_path) {
+        spots.push((npm_cache, "npm 下载缓存", Purge::Remove));
+    }
+    if let Some(npmrc) = sys::read_text(&ctx.home.join(".npmrc")) {
+        for line in npmrc.lines() {
+            if let Some(val) =
+                line.trim().strip_prefix("cache=").and_then(|v| sys::noted_path(v.trim().trim_matches('"')))
+            {
+                spots.push((val, "npm 下载缓存", Purge::Remove));
+            }
+        }
+    }
+
+    let norm_key = |p: &Path| p.display().to_string().replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase();
+    let starts_with_ci = |child: &Path, base: &Path| {
+        let ck = norm_key(child);
+        let bk = norm_key(base);
+        !bk.is_empty() && (ck == bk || (ck.starts_with(&bk) && ck.as_bytes().get(bk.len()) == Some(&b'\\')))
+    };
+
+    let mut seen_real = BTreeSet::new();
+    let mut out = Vec::new();
+    for (dir, name, how) in spots {
+        if !dir.exists() {
+            continue;
+        }
+        let real = sys::real_path(&dir);
+        if !real.is_dir() || !seen_real.insert(norm_key(&real)) {
+            continue;
+        }
+        let size = pkgs::weigh(&real).own;
+        if size <= 50 << 20 {
+            continue;
+        }
+        let user = used.by.iter().find(|(exe, _)| starts_with_ci(exe, &dir) || starts_with_ci(exe, &real));
+        let is_link = sys::is_junction(&dir) || fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink());
+        let fix = match user {
+            Some((_, who)) => format!("先别清空：{} 正在用里面的程序", who.join("、")),
+            None => win_purge_hint(&dir, &how, is_link, env, call),
+        };
+        out.push(Cache { dir, name: name.into(), fix, safe: false, size });
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.size));
+    out
+}
+
+#[cfg(windows)]
+impl Purge {
+    fn clone_purge(&self) -> Self {
+        match *self {
+            Purge::Remove => Purge::Remove,
+            Purge::Unlock => Purge::Unlock,
+            Purge::Tool(a, b) => Purge::Tool(a, b),
+            Purge::Linked(a) => Purge::Linked(a),
+            Purge::Ask(a) => Purge::Ask(a),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_purge_hint(dir: &Path, how: &Purge, is_link: bool, env: &Vars, call: &dyn Fn(&str) -> Option<String>) -> String {
+    let abs = dir.display().to_string().replace('/', r"\");
+    let verbatim = if abs.starts_with(r"\\?\") { abs.clone() } else { format!(r"\\?\{abs}") };
+    let esc = verbatim.replace('\'', "''");
+    let remove = if is_link {
+        format!(
+            "if (Test-Path -LiteralPath '{esc}') {{ Get-ChildItem -LiteralPath '{esc}' -Force | Remove-Item -Recurse -Force }}"
+        )
+    } else {
+        format!("if (Test-Path -LiteralPath '{esc}') {{ Remove-Item -LiteralPath '{esc}' -Recurse -Force }}")
+    };
+    let by = |cmd: &str| {
+        let (tool, rest) = cmd.split_once(' ')?;
+        Some(format!("{} {rest}", call(tool)?))
+    };
+    match how {
+        Purge::Remove | Purge::Unlock => remove,
+        Purge::Tool(cmd, moved) => by(cmd).filter(|_| win_env_ci(env, moved).is_none()).unwrap_or(remove),
+        Purge::Linked(cmd) => match by(cmd) {
+            Some(spelled) if cmd.starts_with("pnpm ") && abs.as_bytes().get(1) == Some(&b':') => {
+                let drive_root = &abs[..3];
+                format!("Set-Location -LiteralPath '{drive_root}'; if ($?) {{ {spelled} }}")
+            }
+            Some(spelled) => spelled,
+            None => {
+                let tool = cmd.split(' ').next().unwrap_or_default();
+                format!("找不到 {tool} 了。已经装好的包可能还链接着这里的文件，先确认没有人在用")
+            }
+        },
+        Purge::Ask(why) => (*why).to_owned(),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -674,5 +874,61 @@ mod tests {
         let lone = Install { root: dir.join("home"), exe: dir.join("home/bin/node"), ..whole };
         assert!(!lone.exclusive());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn windows_caches_scans_localappdata_home_and_gopath_readonly_with_real_path_dedup() {
+        let sandbox = sys::real_path(&sys::temp_dir("win-caches"));
+        let home = sandbox.join("Users/Alice");
+        let local_app = home.join("AppData/Local");
+        let ext_gopath = sandbox.join("D_gopath");
+
+        let npm_cache = local_app.join("npm-cache");
+        let uv_cache = local_app.join("uv/cache");
+        let go_mod = ext_gopath.join("pkg/mod");
+        for d in [&npm_cache, &uv_cache, &go_mod] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // 写入 >50 MiB 真实字节使体积超过 `caches` 的 50 MiB 展示阈值
+        let blob = vec![0xABu8; 53 << 20];
+        fs::write(npm_cache.join("pack.bin"), &blob).unwrap();
+        fs::write(uv_cache.join("wheel.bin"), &blob).unwrap();
+        fs::write(go_mod.join("cache.bin"), &blob).unwrap();
+
+        // `%UserProfile%\go` 作为指向 `D_gopath` 的目录联接，验证 `real_path` 去重不会把同一块 Go 模块缓存算两遍
+        sys::create_junction(&ext_gopath, &home.join("go")).unwrap();
+
+        let active_toolchain = go_mod.join(r"golang.org\toolchain@v0.0.1-go1.27.3.windows-amd64\bin\go.exe");
+        let mut used = Used::default();
+        used.by.insert(active_toolchain, vec!["新开终端".into()]);
+
+        let mut env = Vars::new();
+        env.insert("LOCALAPPDATA".into(), local_app.display().to_string());
+        env.insert("USERPROFILE".into(), home.display().to_string());
+        env.insert("GOPATH".into(), ext_gopath.display().to_string());
+
+        let ctx = Ctx::at(&home);
+        let found = caches(&ctx, &used, &env, &|cmd| (cmd == "uv").then(|| "uv".into()));
+
+        let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"npm 下载缓存"), "应扫出 LocalAppData\\npm-cache: {names:?}");
+        assert!(names.contains(&"uv 缓存"), "应扫出 LocalAppData\\uv\\cache: {names:?}");
+        assert_eq!(
+            found.iter().filter(|c| c.name == "Go 模块缓存").count(),
+            1,
+            "联接与 GOPATH 指向同一真实目录时必须按 real_path 去重: {names:?}"
+        );
+        // 第一步严格只读，`safe` 均为 false；且正在被使用的 Go 模块缓存提示“先别清空”
+        assert!(found.iter().all(|c| !c.safe), "Windows 第一步只读版本不应将缓存标为可一键删除");
+        let go_item = found.iter().find(|c| c.name == "Go 模块缓存").unwrap();
+        assert!(go_item.fix.contains("先别清空"), "活跃工具链所在的 Go 模块缓存必须受保护: {}", go_item.fix);
+
+        let _ = fs::remove_dir(home.join("go"));
+        fs::remove_dir_all(sandbox).unwrap();
     }
 }

@@ -1423,6 +1423,11 @@ fn look(ctx: &mut Ctx) -> Result<(Facts, Overview)> {
     let (facts, mut o) = overview::gather(ctx, full);
     ctx.sync()?;
     o.findings = doctor::diagnose(ctx, &facts);
+    #[cfg(windows)]
+    if o.caches.is_empty() {
+        let used = clean::Used::quick(ctx, &facts);
+        let _ = o.weigh(ctx, &facts, &used, overview::Part::Caches, &|_| true);
+    }
     keep(ctx, &facts, &o);
     Ok((facts, o))
 }
