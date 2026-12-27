@@ -293,14 +293,7 @@ const WIN_TOOLS: &[WinTool] = &[
     win_tool("Zed", WinBase::AppData, "Zed", ("", ""), "AGENTS.md", &["settings.json", "keymap.json"]),
     WinTool {
         extra: WinExtra::KiroIdeSettings,
-        ..win_tool(
-            "Kiro",
-            WinBase::Home,
-            ".kiro",
-            ("KIRO_HOME", ""),
-            "steering/codamend.md",
-            &["settings", "agents", "crew"],
-        )
+        ..win_tool("Kiro", WinBase::Home, ".kiro", ("KIRO_HOME", ""), "steering/codamend.md", &["settings", "agents"])
     },
     WinTool {
         extra: WinExtra::VsCodeExt("augment.vscode-augment"),
@@ -1559,7 +1552,7 @@ mod tests {
             _ => None,
         };
 
-        // 1. 空目录或仅含后台日志/连接器的伪目录一律不算“用过”。
+        // 1. 空目录、第三方 KiroCrew 的 `.kiro\crew` 或仅含后台日志/连接器的伪目录一律不算“用过”。
         for empty in [
             join_win(&home, ".qwen"),
             join_win(&home, r".codebuddy\logs"),
@@ -1567,11 +1560,12 @@ mod tests {
             join_win(&home, r".qoder\browser-connector"),
             join_win(&home, ".roo"),
             join_win(&home, ".continue"),
-            join_win(&home, ".kiro"),
+            join_win(&home, r".kiro\crew"),
             join_win(&appdata, r"Code\User\globalStorage\saoudrizwan.claude-dev"),
         ] {
             fs::create_dir_all(empty).unwrap();
         }
+        put(&home, r".kiro\crew\config.json", "{}");
         assert!(targets(&home, &base_env).is_empty());
 
         // 2. `%AppData%` 四大重点工具与国内版 Qoder CN（尚无 Claude Code 时各自独立）。
