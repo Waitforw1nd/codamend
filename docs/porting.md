@@ -8,25 +8,33 @@ Windows 版可以直接用 [windows-prompt.md](windows-prompt.md) 里写好的�
 
 ## 怎么开工
 
-1. 在目标机器上 `cargo build`，把编译不过的地方补齐。`sys.rs` 是主要的一处，其余见下表。Windows 的情况已经在 Linux 上查过（`cargo check --target x86_64-pc-windows-gnu`）：依赖全部能编译，本项目有 62 处报错，56 处在 `sys.rs`，其余在 `probe.rs`（3）和 `journal.rs`（3）。
-2. 先只做只读的部分：`scan`、`doctor`。拿几台真实的乱机器跑，确认诊断准确。
-3. 再做 `rescue`。先写“改完不对就还原”，后写“怎么改”。
-4. 照着 `tests/e2e/` 搭一个能反复弄乱、反复重置的环境：Windows 用 Sandbox 或虚拟机快照，macOS 用虚拟机快照。
+顺序和 [design.md](design.md) 的“出发点”一样：先看清，再补缺，再修。看清只读磁盘，每个人都用得上，也不会弄坏东西，做完就能单独发布。
+
+1. 在目标机器上 `cargo build`，把编译不过的地方补齐。`sys.rs` 是主要的一处，其余见下表。Windows 的情况已经在 Linux 上查过（`cargo check --target x86_64-pc-windows-gnu`）：依赖全部能编译，本项目有 66 处报错，60 处在 `sys.rs`，其余在 `probe.rs`（3）和 `journal.rs`（3）。
+2. 先只做只读的部分：`open`、不带参数的 `codamend`、`have`、`agents`、`scan`、`doctor`。拿几台真实的乱机器跑，自己另外找一遍磁盘来对照（`tests/e2e/overview.sh` 就是这么做的，它找出过整类漏掉的 conda 环境）。
+3. 再做 `install` 和清缓存。
+4. 最后做 `rescue`。先写“改完不对就还原”，后写“怎么改”。
+5. 照着 `tests/e2e/` 搭一个能反复弄乱、反复重置的环境：Windows 用 Sandbox 或虚拟机快照，macOS 用虚拟机快照。
 
 ## 哪些能直接用
 
 | 部分 | 情况 |
 |---|---|
-| `version.rs` `project.rs` `resolve.rs` `model.rs` `agents.rs` `ui.rs` | 与平台无关 |
+| `version.rs` `project.rs` `resolve.rs` `model.rs` `ui.rs` `git.rs` | 与平台无关 |
+| `overview.rs` | 流程可以用。`BINS`（程序常放、却不一定在 PATH 里的地方）要换；`spell` 写出来的命令，用户和 AI 会贴进哪种 shell，见下面“命令写给谁” |
+| `pkgs.rs` | 读元数据的部分可以用。Windows 上 Python 的包在 `Lib\site-packages`，npm 的全局包在 `%AppData%\npm\node_modules`，conda 的基础环境没有 `lib/pythonX.Y` 这一层。共用文件靠文件标识和链接数认，见 `sys::disk_usage` |
+| `needs.rs` | 判断可以用。给出的命令要换：虚拟环境里是 `Scripts\python.exe`，不是 `bin/python`；临时把某个目录排到最前的 `PATH=…:$PATH 命令`，在 PowerShell 和 `cmd` 里都不是这样写 |
+| `agents.rs` | 清单可以用。规则文件的位置要逐个核对，见下面“AI 工具从哪里读规则” |
+| `web.rs` `web/` | 可以用。`sys::peer_uid` 靠 `/proc/net/tcp` 认出连接的主人，macOS 用 `proc_pidfdinfo`，Windows 用 `GetExtendedTcpTable` 查到进程再查它的用户；`sys::browse` 要换成 `open` 和 `ShellExecuteW`；`add_to_menu` 写的是 Linux 的 `.desktop`，另外两个平台做成 `.app` 和开始菜单里的快捷方式 |
 | `walk.rs` `scan.rs` | 遍历和识别可以用。起点目录、跳过名单、可执行文件名要换：Windows 是 `node.exe`，而且常常直接放在安装目录里，没有 `bin` 这一层 |
-| `owner.rs` | 判断方式可以用，路径特征要补 |
+| `owner.rs` | 判断方式可以用，路径特征要补。`USUAL`（各个管理器惯用的根目录）、`HOMES` 和 `MOVED`（能把它们搬走的变量）、`SHELVES`（放各个版本的目录）、`SYSTEM` 和 `packaged`（管理员和发行版放程序的地方）都要换成这个平台的：路径像管理器的，只有落在这些地方才会被运行，漏了一处，那里的版本就都成了“没有运行过”。`COMMON`（什么都往里放、不能算作项目的目录）也要换：Windows 上是各个盘的根目录、`C:\Users`、`C:\Program Files`。`behind` 从 PATH 里的命令往上两层找管理器，Windows 上没有 `bin` 这一层，nvm-windows、Scoop 的 `current` 又是目录联接。`maker` 从 `conda-meta/history` 里认出是哪个 conda 建的环境，Windows 上那一行写的是 `Scripts\conda-script.py` |
 | `journal.rs` | 流程可以用。Windows 要新增一种步骤：注册表值，要记下改动前的内容**和类型** |
 | `venv.rs` | macOS 直接可用。Windows 的虚拟环境没有链接，只需改 `pyvenv.cfg` |
 | `install.rs` | 源的地址不变，文件名和压缩格式要换。目前写死了 `linux`。`remove` 改名失败时会退回去直接删，Windows 上不能这样：目录里有文件被占用时改名就会失败，这时应当停下来说明谁在用 |
-| `sys.rs` | 整个重写。`binary_arch` 只认 ELF，`foreign_mounts` 读 `/proc/mounts`，`account` 和 `other_user` 读账户库，`reserve` 用的 `fallocate` 只有 Linux 有。`crowding` 读 `/proc/loadavg` 判断机器忙不忙，macOS 用 `getloadavg`，Windows 可以看 CPU 使用率。`run_apart` 用 `PR_SET_PDEATHSIG` 让自己被中断时子进程也跟着结束，macOS 没有它，Windows 用作业对象。`hold` 用信号处理函数接住 Ctrl-C 和关闭终端，好让改到一半的东西先退回去，Windows 用 `SetConsoleCtrlHandler`。`run_on_screen` 开一个伪终端，启动脚本里“有真正的终端才执行”的语句才看得到，macOS 也有 `openpty`，Windows 用 ConPTY。`lineage` 读 `/proc` 逐级往上找父进程，macOS 用 `proc_pidinfo`，Windows 用 `CreateToolhelp32Snapshot`；靠它的 `given_env` 只管容器和 WSL，另外两个平台返回空；`typed` 还要读父进程启动那一刻的环境，用来分清 `nvm use` 是终端里敲的还是脚本里的，macOS 用 `KERN_PROCARGS2`（系统自带的 shell 可能不给看，要实测），Windows 返回假就行。`scratch` 在 `/tmp` 写满时退到 `/dev/shm`，另外两个平台没有这个地方 |
+| `sys.rs` | 整个重写。`only_root_writes` 和 `is_ours` 看属主和权限位，判断“只有管理员能写”“别人写不了”，Windows 要看访问控制列表：`C:\` 根目录下新建的文件夹，默认谁都能往里写，克隆到那里的仓库不能因为路径像就当成管理员放的。`path_dirs` 和 `tool` 只认 PATH 里的绝对路径，另外两个平台也要这样：当前目录可能就是别人的仓库。`binary_arch` 只认 ELF，`foreign_mounts` 读 `/proc/mounts`，`account` 和 `other_user` 读账户库，`reserve` 用的 `fallocate` 只有 Linux 有。`crowding` 读 `/proc/loadavg` 判断机器忙不忙，macOS 用 `getloadavg`，Windows 可以看 CPU 使用率。`run_apart` 用 `PR_SET_PDEATHSIG` 让自己被中断时子进程也跟着结束，macOS 没有它，Windows 用作业对象。`hold` 用信号处理函数接住 Ctrl-C 和关闭终端，好让改到一半的东西先退回去，Windows 用 `SetConsoleCtrlHandler`。`run_on_screen` 开一个伪终端，启动脚本里“有真正的终端才执行”的语句才看得到，macOS 也有 `openpty`，Windows 用 ConPTY。`lineage` 读 `/proc` 逐级往上找父进程，macOS 用 `proc_pidinfo`，Windows 用 `CreateToolhelp32Snapshot`；靠它的 `given_env` 只管容器和 WSL，另外两个平台返回空；`typed` 还要读父进程启动那一刻的环境，用来分清 `nvm use` 是终端里敲的还是脚本里的，macOS 用 `KERN_PROCARGS2`（系统自带的 shell 可能不给看，要实测），Windows 返回假就行。`scratch` 在 `/tmp` 写满时退到 `/dev/shm`，另外两个平台没有这个地方 |
 | `probe.rs` `rc.rs` | macOS 可用，但 `probe.rs` 里认 `exec` 换掉 shell 的那一段靠 `/proc` 找父进程，见上一行。Windows 上 PATH 不在启动脚本里，这两块只用来处理 PowerShell 配置 |
 | `shim.rs` | 选版本的规则可以用。`env.sh` 和 `env.fish` 靠接入块记下的变量认出终端里切换过的版本，除了上面说的 `typed` 都不读 `/proc`，macOS 可以直接用；Windows 要在 PowerShell 配置里实现同一套规则，见 [design.md](design.md) 的“几个容易做错的地方” |
-| `clean.rs` | `in_use` 靠 `/proc` 判断目录是否正被使用，两个平台都要换实现。换好之前不要开放合并和删除 |
+| `clean.rs` | `CACHES` 里的位置和清理命令要换，见下面“缓存在哪”。`in_use` 靠 `/proc` 判断目录是否正被使用，两个平台都要换实现。换好之前不要开放合并和删除 |
 | `refs.rs` | 判断方式可以用，要看的地方得换：Windows 是计划任务、服务、快捷方式、`.cmd` 脚本、`App Paths` 注册表项和各编辑器在 `%AppData%` 里的配置；macOS 是 `~/Library/LaunchAgents`、`/Library/LaunchDaemons` 和 `~/Library/Application Support`。没看过的地方要写进提示里，不能说“没人用” |
 
 ---
@@ -98,6 +106,25 @@ Windows 的 PATH 是**数据**，存在注册表的两个地方：
 - `npm`、`npx` 直接用选好的 `node.exe` 去跑 `npm-cli.js`，不要经过 `npm.cmd`。
 - `JAVA_HOME` 用目录联接（junction），创建它不需要管理员权限。
 - 正在运行的 `.exe` 不能覆盖，但可以改名。升级自身时先把旧的改名，再放新的。
+
+### 双击就能打开
+
+- 从资源管理器双击启动时，这个控制台只属于我们自己：`GetConsoleProcessList` 返回 1。这时直接当作 `codamend open`，并把黑窗口藏起来；从终端里启动的照旧。
+- 从网上下载的 `.exe` 带着“来自互联网”的标记，没有签名的会被 SmartScreen 拦下，要点“更多信息”再点“仍要运行”。发布时要写清楚，长远看得签名，或者经 winget、Scoop 分发。
+
+### 命令写给谁
+
+网页和清单里的命令要照抄能用，而 Windows 上照抄的地方不止一种：Windows PowerShell 5.1 不认识 `&&`；`cmd` 不展开 `~`；Git Bash 把反斜杠当转义；各家 AI 工具在 Windows 上用哪种 shell 也不一样。先查清再定写法，能写成一条命令的不要写成两条，路径写全，不用 `~`。
+
+还要看是从哪里运行的。Linux 上最常见的乱法是终端里有 `node`、AI 代理里没有，所以清单里每条命令都在几个入口各找一遍，不一致的写全路径（`overview::uneven`）。Windows 上各个入口的 PATH 天然一样，但是会差在 PowerShell 的配置文件：conda、fnm 常常只在那里面起作用，AI 工具启动的 shell 多半不加载它。
+
+### AI 工具从哪里读规则
+
+文档里写的位置，没有在真机上逐个验证过：`%UserProfile%\.claude\CLAUDE.md`、`.codex\AGENTS.md`、`.gemini\GEMINI.md`、`.copilot\copilot-instructions.md`、`.config\opencode\AGENTS.md`；`%AppData%\Zed\AGENTS.md`、`%AppData%\devin\AGENTS.md`、`%AppData%\Block\goose\config\`。WSL 里是另一个家目录，那边要用 Linux 版。
+
+### 缓存在哪
+
+和 Linux 不同，多数在 `%LocalAppData%`：`npm-cache`、`pip\Cache`、`uv\cache`、`Yarn\Cache`、`pnpm\store`、`go-build`；`%UserProfile%` 下的 `.bun\install\cache`、`go\pkg\mod`、`.gradle\caches`、`.m2\repository` 一样。没有在真机上验证过。
 
 ### 编译环境
 

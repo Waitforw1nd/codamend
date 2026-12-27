@@ -1,14 +1,18 @@
 # codamend
 
-盘点、收编并修复本机的开发工具链：Node.js、Python、Java、Go。
+点开就看到这台机器上装了什么、缺什么，再一键告诉 AI 去哪里用。管 Node.js、Python、Java、Go，以及各个项目里装过的包。
 
-AI 编程让每个项目都可能顺手装一套工具链。时间一长，终端里是 Node 22，AI 代理里却找不到 `node`；`java -version` 是 21，Maven 编译时用的是另一份；昨天还能跑的虚拟环境今天报错；打开终端先刷几行错误。codamend 把这些救回来，并让以后的项目都共用同一套工具。
+![总览页：有什么、缺什么、占多少地方](docs/overview.png)
 
-目前支持 **Linux**。x64 版在 44 个系统上逐个验收过：Debian、Ubuntu、Kali、Fedora、CentOS、Rocky、Alma、Oracle Linux、Amazon Linux、openEuler、Anolis、openSUSE、Arch、Manjaro、Alpine、Void，最老到 CentOS 7 和 Debian 10。PATH 由镜像给出的开发容器也单独测过。arm64 版在虚拟机里的 Debian 13 和 Alpine 3.22 上走过完整流程，还没有在真机上跑过。
+每个新开的 AI 对话都不知道你装过什么，于是又装一遍 Node，又建一个装着 numpy 的环境。时间一长，磁盘上到处是重复的包，终端里是 Node 22，AI 代理里却找不到 `node`。codamend 做三件事：
 
-Windows 和 macOS 版还没做，移植要点见 [docs/porting.md](docs/porting.md)。
+- **看得见。** 装了哪些版本、哪些包，各在哪里；哪些项目还缺什么；缓存和重复的包占了多少地方。
+- **补得上。** 缺的版本、包管理器点一下就装好，本机有的不会再下载。环境乱了也能修，每一步都能撤销。
+- **告诉 AI。** 一键把清单写进 Claude Code、Codex、Gemini CLI 等二十多种 AI 工具的规则文件，环境变了自动更新。以后的新对话先用已有的，确实没有才装。
 
-## 安装
+目前支持 **Linux**，验收过的系统见[下面](#支持哪些系统)。Windows 和 macOS 版还没做，移植要点见 [docs/porting.md](docs/porting.md)。
+
+## 开始用
 
 单个静态文件，不依赖 glibc 版本，也不需要先装好 Node 或 Python。arm64 的机器把下面的 `x64` 换成 `arm64`。
 
@@ -16,22 +20,66 @@ Windows 和 macOS 版还没做，移植要点见 [docs/porting.md](docs/porting.
 url=https://github.com/Waitforw1nd/codamend/releases/latest/download/codamend-linux-x64
 curl -fLO $url && curl -fLO $url.sha256 && sha256sum -c codamend-linux-x64.sha256
 chmod +x codamend-linux-x64
-./codamend-linux-x64 rescue
+./codamend-linux-x64 open
 ```
 
-不带 `--apply` 时什么都不改。第一次使用时还没有 `codamend` 这个命令，下文的例子先用 `./codamend-linux-x64` 代替。执行救援后，程序会把自己放进 `~/.codamend/bin`，重开终端就能直接用 `codamend`，下载的那份可以删掉。
+浏览器里会打开一个本地网页。它只听本机，没有网址里的那串令牌谁都看不了，也不联网上传任何东西；关掉网页，程序自己结束。打开只是看，点了按钮才会动手。
 
-升级也是这几步：下载新版，再运行一次 `./codamend-linux-x64 rescue --apply`。选好的默认版本和改动记录都会保留。
+第一次要扫描整块磁盘，通常几秒，之后马上就能看到。想以后点图标打开，运行 `./codamend-linux-x64 open --pin`，它会出现在应用菜单里。
 
-## 三步救回来
+机器在远处、没有桌面也能用：它会打印一行 `ssh -N -L …`，在你自己的电脑上运行，再打开那个网址。不想用网页的话，不带参数运行，就在终端里显示同样的内容。下面都简写成 `codamend`，救援之前终端里还没有这条命令，用 `./codamend-linux-x64` 代替：
+
+```
+本机    Node.js 22.24.0（还有 20.20.2、18.20.8） · Python 3.14.11（还有 3.13.5、3.12.16、3.10.22） · Java 21.0.13.1 · Go 1.22.12
+        没有 pnpm
+包      Python 环境 5 处，954 MB
+        node_modules 2 处，388 MB
+缺什么  pnpm，1 个项目要用                           npm install -g pnpm
+        Node.js 16，1 个项目要用                     codamend install node@16
+        3 个项目的依赖没装齐
+缓存    351 MB 可以清，最大的是 npm 下载缓存 351 MB  codamend clean
+环境    11 个问题，都可以自动修复                    codamend rescue
+给 AI   Claude Code、Codex 还不知道本机有什么        codamend agents --write
+```
+
+## 告诉 AI
+
+网页上点“写进 AI 工具”，或者：
 
 ```bash
-codamend scan             # 全盘盘点，通常几秒
+codamend agents           # 看看清单，也可以自己复制给任何一个对话
+codamend agents --write   # 写进本机用过的每个 AI 工具
+codamend agents --remove  # 拿掉
+```
+
+清单写在各个工具自己的全局规则文件里，夹在两行标记之间，你写的内容一个字不动。你要是在那一段里也加了自己的话，它就不再自动更新，免得盖掉；想换成最新的，再运行一次 `--write`。里面是：装了哪些版本、怎么调用，哪些命令有、哪些没有，全局装着的包，现成的 Python 环境里有什么包、用哪个路径运行，以及不要做的事，例如不要另装一套、不要 `sudo pip`、不要改启动脚本。
+
+在一台弄乱的机器上试过：让全新的 AI 对话跑通一个 Node 项目的构建，再用 pandas 画一张图。没有清单的两次里，有一次又建了一个 154 MB 的环境；有清单的四次都直接用了现成的，一个包都没装。
+
+清单不可能列出所有的包，所以还教 AI 装之前先查一下：
+
+```bash
+$ codamend have numpy left-pad
+numpy
+  2.5.5  ~/work/data/.venv，Python 3.12.16   用 ~/work/data/.venv/bin/python 运行
+  2.5.5  ~/work/report/.venv，Python 3.13.5  用 ~/work/report/.venv/bin/python 运行
+left-pad  本机没有
+```
+
+## 环境乱了，救回来
+
+`java -version` 是 21，Maven 编译时用的是另一份；昨天还能跑的虚拟环境今天报错；打开终端先刷几行错误。网页的“环境”那一页列出每个问题，先给你看方案，同意了再动手。用命令也一样：
+
+```bash
 codamend doctor           # 诊断，只读
 codamend rescue           # 看方案
 codamend rescue --apply   # 执行
 codamend undo             # 不满意就退回去
 ```
+
+执行之后，重开终端就能直接用 `codamend`，下载的那份可以删掉。
+
+升级是下载新版，再运行一次 `./codamend-linux-x64 rescue --apply`；没有救援过、只用网页的，运行一次 `open` 就行。选好的默认版本和改动记录都会保留。
 
 下面是在一台故意弄乱的机器上的真实输出（节选）。nvm、fnm、pyenv、conda、uv 都装了，`JAVA_HOME` 是死的，启动脚本里堆着 8 行失效的配置。
 
@@ -72,7 +120,7 @@ codamend undo             # 不满意就退回去
 - **老系统的 `python` 不会被换掉。** 它还是 Python 2 的话，救援后照旧是 Python 2，只在声明了版本的项目里才跟着切换。
 - **改完当场验收。** 重新启动每个入口的 shell，把救援前后每一条命令的去向逐条对比。丢了命令、多了报错、版本不对，任何一条都会让它自动全部还原。
 - **随时能退。** 每次改动先记账再动手。中途按 Ctrl-C 或关掉终端，会先退回原样再退出；断电了，`doctor` 会告诉你用哪条命令还原。`codamend undo --all` 回到第一次使用之前。
-- **来路不明的程序不运行。** 全盘扫描时只看文件内容，要登记得由你确认。
+- **来路不明的程序不运行。** 全盘扫描时只看文件内容。跟着仓库、压缩包来的也算来路不明，目录长得和 nvm 一模一样也不运行。自己解压的 JDK 之类会列出来，你点了头才用它。
 
 想知道为什么这样设计，读 [docs/design.md](docs/design.md)。
 
@@ -84,18 +132,14 @@ codamend undo             # 不满意就退回去
 
 项目的声明默认按“兼容”匹配：写着 `20.11.0`，本机有 `20.19.1` 就直接用，不再多装一份。你在命令里亲手写的版本号则一字不差。完全没有合适的版本时，先用默认版本运行，并提醒你在项目里运行 `codamend install` 补齐。需要一字不差、不满足就报错时，在 `~/.codamend/config.toml` 里写 `match = "exact"`。
 
-再把规则交给 AI 代理，让它们不再自己装工具链：
-
-```bash
-codamend agents --write ~/.claude/CLAUDE.md
-codamend agents --write ~/.codex/AGENTS.md
-```
-
 ## 日常命令
 
 | 命令 | 作用 |
 |---|---|
-| `codamend` | 当前目录会用哪些版本、为什么 |
+| `codamend open` | 打开网页 |
+| `codamend` | 在终端里看有什么、缺什么；在项目目录里还会说会用哪些版本、为什么 |
+| `codamend have numpy` | 本机有没有这个包或命令，在哪，怎么用 |
+| `codamend scan` | 重新全盘盘点 |
 | `codamend which node` | 某条命令会用哪一份、为什么 |
 | `codamend use node@20` | 切换全局默认；加 `--project` 只对当前项目生效 |
 | `codamend install` | 按当前项目的声明补齐缺的版本 |
@@ -103,7 +147,7 @@ codamend agents --write ~/.codex/AGENTS.md
 | `codamend uninstall node@18` | 删掉 codamend 下载的版本；还有人在用时会拒绝，并列出是谁 |
 | `codamend mirror cn` | 改用国内镜像下载 |
 | `codamend exec --with node@18 -- npm test` | 只用指定版本跑这一条命令 |
-| `codamend adopt ~/jdk/jdk-17` | 登记一份自己解压的安装 |
+| `codamend adopt ~/jdk/jdk-17` | 用上一份自己解压的安装，不必再下载。`install` 发现本机有这样一份时会先告诉你，仍要另外下载就加 `--fresh` |
 | `codamend clean` | 找出重复的副本、没人用的版本和大块缓存 |
 | `codamend history` | 看改过什么 |
 
@@ -115,7 +159,10 @@ codamend agents --write ~/.codex/AGENTS.md
 
 ## 它会改动什么
 
-- `~/.codamend/`：程序本体、登记表、改动记录、下载的版本。
+只是打开看，除了 `~/.codamend/` 什么都不动。点了按钮、或者运行带 `--apply`、`--write` 的命令之后，才会改下面这些：
+
+- `~/.codamend/`：程序本体、登记表、盘点结果、改动记录、下载的版本。
+- AI 工具的全局规则文件（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md` 等）：只有你要它写的时候，加一段清单。
 - 启动脚本（`.bashrc`、`.profile`、`.zshrc` 等）：加几行接入语句。失效的行变成注释并保留原文。结构看不懂的文件，除了接入语句一行都不动。
 - 失效的虚拟环境：重新接上小版本相同的 Python，已装的包不动。
 - `~/.local/bin` 等目录里已经断掉的链接。
@@ -124,6 +171,10 @@ codamend agents --write ~/.codex/AGENTS.md
 想让终端打开得更快，可以在救援时停用旧版本管理器的加载语句：`codamend rescue --apply --retire all`。它们装的版本照常使用。
 
 彻底移除：先 `codamend undo --all`，再删掉 `~/.codamend`。用 codamend 下载的版本也在这个目录里，会一起删掉，撤销完成时会列出是哪几个。
+
+## 支持哪些系统
+
+x64 版在 44 个系统上逐个验收过：Debian、Ubuntu、Kali、Fedora、CentOS、Rocky、Alma、Oracle Linux、Amazon Linux、openEuler、Anolis、openSUSE、Arch、Manjaro、Alpine、Void，最老到 CentOS 7 和 Debian 10。PATH 由镜像给出的开发容器也单独测过。arm64 版在虚拟机里的 Debian 13 和 Alpine 3.22 上走过完整流程，还没有在真机上跑过。
 
 ## 已知限制
 
@@ -135,7 +186,11 @@ codamend agents --write ~/.codex/AGENTS.md
 - 救援后 `nvm current` 会显示 `system`，想知道实际用哪个，运行 `codamend which node`。
 - 启动脚本在加载 nvm 之后，对某些交互式终端提前 `return` 的（例如 `[[ -n $CURSOR_AGENT ]] && return`），那些终端里仍用 nvm 的版本。把这一句挪到加载 nvm 之前就好。
 - nushell 等其他 shell 不会自动接入，`doctor` 会说明怎么手动加。
-- 只管理上面四种运行时，不碰 Rust、Ruby、PHP、.NET。
+- 只管理 Node.js、Python、Java、Go，不碰 Rust、Ruby、PHP、.NET。
+- 放在项目目录里的 Node、JDK 会列出来，但不会自动拿来用：分不清是你放的，还是跟着仓库来的。确实要用，运行 `codamend adopt <目录>`。
+- 名字没法原样写出来的目录不会列出来，`scan` 会说跳过了几处：不是 UTF-8 编码的（多半是从旧系统拷来的中文名），和带着换行之类字符的。
+- 只认得出声明在 `package.json`、`requirements.txt`、`pyproject.toml`、`Pipfile` 里的依赖缺没缺，Go 和 Java 的依赖用到时会自己下载，不列。
+- Cursor 和 Trae 没有可靠的全局规则文件，网页上会提示你把清单复制进它们的设置里。
 - Alpine 和 glibc 低于 2.28 的老系统（CentOS 7、Amazon Linux 2 等）上，Node 来自 Node 项目的 [unofficial-builds](https://unofficial-builds.nodejs.org/)，官方版在那里启动不了。
 - Node 25 起需要系统里有 `libatomic`，精简过的系统可能没有。安装时会告诉你要补哪个包。
 - Java 的版本和校验信息只来自 [Eclipse Adoptium](https://adoptium.net) 的接口，那里不可用时 `codamend install java` 会失败，已装的版本不受影响。
