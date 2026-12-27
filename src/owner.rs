@@ -344,7 +344,11 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 /// 用户用环境变量指定的管理器根目录。
 pub fn designated(env: Env) -> Vec<PathBuf> {
-    let homes = HOMES.iter().chain(WIN_HOMES.iter()).map(|(_, var, _)| (*var, 0, ""));
+    #[cfg(windows)]
+    let extra = WIN_HOMES.iter();
+    #[cfg(unix)]
+    let extra = [].iter();
+    let homes = HOMES.iter().chain(extra).map(|(_, var, _)| (*var, 0, ""));
     let dirs = homes.chain(MOVED.iter().copied()).filter_map(|(var, up, rest)| {
         let dir = env(var).filter(|dir| dir.is_absolute())?;
         Some(sys::real_path(&dir.ancestors().nth(up)?.join(rest)))
@@ -357,7 +361,11 @@ pub fn designated(env: Env) -> Vec<PathBuf> {
 /// 只凭路径长得像不算数。克隆来的仓库、解压的压缩包里也可以有 `nvm/versions/node/v20/bin/node`，
 /// 当成是 nvm 装的，就会去运行它，还会建议用户加载它旁边的 nvm.sh。
 pub fn grounds(home: &Path, known: &[Install], more: &[PathBuf]) -> Vec<PathBuf> {
-    let usual = USUAL.iter().chain(WIN_USUAL.iter()).filter_map(|dir| {
+    #[cfg(windows)]
+    let extra = WIN_USUAL.iter();
+    #[cfg(unix)]
+    let extra = [].iter();
+    let usual = USUAL.iter().chain(extra).filter_map(|dir| {
         let real = sys::real_path(&home.join(dir));
         // 不带点的名字太普通，克隆来的仓库也会叫 `sdk`；Windows 的 AppData 是系统应用数据目录。
         (dir.starts_with('.') || dir.starts_with("AppData/") || project(&real, home).is_none()).then_some(real)
@@ -367,7 +375,13 @@ pub fn grounds(home: &Path, known: &[Install], more: &[PathBuf]) -> Vec<PathBuf>
     let known = known.map(|i| keeper(&i.root).map_or_else(|| i.root.clone(), |k| k.ground));
     let envs = conda_envs(home);
     let bases: Vec<PathBuf> = envs.iter().filter_map(|env| maker(env)).collect();
-    usual.chain(known).chain(more.iter().cloned()).chain(envs).chain(bases).collect()
+    let mut out = Vec::new();
+    for dir in usual.chain(known).chain(more.iter().cloned()).chain(envs).chain(bases) {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
 }
 
 /// 建了这个环境的 conda 装在哪里。没有做过 `conda init` 的，只有这里看得出来。
@@ -433,6 +447,39 @@ pub fn conda_envs(home: &Path) -> Vec<PathBuf> {
 
 /// 管理器的根目录：环境变量指定的，或默认的位置。
 pub fn home_of(name: &str, env: Env, home: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let pick_existing = |first: &str, fallback: &str| {
+            let candidate = home.join(first);
+            if candidate.exists() { candidate } else { home.join(fallback) }
+        };
+        match name {
+            "nvm" | "nvm-windows" => {
+                return env("NVM_HOME")
+                    .or_else(|| env("NVM_DIR"))
+                    .unwrap_or_else(|| pick_existing("AppData/Local/nvm", "AppData/Roaming/nvm"));
+            }
+            "fnm" => {
+                return env("FNM_DIR").unwrap_or_else(|| pick_existing("AppData/Local/fnm", "AppData/Roaming/fnm"));
+            }
+            "volta" => return env("VOLTA_HOME").unwrap_or_else(|| home.join("AppData/Local/Volta")),
+            "pnpm" => return env("PNPM_HOME").unwrap_or_else(|| home.join("AppData/Local/pnpm")),
+            "mise" => return env("MISE_DATA_DIR").unwrap_or_else(|| home.join("AppData/Local/mise")),
+            "pyenv" | "pyenv-win" => {
+                return env("PYENV")
+                    .or_else(|| env("PYENV_HOME"))
+                    .or_else(|| env("PYENV_ROOT"))
+                    .unwrap_or_else(|| home.join(".pyenv/pyenv-win"));
+            }
+            "scoop" => return env("SCOOP").unwrap_or_else(|| home.join("scoop")),
+            "uv" => {
+                return env("UV_PYTHON_INSTALL_DIR")
+                    .and_then(|p| p.parent().map(Path::to_owned))
+                    .unwrap_or_else(|| pick_existing("AppData/Local/uv", "AppData/Roaming/uv"));
+            }
+            _ => {}
+        }
+    }
     let found = HOMES.iter().find(|(n, ..)| *n == name);
     let (_, var, place) = found.copied().unwrap_or((name, "", name));
     env(var).unwrap_or_else(|| home.join(place))
@@ -539,12 +586,18 @@ pub fn installed(dir: &Path) -> bool {
     #[cfg(windows)]
     {
         let norm = dir.display().to_string().replace('\\', "/").to_ascii_lowercase();
-        if norm.starts_with("c:/inetpub") {
+        let bytes = norm.as_bytes();
+        let after_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            &norm[2..]
+        } else {
+            return false;
+        };
+        if after_drive.starts_with("/inetpub") {
             return false;
         }
-        ["c:/program files/", "c:/program files (x86)/", "c:/programdata/chocolatey/"]
+        ["/program files/", "/program files (x86)/", "/programdata/chocolatey/", "/hostedtoolcache/windows/"]
             .iter()
-            .any(|prefix| norm.starts_with(prefix))
+            .any(|prefix| after_drive.starts_with(prefix))
     }
     #[cfg(unix)]
     {
@@ -628,11 +681,12 @@ fn keeper(root: &Path) -> Option<Keeper> {
     let path = format!("{}/", norm.trim_end_matches('/'));
     let lower = path.to_ascii_lowercase();
     let first = |text: &str| text.split('/').next().unwrap_or_default().to_owned();
+    let join_prefix = |before: &str, rel: &str| PathBuf::from(format!("{}/{rel}", before.trim_end_matches('/')));
     let usual = MANAGERS.iter().find_map(|(mark, name, remove)| {
         let (before, after) = path.split_once(mark)?;
         let (dirs, _) = mark.rsplit_once('/')?;
-        let ground = Path::new(before).join(first(&mark[1..]));
-        let shelf = Path::new(before).join(dirs.trim_start_matches('/'));
+        let ground = join_prefix(before, &first(&mark[1..]));
+        let shelf = join_prefix(before, dirs.trim_start_matches('/'));
         Some(Keeper { ground, shelf, dir: first(after), name, remove })
     });
     let win_usual = || {
@@ -641,7 +695,7 @@ fn keeper(root: &Path) -> Option<Keeper> {
             && after.chars().next().is_some_and(|c| c.is_ascii_digit())
         {
             let nvm_dir = &path[before.len() + 1..before.len() + "/nvm".len()];
-            let ground = Path::new(&path[..before.len()]).join(nvm_dir);
+            let ground = join_prefix(&path[..before.len()], nvm_dir);
             let dir = format!("v{}", first(&path[before.len() + "/nvm/v".len()..]));
             return Some(Keeper {
                 shelf: ground.clone(),
@@ -672,14 +726,14 @@ fn keeper(root: &Path) -> Option<Keeper> {
             let before = &path[..at];
             let after = &path[at + mark.len()..];
             if *mark == "/python/pythoncore-" {
-                let ground = Path::new(before).join("Python");
+                let ground = join_prefix(before, "Python");
                 let dir = format!("pythoncore-{}", first(after));
                 return Some(Keeper { shelf: ground.clone(), ground, dir, name, remove });
             }
             let (dirs, _) = mark.rsplit_once('/')?;
             let top_len = first(&mark[1..]).len();
-            let ground = Path::new(before).join(&path[at + 1..at + 1 + top_len]);
-            let shelf = Path::new(before).join(path[at..at + dirs.len()].trim_start_matches('/'));
+            let ground = join_prefix(before, &path[at + 1..at + 1 + top_len]);
+            let shelf = join_prefix(before, path[at..at + dirs.len()].trim_start_matches('/'));
             Some(Keeper { ground, shelf, dir: first(after), name, remove })
         })
     };
@@ -1024,6 +1078,28 @@ mod tests {
         assert_ne!(fake_scoop.kind, OwnerKind::Manager);
         let fake_nvm = check(Node, "20.11.0", &home.join("repo/nvm/v20.11.0"));
         assert_ne!(fake_nvm.kind, OwnerKind::Manager);
+
+        // 5. Linux 根目录 `/nix/store/...` 与 Windows 盘符根目录 `D:\nvm\...`、`C:\scoop\...`、`D:\pyenv-win\...` 均不能丢根斜杠
+        let nix = Path::new("/nix/store/abc-nodejs-20.11.0");
+        assert!(keeper(nix).is_some_and(|k| k.name == "Nix" && k.fits(nix)));
+        for (raw, want_name) in [
+            (r"D:\nvm\v20.11.0", "nvm-windows"),
+            (r"C:\scoop\apps\nodejs\22.11.0", "Scoop"),
+            (r"D:\pyenv-win\versions\3.12.6", "pyenv-win"),
+        ] {
+            let p = Path::new(raw);
+            assert!(keeper(p).is_some_and(|k| k.name == want_name && k.fits(p)), "{raw}");
+        }
+
+        // 6. grounds 去重且 home_of 在 Windows 下优先返回 Windows 默认目录
+        let unique_len = grounds_list.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(grounds_list.len(), unique_len, "grounds 列表不应含重复目录");
+        #[cfg(windows)]
+        {
+            assert_eq!(home_of("fnm", &|_| None, &home), home.join("AppData/Roaming/fnm"));
+            assert_eq!(home_of("volta", &|_| None, &home), home.join("AppData/Local/Volta"));
+            assert_eq!(home_of("pyenv", &|_| None, &home), home.join(".pyenv/pyenv-win"));
+        }
 
         fs::remove_dir_all(home).unwrap();
     }

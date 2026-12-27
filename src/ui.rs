@@ -159,7 +159,7 @@ impl CommandDialect {
             Self::PowerShell | Self::PowerShell7 => {
                 let raw = path.display().to_string();
                 let plain = |c: char| c.is_alphanumeric() || r"\:/._-+@=".contains(c);
-                if !raw.is_empty() && !raw.starts_with('-') && raw.chars().all(plain) {
+                if !raw.is_empty() && !raw.starts_with(['-', '@']) && raw.chars().all(plain) {
                     raw
                 } else {
                     format!("'{}'", raw.replace('\'', "''"))
@@ -302,6 +302,7 @@ mod tests {
             CommandDialect::PowerShell.change_dir(Path::new(r"D:\app\routes\[id]"), home),
             r"Set-Location -LiteralPath 'D:\app\routes\[id]'"
         );
+        assert_eq!(CommandDialect::PowerShell.path_arg(Path::new(r"@scope\pkg"), home), r"'@scope\pkg'");
         assert_eq!(CommandDialect::Cmd.change_dir(Path::new(r"D:\app"), home), r"cd /d D:\app");
     }
 

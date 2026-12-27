@@ -139,8 +139,16 @@ impl Probe {
         let get = |name: &str| self.env.get(name).filter(|v| !v.is_empty()).map(Path::new);
         let named = self.env.get("CONDA_DEFAULT_ENV").is_some_and(|name| !name.is_empty() && name != "base");
         let listed = |root: &&Path| {
-            let bin = sys::real_path(&root.join("bin"));
-            self.path.iter().any(|dir| sys::real_path(dir) == bin)
+            #[cfg(unix)]
+            {
+                let bin = sys::real_path(&root.join("bin"));
+                self.path.iter().any(|dir| sys::real_path(dir) == bin)
+            }
+            #[cfg(windows)]
+            {
+                let bins = [sys::real_path(&root.join("Scripts")), sys::real_path(root)];
+                self.path.iter().any(|dir| bins.contains(&sys::real_path(dir)))
+            }
         };
         get("VIRTUAL_ENV").filter(listed).or_else(|| get("CONDA_PREFIX").filter(|_| named).filter(listed))
     }

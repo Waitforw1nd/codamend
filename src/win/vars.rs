@@ -163,6 +163,8 @@ pub enum VarCode {
     GorootDead,
     /// 全局设置了 `PYTHONHOME`，会弄坏其他版本的 Python。
     PythonHomeSet,
+    /// 全局设置了有害或脆弱的 `NODE_OPTIONS`（如 `--openssl-legacy-provider` 或失效的 `--require`）。
+    NodeOptionsSet,
     /// `cmd.exe` 的 `AutoRun` 指向已删除的文件。
     CmdAutorunBroken,
 }
@@ -181,6 +183,7 @@ impl VarCode {
             Self::JavaHomeDead => "JAVA_HOME_DEAD",
             Self::GorootDead => "GOROOT_SPLIT",
             Self::PythonHomeSet => "PYTHONHOME",
+            Self::NodeOptionsSet => "NODE_OPTIONS",
             Self::CmdAutorunBroken => "WIN_CMD_AUTORUN_DEAD",
         }
     }
@@ -350,18 +353,23 @@ fn get_str_ci<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a st
 
 /// 分析系统与用户两处注册表环境变量，给出逐条 PATH 判断、诊断项及修复提案。
 pub fn analyze(input: &EnvInput) -> VarsReport {
-    // 1. 构建两级变量表：系统变量只看 builtin + 系统自身；用户变量可引用 builtin + 系统变量 + 用户自身。
-    let mut base_vars: BTreeMap<String, String> = BTreeMap::new();
-    base_vars.insert("SystemRoot".into(), r"C:\Windows".into());
-    base_vars.insert("windir".into(), r"C:\Windows".into());
+    // 1. 按 Windows `CreateEnvironmentBlock` 真实展开顺序构建两级变量表：
+    //    - 展开 `HKLM` 系统变量时，`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、`ProgramFiles` 尚未注入，
+    //      只有内核早期固定变量（`SystemRoot`、`windir`、`SystemDrive`）与 `HKLM` 自身变量可见；
+    //    - 展开 `HKCU` 用户变量时，`input.builtin` 中的用户目录与 `ProgramFiles` 等内置变量全部可见。
+    let mut sys_expanded: BTreeMap<String, String> = BTreeMap::new();
+    sys_expanded.insert("SystemRoot".into(), r"C:\Windows".into());
+    sys_expanded.insert("windir".into(), r"C:\Windows".into());
+    sys_expanded.insert("SystemDrive".into(), "C:".into());
     for (k, v) in &input.builtin {
-        if let Some(existing) = base_vars.keys().find(|ek| ek.eq_ignore_ascii_case(k)).cloned() {
-            base_vars.remove(&existing);
+        if ["SystemRoot", "windir", "SystemDrive"].iter().any(|early| k.eq_ignore_ascii_case(early)) {
+            if let Some(existing) = sys_expanded.keys().find(|ek| ek.eq_ignore_ascii_case(k)).cloned() {
+                sys_expanded.remove(&existing);
+            }
+            sys_expanded.insert(k.clone(), v.clone());
         }
-        base_vars.insert(k.clone(), v.clone());
     }
 
-    let mut sys_expanded = base_vars.clone();
     // 先放入未含引用的系统变量，再展开含引用的系统变量，支持同级变量引用（如 JAVA_HOME）。
     for (k, v) in &input.system {
         if k.eq_ignore_ascii_case("Path") {
@@ -390,6 +398,11 @@ pub fn analyze(input: &EnvInput) -> VarsReport {
     }
 
     let mut user_expanded = sys_expanded.clone();
+    for (k, v) in &input.builtin {
+        if !user_expanded.keys().any(|ek| ek.eq_ignore_ascii_case(k)) {
+            user_expanded.insert(k.clone(), v.clone());
+        }
+    }
     for (k, v) in &input.user {
         if k.eq_ignore_ascii_case("Path") {
             continue;
@@ -758,6 +771,29 @@ pub fn analyze(input: &EnvInput) -> VarsReport {
             detail: vec!["除了它指向的那一份，其他版本的 Python 都会因找不到标准库而崩溃".into()],
         });
     }
+    if let Some((scope, val)) = get_reg_ci(&input.user, "NODE_OPTIONS")
+        .map(|(_, v)| (Scope::User, v))
+        .or_else(|| get_reg_ci(&input.system, "NODE_OPTIONS").map(|(_, v)| (Scope::System, v)))
+        .filter(|(_, v)| !v.text.trim().is_empty())
+    {
+        let text = val.text.trim();
+        let risky = text.contains("openssl-legacy-provider")
+            || text.contains("--require")
+            || text.contains("-r ")
+            || text.contains("--import")
+            || text.contains("--inspect");
+        if risky {
+            issues.push(VarIssue {
+                code: VarCode::NodeOptionsSet,
+                scope: Some(scope),
+                title: format!("{}环境变量全局设置了 NODE_OPTIONS={text}", scope.label()),
+                detail: vec![
+                    "无效参数或失效预加载脚本会让所有 node 进程直接以退出码 9 失败；openssl-legacy-provider 在旧版报错、新版降低加密强度"
+                        .into(),
+                ],
+            });
+        }
+    }
 
     let mut clear_autoruns = Vec::new();
     for ar in &input.autoruns {
@@ -1044,13 +1080,17 @@ mod tests {
 
         let input = EnvInput {
             system: BTreeMap::from([
-                ("Path".into(), RegValue::expand_sz(filler_2100)),
+                (
+                    "Path".into(),
+                    RegValue::expand_sz(format!(r"{filler_2100};%USERPROFILE%\sys-wrong;%ProgramFiles%\nodejs")),
+                ),
                 ("PATHEXT".into(), RegValue::sz(".COM;.BAT;.VBS")), // 丢了 .EXE 和 .CMD
                 ("JAVA_HOME".into(), RegValue::sz(r"C:\Dead\Jdk")),
             ]),
             user: BTreeMap::from([
                 ("Path".into(), RegValue::expand_sz(filler_1024)),
                 ("PYTHONHOME".into(), RegValue::sz(r"C:\Python27")),
+                ("NODE_OPTIONS".into(), RegValue::sz("--openssl-legacy-provider")),
             ]),
             builtin: builtin(),
             dirs,
@@ -1071,7 +1111,20 @@ mod tests {
         assert!(codes.contains(&VarCode::PathextBroken));
         assert!(codes.contains(&VarCode::JavaHomeDead));
         assert!(codes.contains(&VarCode::PythonHomeSet));
+        assert!(codes.contains(&VarCode::NodeOptionsSet));
         assert!(codes.contains(&VarCode::CmdAutorunBroken));
+
+        // 验证 CreateEnvironmentBlock 规则：写在 HKLM 系统 Path 里的 %USERPROFILE% 和 %ProgramFiles% 不会被展开！
+        assert!(report.entries.iter().any(|e| {
+            e.scope == Scope::System
+                && e.raw == r"%USERPROFILE%\sys-wrong"
+                && matches!(&e.status, EntryStatus::Unexpanded { vars, .. } if vars == &["USERPROFILE"])
+        }));
+        assert!(report.entries.iter().any(|e| {
+            e.scope == Scope::System
+                && e.raw == r"%ProgramFiles%\nodejs"
+                && matches!(&e.status, EntryStatus::Unexpanded { vars, .. } if vars == &["ProgramFiles"])
+        }));
 
         let (scope, fixed_ext) = report.repaired.pathext.unwrap();
         assert_eq!(scope, Scope::System);

@@ -25,6 +25,7 @@ use crate::{
     sys, venv, walk,
 };
 
+#[cfg_attr(windows, allow(dead_code))]
 pub enum Action {
     /// 可以由我们合并。
     Merge,
@@ -160,38 +161,48 @@ fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Us
     if !keep.owner.adoptable() {
         return Action::Keep("其余副本也都在临时位置，没有可靠的一份可以保留".into());
     }
-    if matches!(i.owner.kind, OwnerKind::System | OwnerKind::Manager) {
-        // 合并会在原位留链接，卸载不会：还有谁在用就不能建议卸载。
-        return match i.uninstaller(installs) {
-            None if i.has_twin(installs) => {
-                Action::Keep(format!("由 {name} 管理，但同一个版本不止一份，用它的命令卸载可能删错"))
-            }
-            None => Action::Keep(format!("由 {name} 管理")),
-            _ if let Some(who) = used.who(i) => Action::Keep(format!("由 {name} 管理，还在使用（{who}）")),
-            _ if in_use(&i.root) => Action::Keep(format!("由 {name} 管理，正在运行")),
-            _ if let [first, ..] = used.blind.as_slice() => {
-                Action::Keep(format!("由 {name} 管理。看不到 {first} 用的是哪个版本，不能确定它没人用"))
-            }
-            Some(command) => Action::Owner(command, packages(i).difference(&packages(keep)).cloned().collect()),
-        };
+    #[cfg(windows)]
+    {
+        let _ = (ctx, installs, used, deep);
+        // TODO(step2): 接入 Windows 进程占用、计划任务、服务与快捷方式引用检查后再开放合并与卸载建议。
+        Action::Keep("Windows 进程占用、服务与计划任务检查尚未接入，暂不建议合并或卸载".into())
     }
-    if sys::uid_of(&i.root) != Some(sys::euid()) {
-        return Action::Keep("它属于别的账户".into());
+    #[cfg(unix)]
+    {
+        if matches!(i.owner.kind, OwnerKind::System | OwnerKind::Manager) {
+            // 合并会在原位留链接，卸载不会：还有谁在用就不能建议卸载。
+            return match i.uninstaller(installs) {
+                None if i.has_twin(installs) => {
+                    Action::Keep(format!("由 {name} 管理，但同一个版本不止一份，用它的命令卸载可能删错"))
+                }
+                None => Action::Keep(format!("由 {name} 管理")),
+                _ if let Some(who) = used.who(i) => Action::Keep(format!("由 {name} 管理，还在使用（{who}）")),
+                _ if in_use(&i.root) => Action::Keep(format!("由 {name} 管理，正在运行")),
+                _ if let [first, ..] = used.blind.as_slice() => {
+                    Action::Keep(format!("由 {name} 管理。看不到 {first} 用的是哪个版本，不能确定它没人用"))
+                }
+                Some(command) => Action::Owner(command, packages(i).difference(&packages(keep)).cloned().collect()),
+            };
+        }
+        if sys::uid_of(&i.root) != Some(sys::euid()) {
+            return Action::Keep("它属于别的账户".into());
+        }
+        if hides(&ctx.home, i, keep) {
+            let place = ctx.show(&keep.root);
+            return Action::Keep(format!("别的账户和系统服务也可能在用它，而它们进不去保留的那份（{place}）"));
+        }
+        if let Some(why) = difference(i, keep, deep) {
+            return Action::Keep(why);
+        }
+        if in_use(&i.root) {
+            return Action::Keep("有程序正在使用它".into());
+        }
+        Action::Merge
     }
-    if hides(&ctx.home, i, keep) {
-        let place = ctx.show(&keep.root);
-        return Action::Keep(format!("别的账户和系统服务也可能在用它，而它们进不去保留的那份（{place}）"));
-    }
-    if let Some(why) = difference(i, keep, deep) {
-        return Action::Keep(why);
-    }
-    if in_use(&i.root) {
-        return Action::Keep("有程序正在使用它".into());
-    }
-    Action::Merge
 }
 
 /// 换成链接之后，会不会有原来能运行它的账户再也运行不了。
+#[cfg_attr(windows, allow(dead_code))]
 fn hides(home: &Path, i: &Install, keep: &Install) -> bool {
     let open = |exe: &Path| exe.ancestors().all(sys::open_to_all);
     // 家目录即使权限放开，systemd 的 ProtectHome 也会把它整个藏起来。
@@ -204,28 +215,37 @@ fn hides(home: &Path, i: &Install, keep: &Install) -> bool {
 ///
 /// 建议合并的副本要靠保留的那份，不能同时又建议卸载它：两条都照做，用副本的项目就坏了。
 pub fn idle<'a>(ctx: &Ctx, facts: &'a Facts, used: &Used, copies: &[Duplicate]) -> Vec<(&'a Install, String)> {
-    let installs = &facts.scan.installs;
-    let defaults = doctor::defaults(ctx);
-    let now = ctx.suppose(installs.clone(), defaults.clone());
-    let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
-    for (rt, pin) in facts.scan.projects.iter().flat_map(|dir| project::pins(dir)) {
-        // 能满足要求的都算在用，宁可少报。
-        let fits = |i: &&Install| i.runtime == rt && pin.req.matches(rt, &i.version, false);
-        if !installs.iter().filter(fits).any(|i| defaults.get(&rt) == Some(&i.exe)) {
-            wanted.extend(installs.iter().filter(fits).map(|i| i.exe.clone()));
-        }
-        // 要求的本机没有时，用的是另外一份；`lts/*` 用的是最新的 LTS，不一定是默认的那份。
-        wanted.extend(resolve::fit(&now, rt, &pin).map(|i| i.exe.clone()));
+    #[cfg(windows)]
+    {
+        let _ = (ctx, facts, used, copies);
+        // TODO(step2): 接入 Windows 进程占用、计划任务、服务与快捷方式引用检查后再给出闲置卸载建议。
+        Vec::new()
     }
-    let kept = |i: &Install| copies.iter().any(|d| matches!(d.action, Action::Merge) && d.keep.exe == i.exe);
-    let mut out: Vec<(&Install, String)> = installs
-        .iter()
-        .filter(|i| matches!(i.owner.kind, OwnerKind::Managed | OwnerKind::Manager) && !kept(i))
-        .filter(|i| used.who(i).is_none() && !wanted.contains(&i.exe) && !in_use(&i.root))
-        .filter_map(|i| Some((i, i.uninstaller(installs)?)))
-        .collect();
-    out.sort_by_key(|(i, _)| std::cmp::Reverse(i.size));
-    out
+    #[cfg(unix)]
+    {
+        let installs = &facts.scan.installs;
+        let defaults = doctor::defaults(ctx);
+        let now = ctx.suppose(installs.clone(), defaults.clone());
+        let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
+        for (rt, pin) in facts.scan.projects.iter().flat_map(|dir| project::pins(dir)) {
+            // 能满足要求的都算在用，宁可少报。
+            let fits = |i: &&Install| i.runtime == rt && pin.req.matches(rt, &i.version, false);
+            if !installs.iter().filter(fits).any(|i| defaults.get(&rt) == Some(&i.exe)) {
+                wanted.extend(installs.iter().filter(fits).map(|i| i.exe.clone()));
+            }
+            // 要求的本机没有时，用的是另外一份；`lts/*` 用的是最新的 LTS，不一定是默认的那份。
+            wanted.extend(resolve::fit(&now, rt, &pin).map(|i| i.exe.clone()));
+        }
+        let kept = |i: &Install| copies.iter().any(|d| matches!(d.action, Action::Merge) && d.keep.exe == i.exe);
+        let mut out: Vec<(&Install, String)> = installs
+            .iter()
+            .filter(|i| matches!(i.owner.kind, OwnerKind::Managed | OwnerKind::Manager) && !kept(i))
+            .filter(|i| used.who(i).is_none() && !wanted.contains(&i.exe) && !in_use(&i.root))
+            .filter_map(|i| Some((i, i.uninstaller(installs)?)))
+            .collect();
+        out.sort_by_key(|(i, _)| std::cmp::Reverse(i.size));
+        out
+    }
 }
 
 /// 卸掉这一份之后会换成别的版本的项目。
@@ -249,6 +269,7 @@ pub fn packages(i: &Install) -> BTreeSet<String> {
 }
 
 /// 目录里的全部文件：相对路径和属性。有一处读不了就报错，看不全就不能断定两份相同。
+#[cfg_attr(windows, allow(dead_code))]
 fn files(root: &Path) -> io::Result<BTreeMap<PathBuf, fs::Metadata>> {
     let (mut out, mut todo) = (BTreeMap::new(), vec![root.to_owned()]);
     while let Some(dir) = todo.pop() {
@@ -271,6 +292,7 @@ fn files(root: &Path) -> io::Result<BTreeMap<PathBuf, fs::Metadata>> {
 /// 合并之后会丢掉的东西：副本里有、而保留的那份没有或不一样的。
 ///
 /// 除了装进去的包，还可能有内网证书、改过的配置，甚至是解压到同一个目录的其他程序。
+#[cfg_attr(windows, allow(dead_code))]
 fn difference(i: &Install, keep: &Install, deep: bool) -> Option<String> {
     let extra: Vec<String> = packages(i).difference(&packages(keep)).cloned().collect();
     if !extra.is_empty() {
@@ -293,6 +315,7 @@ fn difference(i: &Install, keep: &Install, deep: bool) -> Option<String> {
 ///
 /// 大小和修改时间都一样的，多半是解压同一个压缩包得到的，但不能就此认定：有的压缩包把所有文件的时间写成同一天，
 /// 改过一个字的配置也看不出来。`deep` 时一律读内容。
+#[cfg_attr(windows, allow(dead_code))]
 fn same_file(a: &Path, a_meta: &fs::Metadata, b: &Path, b_meta: &fs::Metadata, deep: bool) -> bool {
     if a_meta.is_symlink() || b_meta.is_symlink() {
         return fs::read_link(a).ok() == fs::read_link(b).ok();
@@ -305,6 +328,7 @@ fn same_file(a: &Path, a_meta: &fs::Metadata, b: &Path, b_meta: &fs::Metadata, d
         && (one() || same_time && !deep || same_bytes(a, b).unwrap_or(false))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     use io::{BufRead, BufReader};
     let mut files =
@@ -326,9 +350,21 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 
 /// 是否有进程正从这个目录运行。
 pub fn in_use(root: &Path) -> bool {
-    let running =
-        fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| fs::read_link(e.path().join("exe")).ok());
-    running.into_iter().any(|exe| exe.starts_with(root))
+    #[cfg(unix)]
+    {
+        let running = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| fs::read_link(e.path().join("exe")).ok());
+        running.into_iter().any(|exe| exe.starts_with(root))
+    }
+    #[cfg(windows)]
+    {
+        let _ = root;
+        // TODO(step2): CreateToolhelp32Snapshot + QueryFullProcessImageNameW 检查运行中的进程路径。
+        false
+    }
 }
 
 /// 合并选中的副本。`paths` 为空表示全部可合并的。

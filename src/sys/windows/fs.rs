@@ -112,9 +112,21 @@ pub fn can_write(_dir: &Path) -> bool {
     todo!("step1: 检查 Windows 目录可写权限与只读属性")
 }
 
-/// 是否为可直接执行的文件（`.exe`、`.cmd`、`.bat`、`.com` 等，且非 0 字节占位文件）。
-pub fn is_executable(_path: &Path) -> bool {
-    todo!("step1: 按 Windows 可执行扩展名与文件属性判断")
+/// 是否为可直接执行的文件（按 `PATHEXT` 或 `.com`/`.exe`/`.bat`/`.cmd` 扩展名判断，兼容 `WindowsApps` 别名重解析点）。
+pub fn is_executable(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
+    let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+    let in_pathext = std::env::var("PATHEXT")
+        .ok()
+        .is_some_and(|raw| raw.split(';').any(|item| item.trim().eq_ignore_ascii_case(&dot_ext)));
+    let core = [".com", ".exe", ".bat", ".cmd"].contains(&dot_ext.as_str());
+    if !core && !in_pathext {
+        return false;
+    }
+    fs::metadata(path)
+        .map(|m| m.is_file())
+        .or_else(|_| fs::symlink_metadata(path).map(|m| !m.is_dir()))
+        .unwrap_or(false)
 }
 
 pub fn make_executable(_path: &Path) -> io::Result<()> {
@@ -155,9 +167,16 @@ pub fn share_file(_source: &Path, _path: &Path) -> io::Result<()> {
     todo!("step3: Windows 硬链接与回退复制")
 }
 
-/// 占住一块磁盘空间，供记账还原时释放使用。
-pub fn reserve(_path: &Path, _bytes: u64) -> io::Result<()> {
-    todo!("step3: SetFileInformationByHandle 预留还原磁盘空间")
+/// 占住一块真实磁盘空间，供记账还原时释放使用（写入零字节簇并落盘，防止稀疏或延迟分配绕过磁盘满检查）。
+pub fn reserve(path: &Path, mut bytes: u64) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    let buf = [0u8; 64 << 10];
+    while bytes > 0 {
+        let chunk = (bytes.min(buf.len() as u64)) as usize;
+        io::Write::write_all(&mut file, &buf[..chunk])?;
+        bytes -= chunk as u64;
+    }
+    file.sync_all()
 }
 
 /// 能真正写入临时文件的目录。

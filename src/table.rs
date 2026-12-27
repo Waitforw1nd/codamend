@@ -16,11 +16,13 @@ use crate::sys;
 pub type Table = BTreeMap<String, PathBuf>;
 
 /// 目录内容缓存；不同场景的 PATH 大多重叠，不必反复读盘。
+#[cfg(unix)]
 #[derive(Default)]
 pub struct Lister {
     dirs: HashMap<PathBuf, Rc<Vec<String>>>,
 }
 
+#[cfg(unix)]
 impl Lister {
     fn commands(&mut self, dir: &Path) -> Rc<Vec<String>> {
         if let Some(list) = self.dirs.get(dir) {
@@ -50,6 +52,85 @@ impl Lister {
         for dir in path.iter().filter(|d| d.is_absolute()) {
             for name in self.commands(dir).iter() {
                 table.entry(name.clone()).or_insert_with(|| dir.join(name));
+            }
+        }
+        table
+    }
+}
+
+/// Windows 目录命令缓存：键为剥除 `PATHEXT` 后转小写的不带扩展名命令名，值为同目录按 `PATHEXT` 优先级胜出的真实文件名。
+#[cfg(windows)]
+#[derive(Default)]
+pub struct Lister {
+    dirs: HashMap<PathBuf, Rc<Vec<(String, String)>>>,
+}
+
+#[cfg(windows)]
+fn win_pathext_order() -> Vec<String> {
+    const CORE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let mut out = Vec::new();
+    if let Ok(raw) = std::env::var("PATHEXT") {
+        for item in raw.split(';') {
+            let t = item.trim().to_ascii_lowercase();
+            if t.starts_with('.') && t.len() > 1 && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    for core in CORE {
+        if !out.iter().any(|e| e == core) {
+            out.push(core.to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+impl Lister {
+    fn commands(&mut self, dir: &Path) -> Rc<Vec<(String, String)>> {
+        if let Some(list) = self.dirs.get(dir) {
+            return list.clone();
+        }
+        let exts = win_pathext_order();
+        let mut best: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let Ok(file_name) = e.file_name().into_string() else { continue };
+                if passing(&file_name) || !sys::is_executable(&e.path()) {
+                    continue;
+                }
+                let lower = file_name.to_ascii_lowercase();
+                let Some((rank, ext)) =
+                    exts.iter().enumerate().find(|(_, ext)| lower.ends_with(ext.as_str()) && lower.len() > ext.len())
+                else {
+                    continue;
+                };
+                let stem = lower[..lower.len() - ext.len()].to_owned();
+                match best.get(&stem) {
+                    Some((old_rank, _)) if *old_rank <= rank => {}
+                    _ => {
+                        best.insert(stem, (rank, file_name));
+                    }
+                }
+            }
+        }
+        let list: Rc<Vec<(String, String)>> =
+            Rc::new(best.into_iter().map(|(cmd, (_, file_name))| (cmd, file_name)).collect());
+        self.dirs.insert(dir.to_owned(), list.clone());
+        list
+    }
+
+    /// 这个目录里只有 `usable` 认可的命令是真的能用的（`usable` 传入剥掉扩展名后的小写命令名）。
+    pub fn only(&mut self, dir: &Path, usable: impl Fn(&str) -> bool) {
+        let names = self.commands(dir).iter().filter(|(cmd, _)| usable(cmd)).cloned().collect();
+        self.dirs.insert(dir.to_owned(), Rc::new(names));
+    }
+
+    pub fn table(&mut self, path: &[PathBuf]) -> Table {
+        let mut table = Table::new();
+        for dir in path.iter().filter(|d| d.is_absolute()) {
+            for (cmd, file_name) in self.commands(dir).iter() {
+                table.entry(cmd.clone()).or_insert_with(|| dir.join(file_name));
             }
         }
         table
@@ -119,6 +200,7 @@ pub fn env_command(path: &Path) -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn first_match_wins_and_diff_reports_every_change() {
         let dir = sys::temp_dir("table");
@@ -139,6 +221,38 @@ mod tests {
         let d = diff(&before, &after, |p| p.to_owned());
         assert_eq!((d.lost, d.same, d.changed.len()), (vec!["y".to_owned()], 1, 1));
         assert_eq!(env_command(&a.join("x")).unwrap(), ["node", "--x"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_table_strips_pathext_and_picks_highest_priority_extension() {
+        let dir = sys::temp_dir("win-table");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // 同目录内 .exe 优先于 .cmd，.cmd 优先于非 PATHEXT 的 .ps1；大小写不敏感统一归入小写键名。
+        for f in ["node.exe", "node.cmd", "NPM.CMD", "npm.ps1", "readme.txt", ".temp.exe"] {
+            fs::write(a.join(f), "MZ").unwrap();
+        }
+        for f in ["node.exe", "python.exe", "pip.bat"] {
+            fs::write(b.join(f), "#!/usr/bin/env -S node --x\n").unwrap();
+        }
+        let mut l = Lister::default();
+        let before = l.table(&[a.clone(), b.clone()]);
+        assert_eq!(before.get("node"), Some(&a.join("node.exe")));
+        assert_eq!(before.get("npm"), Some(&a.join("NPM.CMD")));
+        assert_eq!(before.get("python"), Some(&b.join("python.exe")));
+        assert_eq!(before.get("pip"), Some(&b.join("pip.bat")));
+        assert!(!before.contains_key("readme") && !before.contains_key(".temp"));
+
+        l.only(&a, |cmd| cmd == "npm");
+        let filtered = l.table(&[a.clone(), b.clone()]);
+        assert_eq!(filtered.get("node"), Some(&b.join("node.exe")));
+        assert_eq!(filtered.get("npm"), Some(&a.join("NPM.CMD")));
+        let d = diff(&before, &filtered, |p| p.to_owned());
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(env_command(&b.join("pip.bat")).unwrap(), ["node", "--x"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

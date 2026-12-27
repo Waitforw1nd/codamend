@@ -109,8 +109,16 @@ where
                         }
                         let next = visit(&dir, &entries);
                         if next != Next::None && depth > 0 {
-                            let left =
-                                |name: &OsStr| matches!(next, Next::But(list) if list.iter().any(|n| name == *n));
+                            let left = |name: &OsStr| {
+                                #[cfg(unix)]
+                                {
+                                    matches!(next, Next::But(list) if list.iter().any(|n| name == *n))
+                                }
+                                #[cfg(windows)]
+                                {
+                                    matches!(next, Next::But(list) if list.iter().any(|n| name.eq_ignore_ascii_case(n)))
+                                }
+                            };
                             let into = |e: &&Entry| e.kind == Kind::Dir && !left(&e.name) && !skip(&dir, &e.name);
                             let subdirs = entries.iter().filter(into);
                             found.extend(subdirs.map(|e| (dir.join(&e.name), depth - 1)));

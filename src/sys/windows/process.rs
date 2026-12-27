@@ -1,6 +1,29 @@
-//! Windows 进程生命周期、作业对象、Ctrl-C 拦截与正在运行程序的替换原语（第三步实现）。
+//! Windows 进程生命周期、作业对象、Ctrl-C 拦截与正在运行程序的替换原语。
 
-use std::{io, path::Path, process::Command};
+use std::{
+    io,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
+static HOLD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT(0)、CTRL_BREAK_EVENT(1)、CTRL_CLOSE_EVENT(2) 先记录中断请求，等当前收尾或回滚做完再退出。
+    if ctrl_type <= 2 {
+        STOPPED.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
 
 /// Windows 没有 SIGPIPE，无需恢复信号处置。
 pub fn restore_sigpipe() {}
@@ -20,16 +43,31 @@ pub fn typed(_name: &str) -> bool {
     false
 }
 
-/// 存续期间通过 `SetConsoleCtrlHandler` 拦截 Ctrl-C 与关闭窗口事件，保证改到一半的步骤先回滚完。
+/// 存续期间通过 `SetConsoleCtrlHandler` 拦截 Ctrl-C 与关闭窗口事件，保证网页服务收尾或记账步骤先回滚完。
 pub struct Hold(());
 
 pub fn hold() -> Hold {
-    todo!("step3: SetConsoleCtrlHandler 注册中断延迟标志")
+    if HOLD_DEPTH.fetch_add(1, Ordering::SeqCst) == 0 {
+        STOPPED.store(false, Ordering::SeqCst);
+        // SAFETY: `on_console_ctrl` 满足 Windows `HandlerRoutine` 调用约定；无控制台句柄时 API 返回 0 安全降级。
+        unsafe { _ = SetConsoleCtrlHandler(Some(on_console_ctrl), 1) };
+    }
+    Hold(())
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if HOLD_DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // SAFETY: 卸载上面注册的同一个静态处理函数。
+            unsafe { _ = SetConsoleCtrlHandler(Some(on_console_ctrl), 0) };
+            STOPPED.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// `hold` 期间是否收到过中断或关闭控制台事件。
 pub fn stopped() -> bool {
-    todo!("step3: 读取控制台中断原子标志")
+    STOPPED.load(Ordering::SeqCst)
 }
 
 /// 前台运行子进程并等待退出，把 Ctrl-C 交给子进程处理，返回退出码。

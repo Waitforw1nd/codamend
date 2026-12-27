@@ -339,8 +339,6 @@ impl Install {
         }
         #[cfg(windows)]
         {
-            const SHARED: [&str; 4] =
-                [r"C:\Windows", r"C:\Windows\System32", r"C:\Program Files", r"C:\Program Files (x86)"];
             let has_mark = match self.runtime {
                 Runtime::Node => {
                     self.root.join("node_modules/npm").exists()
@@ -351,8 +349,7 @@ impl Install {
                 Runtime::Java => self.root.join("release").exists(),
                 Runtime::Go => self.root.join("VERSION").exists(),
             };
-            let is_drive_root = self.root.parent().is_none();
-            !is_drive_root && !SHARED.iter().any(|s| self.root.as_os_str().eq_ignore_ascii_case(s)) && has_mark
+            !is_windows_shared_dir(&self.root) && has_mark
         }
     }
 
@@ -417,6 +414,59 @@ impl Install {
     }
 }
 
+#[cfg(windows)]
+fn is_windows_shared_dir(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return true;
+    }
+    let norm_of = |p: &Path| p.display().to_string().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let norm = norm_of(dir);
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rel = norm[2..].trim_start_matches('/');
+        const SHARED_REL: &[&str] = &[
+            "",
+            "windows",
+            "windows/system32",
+            "windows/syswow64",
+            "program files",
+            "program files (x86)",
+            "program files/common files",
+            "program files (x86)/common files",
+            "program files/microsoft",
+            "program files (x86)/microsoft",
+            "programdata",
+            "users",
+        ];
+        if SHARED_REL.contains(&rel) {
+            return true;
+        }
+    }
+    if let Some(home) = sys::home_dir().map(|h| sys::real_path(&h)) {
+        let real_dir = sys::real_path(dir);
+        let home_norm = norm_of(&home);
+        let dir_norm = norm_of(&real_dir);
+        // 家目录自身及其所有祖先目录（如 `C:\Users`）都不是单份运行时的专属目录。
+        if home_norm == dir_norm || home_norm.starts_with(&format!("{dir_norm}/")) {
+            return true;
+        }
+        const HOME_SHARED: &[&str] = &[
+            "appdata",
+            "appdata/local",
+            "appdata/roaming",
+            "appdata/local/programs",
+            "appdata/local/microsoft",
+            "appdata/local/microsoft/windowsapps",
+        ];
+        if let Some(rest) = dir_norm.strip_prefix(&format!("{home_norm}/"))
+            && HOME_SHARED.contains(&rest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +522,34 @@ mod tests {
         assert_eq!(Runtime::Go.root_from_exe(&go.exe), Some(dir.join("Go")));
         assert_eq!(go.tool("gofmt"), dir.join("Go").join("bin").join("gofmt.exe"));
         assert!(!Owner { kind: OwnerKind::Stub, name: "Microsoft Store".into(), remove: None }.adoptable());
+
+        // 跨盘符公共目录、厂商共享父目录（如 `C:\Program Files\Microsoft`）及用户家目录祖先绝不能判为独占目录
+        for shared in [
+            r"C:\",
+            r"D:\",
+            r"C:\Windows",
+            r"D:\Program Files",
+            r"C:\Program Files\Microsoft",
+            r"C:\Program Files (x86)\Microsoft",
+            r"C:\ProgramData",
+            r"C:\Users",
+        ] {
+            assert!(is_windows_shared_dir(Path::new(shared)), "{shared}");
+            let fake = Install {
+                root: PathBuf::from(shared),
+                exe: PathBuf::from(shared).join("bin").join("java.exe"),
+                ..java.clone()
+            };
+            assert!(!fake.exclusive(), "{shared}");
+        }
+        if let Some(home) = sys::home_dir() {
+            assert!(is_windows_shared_dir(&home));
+            assert!(is_windows_shared_dir(&home.join("AppData/Local/Programs")));
+        }
+        fs::create_dir_all(dir.join("jdk-21")).unwrap();
+        fs::write(dir.join("jdk-21").join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+        assert!(java.exclusive());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

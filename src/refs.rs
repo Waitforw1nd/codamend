@@ -155,6 +155,7 @@ impl Refs {
         for file in dirs.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
             look(&file.path(), &read(&file.path(), LIMIT, true));
         }
+        #[cfg(unix)]
         if let Ok(out) = sys::capture(sys::tool("crontab").arg("-l")) {
             look(Path::new("crontab"), &out.stdout);
         }

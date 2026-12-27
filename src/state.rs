@@ -104,7 +104,7 @@ impl Layout {
     ///
     /// 按真实位置比：旧终端的 PATH 里可能还留着经由链接的写法。最后一段不解开，垫片本身就是链接。
     pub fn owns(&self, path: &Path) -> bool {
-        let dir = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+        let dir = path.parent().filter(|d| d.is_absolute()).map(sys::real_path);
         let real = dir.zip(path.file_name()).map_or_else(|| path.to_owned(), |(dir, name)| dir.join(name));
         [self.shims(), self.extras(), self.current_java()].iter().any(|own| real.starts_with(own))
     }
@@ -476,15 +476,30 @@ mod tests {
 
     #[test]
     fn reads_the_registry_written_by_the_first_release() {
-        let dir = fs::canonicalize(sys::temp_dir("kept")).unwrap();
+        let dir = sys::real_path(&sys::temp_dir("kept"));
         let (old, new) = (dir.join("python2"), dir.join("python3"));
         [&old, &new].iter().for_each(|p| fs::write(p, "").unwrap());
         let state = |kept: &str| -> State { serde_json::from_str(&format!(r#"{{"split_python":{kept}}}"#)).unwrap() };
         assert_eq!(state("true").split_python.program(&old), Some(old.clone()));
         assert_eq!(state("false").split_python.program(&old), None);
-        let list = state(&format!(r#"{{"{0}":"{0}"}}"#, old.display())).split_python;
+        let old_json = serde_json::to_string(&old).unwrap();
+        let list = state(&format!("{{{old_json}:{old_json}}}")).split_python;
         assert_eq!((list.program(&old), list.program(&new)), (Some(old.clone()), None));
         assert_eq!(State::default().split_python.program(&old), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layout_owns_recognizes_shims_extras_and_current_java_without_verbatim_mismatch() {
+        let dir = sys::real_path(&sys::temp_dir("owns"));
+        let layout = Layout { root: dir.join(".codamend") };
+        fs::create_dir_all(layout.shims()).unwrap();
+        fs::create_dir_all(layout.extras()).unwrap();
+        fs::create_dir_all(layout.current_java().join("bin")).unwrap();
+        assert!(layout.owns(&layout.shims().join("node.exe")));
+        assert!(layout.owns(&layout.extras().join("tsc.cmd")));
+        assert!(layout.owns(&layout.current_java().join("bin").join("java.exe")));
+        assert!(!layout.owns(&dir.join("other").join("node.exe")));
         fs::remove_dir_all(dir).unwrap();
     }
 

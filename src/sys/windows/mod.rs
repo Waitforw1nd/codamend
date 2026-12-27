@@ -65,3 +65,20 @@ pub fn is_musl() -> bool {
 pub fn glibc() -> Option<(u64, u64)> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_stopped_and_reserve_work_without_panicking() {
+        let dir = temp_dir("win-sys");
+        let guard = hold();
+        assert!(!stopped());
+        drop(guard);
+        let reserved = dir.join("reserve.bin");
+        reserve(&reserved, 128 << 10).unwrap();
+        assert_eq!(std::fs::metadata(&reserved).unwrap().len(), 128 << 10);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -123,9 +123,9 @@ pub fn login_shell() -> PathBuf {
     todo!("step1: 定位 PowerShell 或用户默认终端程序路径")
 }
 
-/// 当前用户的家目录（优先 `USERPROFILE`，缺失时查进程令牌 Profile 目录）。
+/// 当前用户的家目录（优先 `USERPROFILE` / `HOME`；TODO(step1): 环境变量被清空时回退查进程令牌 Profile 目录）。
 pub fn home_dir() -> Option<PathBuf> {
-    todo!("step1: 获取当前用户真实 Profile 目录")
+    super::env("USERPROFILE").or_else(|| super::env("HOME")).map(PathBuf::from)
 }
 
 /// 列举本机所有本地固定磁盘的根目录（如 `C:\`、`D:\`）。

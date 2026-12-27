@@ -355,8 +355,24 @@ fn pip_python(pip: &Path, probe: &Probe) -> Option<Version> {
 /// 一个入口的 JAVA_HOME 指向哪个版本。
 fn java_home(facts: &Facts, probe: &Probe) -> Option<Version> {
     let home = probe.env.get("JAVA_HOME").filter(|v| !v.is_empty())?;
-    let exe = fs::canonicalize(Path::new(home).join("bin/java")).ok()?;
+    let exe = Runtime::Java
+        .exe_candidates(Path::new(home))
+        .into_iter()
+        .find_map(|p| p.is_file().then(|| sys::real_path(&p)))?;
     Some(facts.scan.installs.iter().find(|i| i.exe == exe)?.version.clone())
+}
+
+fn is_runtime_command_path(path: &Path, rt: Runtime) -> bool {
+    #[cfg(unix)]
+    {
+        path.ends_with(rt.command())
+    }
+    #[cfg(windows)]
+    {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(rt.exe_name()) || n.eq_ignore_ascii_case(rt.command()))
+    }
 }
 
 /// 用户正在用的这一份好好的，但认不出来历，或在临时目录、某个项目里，不能登记；
@@ -372,7 +388,7 @@ pub fn left_alone(ctx: &Ctx, facts: &Facts, rt: Runtime) -> Option<LeftAlone> {
     let own = |(probe, hit): &(&Probe, &Hit)| {
         let inside = hit.venv.is_some() || probe.activated().is_some_and(|env| hit.path.starts_with(env));
         let elsewhere = ctx.layout.owns(&hit.path) || table::on_windows(&hit.path);
-        hit.version.is_some() && !inside && !elsewhere && hit.path.ends_with(rt.command())
+        hit.version.is_some() && !inside && !elsewhere && is_runtime_command_path(&hit.path, rt)
     };
     let (_, hit) = hits.into_iter().find(own)?;
     let (version, id) = (hit.version.clone()?, rt.id());
