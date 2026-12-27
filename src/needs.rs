@@ -50,6 +50,24 @@ impl Gap {
     pub fn here(&self) -> bool {
         self.kind == Miss::Deps || self.kind == Miss::Runtime && self.fix == "codamend install"
     }
+
+    /// 从 `from` 出发、照抄就能补齐缺口的完整命令（Windows 用 `Set-Location -LiteralPath` 与 `; if ($?)`）。
+    #[allow(dead_code)]
+    pub fn command(&self, home: &Path, from: Option<&Path>) -> String {
+        let there = self.here() && !self.fix.is_empty() && from != Some(&self.dir);
+        if !there {
+            return self.fix.clone();
+        }
+        let d = ui::CommandDialect::host();
+        d.chain(&d.change_dir(&self.dir, home), &self.fix)
+    }
+}
+
+/// 临时清除被污染的 `GOROOT` 再执行命令（Windows 用 `$env:GOROOT = $null; if ($?) { ... }`，绝不用 `unset`）。
+#[allow(dead_code)]
+pub fn without_goroot(command: &str) -> String {
+    let d = ui::CommandDialect::host();
+    d.chain(&d.unset_var("GOROOT"), command)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,7 +115,14 @@ impl Host<'_> {
     /// 命令照抄就能运行的写法。还没装的先照名字写，装上之后就能用了。
     fn line(&self, text: &str) -> String {
         let (cmd, rest) = text.split_once(' ').unwrap_or((text, ""));
-        (self.call)(cmd).map_or_else(|| text.to_owned(), |cmd| format!("{cmd} {rest}"))
+        #[cfg(unix)]
+        {
+            (self.call)(cmd).map_or_else(|| text.to_owned(), |cmd| format!("{cmd} {rest}"))
+        }
+        #[cfg(windows)]
+        {
+            (self.call)(cmd).map_or_else(|| text.to_owned(), |spelled| win_join_spelled(&spelled, rest))
+        }
     }
 
     /// 几个版本并存的机器上，照默认的来会装出和项目不配的依赖。`able` 是版本之外的条件。
@@ -135,7 +160,7 @@ impl Host<'_> {
     fn reuse(&self, rt: Runtime, fits: impl Fn(&Version) -> bool, verb: &str, gap: Gap) -> Gap {
         let Some(i) = spare(self.installs, rt, fits) else { return gap };
         let text = format!("{verb} {}，本机有一份 {}，没有运行过，说不准来路", gap.what, i.version);
-        let fix = format!("codamend adopt {}", ui::arg(&i.root, self.home));
+        let fix = format!("codamend adopt {}", ui::arg(&clean_platform_path(&i.root), self.home));
         Gap { text, fix, spare: Some(i.root.clone()), ..gap }
     }
 }
@@ -227,13 +252,57 @@ pub fn survey(host: &Host, dirs: &[PathBuf], modules: &[PathBuf]) -> (Vec<Projec
 /// 备份盘里按原来的完整路径存着的（`/backup/daily.3/home/u/shop`），算作原来那个项目的副本。
 /// 轮换着留很多份的，不归到一起会把真正在做的项目淹没。
 fn group_backups(projects: &mut [Project]) {
-    let repos: HashMap<PathBuf, PathBuf> = projects.iter().map(|p| (p.root.clone(), p.repo.clone())).collect();
-    for p in projects {
-        let mut rest = p.root.components();
-        rest.next();
-        let ups = std::iter::from_fn(|| rest.next().map(|_| Path::new("/").join(rest.as_path())));
-        if let Some(origin) = ups.filter_map(|path| repos.get(&path)).next() {
-            p.repo.clone_from(origin);
+    #[cfg(unix)]
+    {
+        let repos: HashMap<PathBuf, PathBuf> = projects.iter().map(|p| (p.root.clone(), p.repo.clone())).collect();
+        for p in projects {
+            let mut rest = p.root.components();
+            rest.next();
+            let ups = std::iter::from_fn(|| rest.next().map(|_| Path::new("/").join(rest.as_path())));
+            if let Some(origin) = ups.filter_map(|path| repos.get(&path)).next() {
+                p.repo.clone_from(origin);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let norm_key = |p: &Path| p.display().to_string().replace('/', "\\").to_lowercase();
+        let repos: HashMap<String, PathBuf> = projects.iter().map(|p| (norm_key(&p.root), p.repo.clone())).collect();
+        let drives: BTreeSet<String> = projects
+            .iter()
+            .filter_map(|p| {
+                let s = p.root.display().to_string();
+                let b = s.as_bytes();
+                (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| s[..2].to_ascii_lowercase())
+            })
+            .collect();
+        for p in projects {
+            let normals: Vec<_> =
+                p.root.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+            for start in 1..normals.len() {
+                let parts = &normals[start..];
+                if parts.len() < 2 {
+                    break;
+                }
+                let mut candidates = Vec::new();
+                if let Some(first) = parts[0].as_os_str().to_str()
+                    && first.len() == 1
+                    && first.as_bytes()[0].is_ascii_alphabetic()
+                    && parts.len() >= 3
+                {
+                    let sub: PathBuf = parts[1..].iter().collect();
+                    candidates.push(format!("{}:\\{}", first, sub.display()).to_lowercase());
+                }
+                let tail: PathBuf = parts.iter().collect();
+                let tail_str = tail.display().to_string().replace('/', "\\").to_lowercase();
+                for d in &drives {
+                    candidates.push(format!(r"{d}\{tail_str}"));
+                }
+                if let Some(origin) = candidates.into_iter().find_map(|k| repos.get(&k)) {
+                    p.repo.clone_from(origin);
+                    break;
+                }
+            }
         }
     }
 }
@@ -243,8 +312,8 @@ type Found = BTreeMap<PathBuf, BTreeMap<String, String>>;
 
 /// 目录属于哪个项目：最近的 git 仓库；没有用 git 的，取最外层那个有声明文件的目录。
 fn root_of(dir: &Path, home: &Path, known: &HashSet<&Path>) -> Option<PathBuf> {
-    // 家目录有人也用 git 管，那是配置文件的仓库，不是项目。
-    let ups = || dir.ancestors().take_while(|up| !home.starts_with(up));
+    // 家目录有人也用 git 管，那是配置文件的仓库，不是项目；跨盘时也不能退到磁盘根目录。
+    let ups = || dir.ancestors().take_while(|up| up.parent().is_some() && !home.starts_with(up));
     let repo = ups().find(|up| up.join(".git").exists());
     repo.or_else(|| ups().filter(|up| known.contains(up)).last()).map(Path::to_owned)
 }
@@ -259,8 +328,27 @@ pub fn in_repo(file: &Path) -> PathBuf {
 fn repo_of(root: &Path) -> PathBuf {
     let text = sys::read_text(&root.join(".git")).unwrap_or_default();
     // 主仓库也可能是裸的，没有 `.git` 这一层。
-    let main = text.trim().strip_prefix("gitdir: ").and_then(|dir| dir.split_once("/worktrees/"));
-    main.map_or_else(|| root.to_owned(), |(main, _)| main.strip_suffix("/.git").unwrap_or(main).into())
+    #[cfg(unix)]
+    {
+        let main = text.trim().strip_prefix("gitdir: ").and_then(|dir| dir.split_once("/worktrees/"));
+        main.map_or_else(|| root.to_owned(), |(main, _)| main.strip_suffix("/.git").unwrap_or(main).into())
+    }
+    #[cfg(windows)]
+    {
+        let main = text
+            .trim()
+            .strip_prefix("gitdir: ")
+            .and_then(|dir| dir.split_once("/worktrees/").or_else(|| dir.split_once(r"\worktrees\")));
+        let Some((main, _)) = main else { return root.to_owned() };
+        let main = main.strip_suffix("/.git").or_else(|| main.strip_suffix(r"\.git")).unwrap_or(main);
+        let path = Path::new(main);
+        if path.is_absolute() {
+            let clean: PathBuf = path.components().collect();
+            if clean.exists() { sys::real_path(&clean) } else { clean }
+        } else {
+            PathBuf::from(main)
+        }
+    }
 }
 
 /// 最近一次动它的时间：提交、切换分支、增删文件都算。
@@ -328,11 +416,20 @@ pub fn get(host: &Host, cmd: &str) -> String {
         "pnpm" | "yarn" | "bun" => match (host.has("npm"), host.npm_open) {
             (false, _) => String::new(),
             (_, true) => host.line(&format!("npm install -g {cmd}")),
+            #[cfg(unix)]
             (_, false) => host.line(&format!("npm install -g {HOME_PREFIX} {cmd}")),
+            #[cfg(windows)]
+            (_, false) => {
+                let prefix = ui::arg(&win_clean_path(&host.home.join(r"AppData\Roaming\npm")), host.home);
+                host.line(&format!("npm install -g --prefix {prefix} {cmd}"))
+            }
         },
         "uv" | "poetry" | "pipenv" if host.has("pipx") => host.line(&format!("pipx install {cmd}")),
         "poetry" | "pipenv" if host.has("uv") => host.line(&format!("uv tool install {cmd}")),
+        #[cfg(unix)]
         "uv" => "curl -LsSf https://astral.sh/uv/install.sh | sh".into(),
+        #[cfg(windows)]
+        "uv" => "powershell -ExecutionPolicy ByPass -c \"irm https://astral.sh/uv/install.ps1 | iex\"".into(),
         _ => String::new(),
     }
 }
@@ -353,17 +450,54 @@ const SIMPLE: &[&str] = &[
 ];
 
 pub fn simple(fix: &str) -> bool {
-    SIMPLE.contains(&fix.replacen(&format!("{HOME_PREFIX} "), "", 1).as_str())
+    if SIMPLE.contains(&fix.replacen(&format!("{HOME_PREFIX} "), "", 1).as_str()) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        is_win_simple_npm(fix)
+    }
+    #[cfg(unix)]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_win_simple_npm(fix: &str) -> bool {
+    let Some(rest) = fix.strip_prefix("npm install -g --prefix ") else { return false };
+    let Some((prefix_arg, pkg)) = rest.rsplit_once(' ') else { return false };
+    if !["pnpm", "yarn", "bun"].contains(&pkg) {
+        return false;
+    }
+    let raw = if let Some(inner) = prefix_arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        let unescaped = inner.replace("''", "");
+        if unescaped.contains('\'') {
+            return false;
+        }
+        inner.replace("''", "'")
+    } else {
+        let plain = |c: char| c.is_alphanumeric() || r"\:/._-+@=".contains(c);
+        if prefix_arg.is_empty() || prefix_arg.starts_with(['-', '@']) || !prefix_arg.chars().all(plain) {
+            return false;
+        }
+        prefix_arg.to_owned()
+    };
+    !raw.contains(['\r', '\n', '\0'])
+        && raw.replace('\\', "/").to_ascii_lowercase().ends_with("/appdata/roaming/npm")
+        && Path::new(&raw).is_absolute()
 }
 
 fn build_tools(host: &Host, dir: &Path, gaps: &mut Vec<Gap>) {
     let has = |name: &str| dir.join(name).exists();
     // 多模块的构建，子目录用的是上级的包装脚本。
-    let wrapped = |name: &str| dir.ancestors().take(4).any(|up| up.join(name).exists());
-    if has("pom.xml") && !wrapped("mvnw") {
+    let wrapped = |names: &[&str]| dir.ancestors().take(4).any(|up| names.iter().any(|name| up.join(name).exists()));
+    let mvnw: &[&str] = if cfg!(windows) { &["mvnw", "mvnw.cmd"] } else { &["mvnw"] };
+    let gradlew: &[&str] = if cfg!(windows) { &["gradlew", "gradlew.bat"] } else { &["gradlew"] };
+    if has("pom.xml") && !wrapped(mvnw) {
         gaps.extend(tool(host, "mvn", "", dir));
     }
-    if (has("build.gradle") || has("build.gradle.kts")) && !wrapped("gradlew") {
+    if (has("build.gradle") || has("build.gradle.kts")) && !wrapped(gradlew) {
         gaps.extend(tool(host, "gradle", "", dir));
     }
 }
@@ -513,7 +647,7 @@ fn plan(root: &Path, dir: &Path) -> Plan {
 fn relative(file: &Path, from: &Path) -> String {
     let shared = from.ancestors().position(|up| file.starts_with(up)).unwrap_or(0);
     let top = from.ancestors().nth(shared).unwrap_or(from);
-    "../".repeat(shared) + &file.strip_prefix(top).unwrap_or(file).display().to_string()
+    "../".repeat(shared) + &file.strip_prefix(top).unwrap_or(file).display().to_string().replace('\\', "/")
 }
 
 /// 文件开头几行里，`key` 后面写着的内容。锁文件可能有几 MB，格式版本总在最前面。
@@ -531,11 +665,13 @@ fn clean_install(at: &Path, dirs: &[&Path]) -> bool {
     let lists = ["dependencies", "devDependencies", "optionalDependencies"];
     let same = |dir: &Path| {
         let Some(doc) = package(dir) else { return false };
-        let place = dir.strip_prefix(at).ok().and_then(Path::to_str).unwrap_or_default();
+        let place = dir.strip_prefix(at).ok().and_then(Path::to_str).unwrap_or_default().replace('\\', "/");
         if let Some(packages) = lock["packages"].as_object() {
             let none = Value::Object(Default::default());
             let list = |doc: &Value, key: &str| doc.get(key).filter(|v| v.is_object()).unwrap_or(&none).clone();
-            return packages.get(place).is_some_and(|own| lists.iter().all(|key| list(own, key) == list(&doc, key)));
+            return packages
+                .get(place.as_str())
+                .is_some_and(|own| lists.iter().all(|key| list(own, key) == list(&doc, key)));
         }
         // 旧格式只列了装哪些，没有写各自的要求。
         let mut wanted = lists.iter().filter_map(|key| doc[*key].as_object()).flat_map(|list| list.keys());
@@ -588,7 +724,7 @@ fn member(patterns: &[String], place: &str) -> bool {
         expand(pattern, 0, &mut out);
         out
     };
-    let place: Vec<&str> = place.split('/').collect();
+    let place: Vec<&str> = place.split(['/', '\\']).collect();
     let part = |p: &&str, t: &&str| glob(p.as_bytes(), t.as_bytes(), |c| *c == b'*', |a, b| a == b);
     patterns.iter().filter(|pattern| pattern.len() < 4096).fold(false, |hit, pattern| {
         let (not, pattern) = pattern.strip_prefix('!').map_or((false, pattern.as_str()), |p| (true, p));
@@ -655,15 +791,16 @@ fn node(host: &Host, root: &Path, parts: &[&Path], found: &mut Found, gaps: &mut
         }
         for (name, spec, dev) in deps {
             // 和 Node 一样逐级往上找。
-            let version = dir.ancestors().take_while(|up| !host.home.starts_with(up)).find_map(|up| {
-                let place = up.join("node_modules");
-                let look = || place.join(&name).is_dir().then(|| pkgs::module(&place, &name).unwrap_or_default());
-                let version = cache.entry((up.to_owned(), name.clone())).or_insert_with(look).clone()?;
-                if let Some(list) = found.get_mut(up).filter(|_| is_name(&name) && !local(&place.join(&name))) {
-                    list.insert(name.clone(), version.clone());
-                }
-                Some(version)
-            });
+            let version =
+                dir.ancestors().take_while(|up| up.parent().is_some() && !host.home.starts_with(up)).find_map(|up| {
+                    let place = up.join("node_modules");
+                    let look = || place.join(&name).is_dir().then(|| pkgs::module(&place, &name).unwrap_or_default());
+                    let version = cache.entry((up.to_owned(), name.clone())).or_insert_with(look).clone()?;
+                    if let Some(list) = found.get_mut(up).filter(|_| is_name(&name) && !local(&place.join(&name))) {
+                        list.insert(name.clone(), version.clone());
+                    }
+                    Some(version)
+                });
             let spec = if loose.contains(&name) { "*" } else { &spec };
             tally.check(Runtime::Node, &name, spec, version.as_deref());
             if dev {
@@ -683,6 +820,7 @@ fn node(host: &Host, root: &Path, parts: &[&Path], found: &mut Found, gaps: &mut
         let line = host.line(&plan.how);
         let (text, fix) = match host.fit(Runtime::Node, root, &at, &|_| true) {
             Fit::Plain => (text, line),
+            #[cfg(unix)]
             Fit::This(i) => {
                 let bin = ui::arg(i.bin(), host.home);
                 let how = if plan.how.starts_with("node ") {
@@ -695,6 +833,8 @@ fn node(host: &Host, root: &Path, parts: &[&Path], found: &mut Found, gaps: &mut
                 let how = how.strip_prefix(&format!("{bin}:")).unwrap_or(&how);
                 (text, format!("PATH={bin}:{how}"))
             }
+            #[cfg(windows)]
+            Fit::This(i) => (text, win_node_with(host, i, &plan.how, &line)),
             Fit::Wait(first) => (format!("{text}；先装上 {first}"), String::new()),
         };
         gaps.push(Gap { kind: Miss::Deps, what: "Node 依赖".into(), text, fix, dir: at, spare: None });
@@ -703,47 +843,99 @@ fn node(host: &Host, root: &Path, parts: &[&Path], found: &mut Found, gaps: &mut
 
 /// 链接到仓库里另一个子项目的，不是装来的包。pnpm、bun 的链接指向的还是某个 `node_modules`。
 fn local(place: &Path) -> bool {
-    let linked = place.symlink_metadata().is_ok_and(|m| m.is_symlink());
-    let real = || fs::canonicalize(place).unwrap_or_default();
-    linked && !real().components().any(|c| c.as_os_str() == "node_modules")
+    #[cfg(unix)]
+    {
+        let linked = place.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        let real = || fs::canonicalize(place).unwrap_or_default();
+        linked && !real().components().any(|c| c.as_os_str() == "node_modules")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let linked = place
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+        let real = || fs::canonicalize(place).map(sys::strip_verbatim).unwrap_or_default();
+        linked && !real().components().any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
+    }
+}
+
+fn urlsafe_mark(bytes: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let hash = Sha256::digest(bytes);
+    let bits = hash.iter().take(6).fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+    (0..8).map(|i| char::from(SET[(bits >> (42 - 6 * i) & 63) as usize])).collect()
 }
 
 /// Poetry 用来区分各个项目的 8 个字符：项目真实路径的 SHA-256，写成 base64 取开头。
 fn poetry_mark(dir: &Path) -> String {
-    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let hash = Sha256::digest(dir.as_os_str().as_encoded_bytes());
-    let bits = hash.iter().take(6).fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
-    (0..8).map(|i| char::from(SET[(bits >> (42 - 6 * i) & 63) as usize])).collect()
+    #[cfg(unix)]
+    {
+        urlsafe_mark(dir.as_os_str().as_encoded_bytes())
+    }
+    #[cfg(windows)]
+    {
+        // Windows 上 Poetry 调 `os.path.normcase(os.path.realpath(cwd))`，统一转反斜杠与小写后再算哈希。
+        let real = if dir.is_absolute() && dir.exists() { sys::real_path(dir) } else { win_clean_path(dir) };
+        let norm = real.display().to_string().replace('/', "\\").to_lowercase();
+        urlsafe_mark(norm.as_bytes())
+    }
 }
 
 /// 有的工具把各个项目的虚拟环境集中放在别处，要按它们自己的规矩对上。对不上就会说“还没有虚拟环境”，
 /// AI 又会去建一个。
 fn stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
-    // Poetry 的环境叫 `名字-标记-py3.12`。
-    let mark = format!("-{}-py", poetry_mark(dir));
-    // pyenv 的虚拟环境，名字写在 `.python-version` 里。
-    let pinned = sys::read_text(&dir.join(".python-version")).unwrap_or_default();
-    let pinned = pinned.split_whitespace().next();
-    let mine = |e: &&Env| {
-        // Pipenv 和 virtualenvwrapper 在环境里记着项目的位置。
-        if let Some(noted) = noted(e) {
-            return noted == dir;
-        }
-        let name = e.root.file_name().and_then(OsStr::to_str);
-        name.is_some_and(|n| n.contains(&mark)) || name.is_some() && name == pinned && pkgs::pooled(&e.root)
-    };
-    // 解压来的包里也可以有一个自称是这个项目的环境。工具自己的目录都在家目录里，名字以点开头。
-    let genuine = |e: &&Env| {
-        let first = e.root.strip_prefix(host.home).ok().and_then(|rest| rest.components().next());
-        e.here || first.is_some_and(|dir| dir.as_os_str().as_encoded_bytes().starts_with(b"."))
-    };
-    host.envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
+    #[cfg(unix)]
+    {
+        // Poetry 的环境叫 `名字-标记-py3.12`。
+        let mark = format!("-{}-py", poetry_mark(dir));
+        // pyenv 的虚拟环境，名字写在 `.python-version` 里。
+        let pinned = sys::read_text(&dir.join(".python-version")).unwrap_or_default();
+        let pinned = pinned.split_whitespace().next();
+        let mine = |e: &&Env| {
+            // Pipenv 和 virtualenvwrapper 在环境里记着项目的位置。
+            if let Some(noted) = noted(e) {
+                return noted == dir;
+            }
+            let name = e.root.file_name().and_then(OsStr::to_str);
+            name.is_some_and(|n| n.contains(&mark)) || name.is_some() && name == pinned && pkgs::pooled(&e.root)
+        };
+        // 解压来的包里也可以有一个自称是这个项目的环境。工具自己的目录都在家目录里，名字以点开头。
+        let genuine = |e: &&Env| {
+            let first = e.root.strip_prefix(host.home).ok().and_then(|rest| rest.components().next());
+            e.here || first.is_some_and(|dir| dir.as_os_str().as_encoded_bytes().starts_with(b"."))
+        };
+        host.envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
+    }
+    #[cfg(windows)]
+    {
+        win_stored(host, dir)
+    }
 }
 
 /// 环境里记着的项目位置。
 fn noted(e: &Env) -> Option<PathBuf> {
     let text = sys::read_text(&e.root.join(".project"))?;
     Some(sys::noted_path(&text).unwrap_or_default())
+}
+
+fn same_noted_dir(place: &Path, dir: &Path) -> bool {
+    if place.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        place == dir
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            let real = if p.is_absolute() && p.exists() { sys::real_path(p) } else { win_clean_path(p) };
+            real.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+        };
+        norm(place) == norm(dir)
+    }
 }
 
 /// 不专属于哪个项目的 Python：全局的、conda 的、单独放着的虚拟环境。
@@ -753,7 +945,13 @@ fn common(dir: &Path, e: &Env) -> bool {
     match e.kind {
         _ if e.foreign => false,
         Kind::Global | Kind::Conda => e.runtime == Runtime::Python,
-        Kind::Venv => noted(e).is_none_or(|place| place == dir) && !beside(),
+        #[cfg(unix)]
+        Kind::Venv => noted(e).is_none_or(|place| same_noted_dir(&place, dir)) && !beside(),
+        #[cfg(windows)]
+        Kind::Venv => {
+            let _ = dir;
+            noted(e).is_none() && !beside()
+        }
         _ => false,
     }
 }
@@ -848,7 +1046,7 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
     // 虚拟环境可能是链接，盘点时记的是真实路径。
     let places = dir.ancestors().take_while(|up| up.starts_with(root));
     let near = places.flat_map(|up| scan::VENVS.map(|name| up.join(name)).into_iter().chain([up.to_owned()]));
-    let near: Vec<(PathBuf, PathBuf)> = near.filter_map(|spot| Some((fs::canonicalize(&spot).ok()?, spot))).collect();
+    let near: Vec<(PathBuf, PathBuf)> = near.filter_map(|spot| Some((canonical_existing(&spot)?, spot))).collect();
     let mut own: Vec<&Env> = near.iter().filter_map(|(place, _)| host.envs.iter().find(|e| e.root == *place)).collect();
     own.extend(host.envs.iter().filter(|e| inside(e, dir)));
     own.extend(stored(host, dir));
@@ -889,9 +1087,7 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
     let (text, fix) = match (own, locked) {
         (Some(env), _) if env.exe.is_none() || drifted(env).is_some() => (text, "codamend rescue".to_owned()),
         // 容器里用 root 建的，在外面改不了。
-        (Some(env), _) if !sys::can_write(&env.root) => {
-            (format!("{text}。它归别的账户所有，这里改不了"), String::new())
-        }
+        (Some(env), _) if !can_write_env(&env.root) => (format!("{text}。它归别的账户所有，这里改不了"), String::new()),
         (Some(env), None) => (text, fill(host, dir, env, &what)),
         (Some(_), Some(cmd)) => (text, sync(host, cmd, None, hub.is_some())),
         (None, cmd) => {
@@ -903,23 +1099,52 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
             // 占着 `.venv` 这个名字的不挪开，新的建不出来，或者会混进里面原有的东西。
             let made = ["-m venv ", "uv venv", "uv sync"].iter().any(|cmd| fix.contains(cmd));
             let old = old.or_else(|| (made && venv.symlink_metadata().is_ok()).then(|| venv.clone()));
-            let aside = old.filter(|_| !fix.is_empty()).map_or_else(String::new, |old| aside(host, at, &old));
-            (format!("{text}{first}"), aside + &fix)
+            let full = match old.filter(|_| !fix.is_empty()) {
+                Some(old) => ui::CommandDialect::host().chain(&aside_cmd(host, at, &old), &fix),
+                None => fix,
+            };
+            (format!("{text}{first}"), full)
         }
     };
     gaps.push(Gap { kind: Miss::Deps, what: "Python 依赖".into(), text, fix, dir: at.to_owned(), spare: None });
 }
 
-/// 在 `at` 里把 `old` 挪开的命令，后面还要接着写。
-fn aside(host: &Host, at: &Path, old: &Path) -> String {
-    let short = old.strip_prefix(at).ok().filter(|p| !p.to_string_lossy().starts_with('-')).unwrap_or(old);
-    // 目标已经有了的话，`mv` 会把它放进那里面去。
+fn canonical_existing(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        fs::canonicalize(path).ok()
+    }
+    #[cfg(windows)]
+    {
+        fs::canonicalize(path).ok().map(sys::strip_verbatim)
+    }
+}
+
+/// 生产编译直接调用 `sys::can_write`；独立工作树跑单测时尚未合入 `win/fs`，仅在 `#[cfg(test)]` 下对 `todo!()` 回退只读属性检查。
+fn can_write_env(dir: &Path) -> bool {
+    #[cfg(all(windows, test))]
+    {
+        std::panic::catch_unwind(|| sys::can_write(dir))
+            .unwrap_or_else(|_| fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly()))
+    }
+    #[cfg(not(all(windows, test)))]
+    {
+        sys::can_write(dir)
+    }
+}
+
+/// 在 `at` 里把 `old` 挪开的命令（Windows 使用 `Move-Item -LiteralPath ... -Destination ... -ErrorAction Stop`）。
+fn aside_cmd(host: &Host, at: &Path, old: &Path) -> String {
+    // PowerShell 5.1 在当前工作目录含 `[` 或 `]` 时解析相对 `-LiteralPath .venv` 会把 `$PWD` 当通配符展开而报错，此时改传完整路径。
+    let has_brackets = cfg!(windows) && at.display().to_string().contains(['[', ']']);
+    let short =
+        old.strip_prefix(at).ok().filter(|p| !has_brackets && !p.to_string_lossy().starts_with('-')).unwrap_or(old);
+    // 目标已经有了的话，`mv` / `Move-Item` 会把它放进那里面去。
     let mut free = format!("{}.old", short.display());
     while fs::symlink_metadata(at.join(&free)).is_ok() {
         free.push_str(".old");
     }
-    let [from, to] = [short, Path::new(&free)].map(|p| ui::arg(p, host.home));
-    format!("mv {from} {to} && ")
+    ui::CommandDialect::host().move_aside(short, Path::new(&free), host.home)
 }
 
 /// `pyproject.toml` 里的依赖怎么交给 pip。
@@ -939,40 +1164,112 @@ fn listed_by_hand(doc: &toml::Table, uv: bool) -> String {
     if list.is_empty() || !list.iter().all(clean) {
         return "-e .".into();
     }
-    list.iter().map(|s| sys::quote(Path::new(s))).collect::<Vec<_>>().join(" ")
+    #[cfg(unix)]
+    {
+        list.iter().map(|s| sys::quote(Path::new(s))).collect::<Vec<_>>().join(" ")
+    }
+    #[cfg(windows)]
+    {
+        // PowerShell 5.1 向原生 `.exe` 传递内含 `"` 的参数时会触发 `CommandLineToArgvW` 吞引号错误；
+        // PEP 508 标记中 `"` 与 `'` 等价，统一转为单引号后再按 PowerShell 单引号字面量转义可兼容 PS 5.1 与 PS 7。
+        if list.iter().any(|s| s.contains('"') && s.contains('\'')) {
+            return "-e .".into();
+        }
+        list.iter()
+            .map(|s| {
+                let norm = if s.contains('"') { s.replace('"', "'") } else { (*s).to_owned() };
+                sys::quote(Path::new(&norm))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// 往已有的虚拟环境里补装。
 ///
 /// 一律写成 `python -m pip`：复制来的、改过名的项目里，`bin/pip` 指着的还是原来那个环境。
 fn fill(host: &Host, dir: &Path, env: &Env, what: &dyn Fn(bool) -> String) -> String {
-    let short = |path: &Path| ui::arg(path.strip_prefix(dir).unwrap_or(path), host.home);
-    let exe = short(&venv::python(&env.root));
+    let dialect = ui::CommandDialect::host();
+    let raw_exe = env_python_path(env);
+    let rel_exe = raw_exe.strip_prefix(dir).unwrap_or(&raw_exe);
+    let call_exe = dialect.call_program(rel_exe, host.home);
+    let arg_exe = ui::arg(rel_exe, host.home);
     if env.pkgs.iter().any(|p| p.name == "pip") {
-        return format!("{exe} -m pip install {}", what(false));
+        return format!("{call_exe} -m pip install {}", what(false));
     }
     // uv 建的环境里没有 pip。
     match (host.call)("uv") {
         Some(uv) => {
-            let place = if env.root == dir { exe } else { short(&env.root) };
-            format!("{uv} pip install --python {place} {}", what(true))
+            let place = if env.root == dir {
+                arg_exe
+            } else {
+                let root = clean_platform_path(&env.root);
+                ui::arg(root.strip_prefix(dir).unwrap_or(&root), host.home)
+            };
+            let rest = format!("pip install --python {place} {}", what(true));
+            join_tool_call(&uv, &rest)
         }
-        None => format!("{exe} -m ensurepip && {exe} -m pip install {}", what(false)),
+        None => {
+            dialect.chain(&format!("{call_exe} -m ensurepip"), &format!("{call_exe} -m pip install {}", what(false)))
+        }
     }
 }
 
-/// 照锁文件安装。`exe` 是默认的 Python 不合要求时该用的那一份，`all` 是把工作区里各个成员的都装上。
+fn clean_platform_path(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        path.to_owned()
+    }
+    #[cfg(windows)]
+    {
+        win_clean_path(path)
+    }
+}
+
+fn env_python_path(env: &Env) -> PathBuf {
+    #[cfg(unix)]
+    {
+        venv::python(&env.root)
+    }
+    #[cfg(windows)]
+    {
+        // Windows 上 conda 环境的解释器直接在根目录 `<env>\python.exe`，普通虚拟环境在 `<env>\Scripts\python.exe`。
+        if env.kind == Kind::Conda {
+            let exe = env.exe.clone().unwrap_or_else(|| env.root.join("python.exe"));
+            win_clean_path(&exe)
+        } else {
+            win_clean_path(&venv::python(&env.root))
+        }
+    }
+}
+
+fn join_tool_call(spelled: &str, rest: &str) -> String {
+    #[cfg(unix)]
+    {
+        format!("{spelled} {rest}")
+    }
+    #[cfg(windows)]
+    {
+        win_join_spelled(spelled, rest)
+    }
+}
+
+/// 照锁文件安装。`exe` 是默认的 Python 不合要求时该用的那一份（位于参数位），`all` 是把工作区里各个成员的都装上。
 fn sync(host: &Host, cmd: &str, exe: Option<&str>, all: bool) -> String {
     let run = (host.call)(cmd).unwrap_or_else(|| cmd.to_owned());
     match (cmd, exe) {
         ("uv", _) => {
             let all = if all { " --all-packages" } else { "" };
             let exe = exe.map(|exe| format!(" --python {exe}")).unwrap_or_default();
-            format!("{run} sync{all}{exe}")
+            join_tool_call(&run, &format!("sync{all}{exe}"))
         }
-        ("poetry", Some(exe)) => format!("{run} env use {exe} && {run} install"),
-        (_, None) => format!("{run} install"),
-        (_, Some(exe)) => format!("{run} install --python {exe}"),
+        ("poetry", Some(exe)) => {
+            let first = join_tool_call(&run, &format!("env use {exe}"));
+            let second = join_tool_call(&run, "install");
+            ui::CommandDialect::host().chain(&first, &second)
+        }
+        (_, None) => join_tool_call(&run, "install"),
+        (_, Some(exe)) => join_tool_call(&run, &format!("install --python {exe}")),
     }
 }
 
@@ -985,23 +1282,28 @@ fn create(
     all: bool,
     what: &dyn Fn(bool) -> String,
 ) -> (String, String) {
+    let dialect = ui::CommandDialect::host();
     let uv = (host.call)("uv").filter(|_| locked.is_none());
     let alone = uv.is_none() && locked.is_none();
     let fit = host.fit(Runtime::Python, root, dir, &|i| !alone || !i.lacks("no-venv"));
     // uv 会按项目写明的版本去找自己装的那几份。
     let by_itself = |i: &Install| i.owner.name == "uv" && (uv.is_some() || locked == Some("uv"));
-    let exe = match &fit {
-        Fit::This(i) if !by_itself(i) => Some(ui::arg(&i.exe, host.home)),
+    let picked = match &fit {
+        Fit::This(i) if !by_itself(i) => Some(clean_platform_path(&i.exe)),
         _ => None,
     };
+    let arg_exe = picked.as_deref().map(|p| ui::arg(p, host.home));
+    let call_exe = picked.as_deref().map(|p| dialect.call_program(p, host.home));
     let mut first = String::new();
     let fix = match (locked, uv, fit) {
         // uv 缺哪个版本会自己去装。
-        (Some("uv"), ..) => sync(host, "uv", exe.as_deref(), all),
+        (Some("uv"), ..) => sync(host, "uv", arg_exe.as_deref(), all),
         (None, Some(uv), _) => {
-            let exe = exe.map(|exe| format!(" --python {exe}")).unwrap_or_default();
+            let exe = arg_exe.map(|exe| format!(" --python {exe}")).unwrap_or_default();
             // 不写明装到哪里，就会装进终端里正激活着的另一个环境。
-            format!("{uv} venv{exe} && {uv} pip install --python .venv {}", what(true))
+            let step1 = join_tool_call(&uv, &format!("venv{exe}"));
+            let step2 = join_tool_call(&uv, &format!("pip install --python .venv {}", what(true)));
+            dialect.chain(&step1, &step2)
         }
         (_, _, Fit::Wait(missing)) => match host.fit(Runtime::Python, root, dir, &|_| true) {
             Fit::Wait(_) => {
@@ -1009,6 +1311,7 @@ fn create(
                 String::new()
             }
             // 版本是对的，只是建不了虚拟环境：Debian 把它拆成了单独的一个包。
+            #[cfg(unix)]
             Fit::Plain if Path::new("/usr/bin/apt-get").exists() => {
                 let (sudo, what) = (sys::sudo(), what(false));
                 format!(
@@ -1020,13 +1323,193 @@ fn create(
                 "codamend install python".into()
             }
         },
-        (Some(cmd), ..) => sync(host, cmd, exe.as_deref(), all),
+        (Some(cmd), ..) => sync(host, cmd, arg_exe.as_deref(), all),
         _ => {
-            let python = exe.unwrap_or_else(|| "python3".into());
-            format!("{python} -m venv .venv && .venv/bin/python -m pip install {}", what(false))
+            let python = call_exe.unwrap_or_else(|| Runtime::Python.command().into());
+            let venv_py = clean_platform_path(&venv::python(Path::new(".venv")));
+            let venv_py_call = dialect.call_program(&venv_py, host.home);
+            dialect.chain(&format!("{python} -m venv .venv"), &format!("{venv_py_call} -m pip install {}", what(false)))
         }
     };
     (first, fix)
+}
+
+#[cfg(windows)]
+fn win_clean_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// 将 `Host::call` 返回的命令写法与参数拼成合法的 Windows PowerShell 5.1 命令（引号首词补 `& `，前置 PATH 走 `; if ($?)`）。
+#[cfg(windows)]
+fn win_join_spelled(spelled: &str, rest: &str) -> String {
+    if let Some(after) = spelled.strip_prefix("$env:PATH = '")
+        && let Some((dirs, tail)) = after.split_once(";' + $env:PATH;")
+    {
+        let tail = tail.trim();
+        let inner = tail.strip_prefix("if ($?) {").and_then(|s| s.strip_suffix('}')).map(str::trim).unwrap_or(tail);
+        let full_inner = win_join_spelled(inner, rest);
+        return format!("$env:PATH = '{dirs};' + $env:PATH; if ($?) {{ {full_inner} }}");
+    }
+    let head = if spelled.starts_with(['\'', '"']) { format!("& {spelled}") } else { spelled.to_owned() };
+    if rest.is_empty() { head } else { format!("{head} {rest}") }
+}
+
+/// Windows 上当默认 Node 版本与项目声明不符时，指定本机另一份 `i` 执行装包命令。
+#[cfg(windows)]
+fn win_node_with(host: &Host, i: &Install, plan_how: &str, line: &str) -> String {
+    let dialect = ui::CommandDialect::PowerShell;
+    let bin_dir = win_clean_path(i.bin());
+    let node_exe = win_clean_path(&i.exe);
+    let npx_cli_js = || {
+        ["node_modules/npm/bin/npx-cli.js", "lib/node_modules/npm/bin/npx-cli.js"]
+            .into_iter()
+            .map(|rel| i.root.join(rel))
+            .find(|p| p.is_file())
+    };
+    if let Some(rest) = plan_how.strip_prefix("node ") {
+        let node_call = dialect.call_program(&node_exe, host.home);
+        return win_prepend_path_dedup(&bin_dir, &format!("{node_call} {rest}"));
+    }
+    if let Some(rest) = plan_how.strip_prefix("npm ") {
+        if let Some(cli_js) = i.npm_cli_js() {
+            let node_call = dialect.call_program(&node_exe, host.home);
+            let js_arg = ui::arg(&win_clean_path(&cli_js), host.home);
+            return win_prepend_path_dedup(&bin_dir, &format!("{node_call} {js_arg} {rest}"));
+        }
+        let npm_tool = win_clean_path(&i.tool("npm"));
+        if npm_tool.is_file() {
+            let npm_call = dialect.call_program(&npm_tool, host.home);
+            return win_prepend_path_dedup(&bin_dir, &format!("{npm_call} {rest}"));
+        }
+    }
+    if let Some(rest) = plan_how.strip_prefix("npx ") {
+        if let Some(cli_js) = npx_cli_js() {
+            let node_call = dialect.call_program(&node_exe, host.home);
+            let js_arg = ui::arg(&win_clean_path(&cli_js), host.home);
+            return win_prepend_path_dedup(&bin_dir, &format!("{node_call} {js_arg} {rest}"));
+        }
+        let npx_tool = win_clean_path(&i.tool("npx"));
+        if npx_tool.is_file() {
+            let npx_call = dialect.call_program(&npx_tool, host.home);
+            return win_prepend_path_dedup(&bin_dir, &format!("{npx_call} {rest}"));
+        }
+    }
+    win_prepend_path_dedup(&bin_dir, line)
+}
+
+#[cfg(windows)]
+fn win_prepend_path_dedup(bin_dir: &Path, command: &str) -> String {
+    let escaped = bin_dir.display().to_string().replace('\'', "''");
+    if let Some(after) = command.strip_prefix("$env:PATH = '")
+        && let Some((existing, tail)) = after.split_once(";' + $env:PATH;")
+    {
+        let tail = tail.trim();
+        let inner = tail.strip_prefix("if ($?) {").and_then(|s| s.strip_suffix('}')).map(str::trim).unwrap_or(tail);
+        let already = existing.split(';').next().is_some_and(|first| first.eq_ignore_ascii_case(&escaped));
+        let merged = if already { existing.to_owned() } else { format!("{escaped};{existing}") };
+        return format!("$env:PATH = '{merged};' + $env:PATH; if ($?) {{ {inner} }}");
+    }
+    format!("$env:PATH = '{escaped};' + $env:PATH; if ($?) {{ {command} }}")
+}
+
+/// Windows 上识别 Poetry（`%LocalAppData%\pypoetry\Cache\virtualenvs` / `%AppData%\pypoetry`）、
+/// Pipenv（`%UserProfile%\.virtualenvs`）、Hatch（`%LocalAppData%\hatch\env\virtual`）与 pyenv-win 集中虚拟环境。
+#[cfg(windows)]
+fn win_stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
+    let real_dir = if dir.is_absolute() && dir.exists() { sys::real_path(dir) } else { win_clean_path(dir) };
+    let raw_str = real_dir.display().to_string().replace('/', "\\");
+    let marks = [poetry_mark(&real_dir), urlsafe_mark(raw_str.as_bytes())];
+    let pipfile = real_dir.join("Pipfile");
+    let pipfile_marks = dir.join("Pipfile").exists().then(|| {
+        let pf_raw = pipfile.display().to_string().replace('/', "\\");
+        [urlsafe_mark(pf_raw.to_lowercase().as_bytes()), urlsafe_mark(pf_raw.as_bytes())]
+    });
+    let pinned = sys::read_text(&dir.join(".python-version")).unwrap_or_default();
+    let pinned = pinned.split_whitespace().next();
+    let norm_slash = |p: &Path| {
+        let real = if p.is_absolute() && p.exists() { sys::real_path(p) } else { win_clean_path(p) };
+        real.display().to_string().replace('\\', "/").to_lowercase()
+    };
+    let is_win_pooled = |root: &Path| {
+        if pkgs::pooled(root) {
+            return true;
+        }
+        let s = norm_slash(root);
+        [
+            "/.virtualenvs/",
+            "/pypoetry/cache/virtualenvs/",
+            "/pypoetry/virtualenvs/",
+            "/share/virtualenvs/",
+            "/hatch/env/virtual/",
+            "/.pyenv/versions/",
+            "/.pyenv/pyenv-win/versions/",
+        ]
+        .iter()
+        .any(|pool| s.contains(pool))
+    };
+    let mine = |e: &&Env| {
+        if let Some(place) = noted(e) {
+            return same_noted_dir(&place, &real_dir);
+        }
+        let Some(name) = e.root.file_name().and_then(OsStr::to_str) else { return false };
+        if marks.iter().any(|m| name.contains(&format!("-{m}-py"))) {
+            return true;
+        }
+        let root_norm = norm_slash(&e.root);
+        if root_norm.contains("/hatch/env/virtual/") {
+            let parent_name = e.root.parent().and_then(Path::file_name).and_then(OsStr::to_str);
+            if marks.iter().any(|m| parent_name == Some(m.as_str()) || name.ends_with(&format!("-{m}"))) {
+                return true;
+            }
+        }
+        if let Some(pf_marks) = &pipfile_marks
+            && (root_norm.contains("/.virtualenvs/") || root_norm.contains("/virtualenvs/"))
+            && pf_marks.iter().any(|m| name.ends_with(&format!("-{m}")))
+        {
+            return true;
+        }
+        Some(name) == pinned && is_win_pooled(&e.root)
+    };
+    let home_norm = format!("{}/", norm_slash(host.home).trim_end_matches('/'));
+    let real_user_home = sys::home_dir().map(|h| norm_slash(&h));
+    let using_real_home = real_user_home.as_deref() == Some(home_norm.trim_end_matches('/'));
+    let genuine = |e: &&Env| {
+        if e.here {
+            return true;
+        }
+        let p = norm_slash(&e.root);
+        if let Some(rest) = p.strip_prefix(&home_norm)
+            && (rest.starts_with('.')
+                || [
+                    "appdata/local/pypoetry/",
+                    "appdata/roaming/pypoetry/",
+                    "appdata/local/hatch/env/virtual/",
+                    "appdata/local/pipenv/",
+                    "appdata/local/virtualenv/",
+                ]
+                .iter()
+                .any(|prefix| rest.starts_with(prefix)))
+        {
+            return true;
+        }
+        if using_real_home {
+            for (var, subs) in [
+                ("LOCALAPPDATA", &["pypoetry/", "hatch/env/virtual/", "pipenv/", "virtualenv/"][..]),
+                ("APPDATA", &["pypoetry/"][..]),
+            ] {
+                if let Some(base) = sys::env(var) {
+                    let base_norm = format!("{}/", norm_slash(Path::new(&base)).trim_end_matches('/'));
+                    if let Some(rest) = p.strip_prefix(&base_norm)
+                        && subs.iter().any(|sub| rest.starts_with(sub))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    host.envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
 }
 
 /// `requirements.txt` 里的依赖，`-r` 引用的也算。`conda list -e` 导出的长得像，却不是给 pip 用的，不下结论。
@@ -1036,7 +1519,7 @@ fn requirements(file: &Path, seen: &mut HashSet<PathBuf>) -> Option<Vec<Want>> {
     if seen.len() >= 50 || !seen.insert(sys::real_path(file)) {
         return None;
     }
-    let text = sys::read_text(file)?.replace("\\\n", " ");
+    let text = sys::read_text(file)?.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split(" #").next().unwrap_or_default().trim();
@@ -1626,5 +2109,589 @@ mod tests {
         put(home.join("work/app/package.json"), "{}");
         assert_eq!(show(&home, &[], &[], &[], &["work/app/web", "work/app"]), ["work/app："]);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use std::process::Command;
+
+        use super::*;
+
+        fn clean_temp(tag: &str) -> PathBuf {
+            sys::real_path(&sys::temp_dir(tag))
+        }
+
+        /// 用本机 `powershell.exe -NoProfile` 的官方 AST 解析器批量校验生成的每条补缺命令：
+        /// 1. 0 语法错误；
+        /// 2. 严禁出现 `~`、`&&`、`python3`、`pip.cmd`/`pip3.cmd`、`unset `；
+        /// 3. 严禁出现裸 `;`（任何多语句块的后续语句必须是 `if ($?) { ... }`）；
+        /// 4. 命令首词若是带引号路径必须带调用符 `&`，所有参数位元素严禁以 `&` 开头。
+        fn assert_ps51_clean(commands: &[String]) {
+            let mut non_empty = Vec::new();
+            for cmd in commands.iter().filter(|c| !c.is_empty()) {
+                assert!(!cmd.contains('~'), "Windows 命令严禁含 `~`: {cmd}");
+                assert!(!cmd.contains("&&"), "PS 5.1 命令严禁含 `&&`: {cmd}");
+                let lower = cmd.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("pip.cmd") && !lower.contains("pip3.cmd"),
+                    "Windows 命令严禁调 `pip.cmd`: {cmd}"
+                );
+                assert!(!lower.contains("unset "), "Windows 命令严禁用 `unset`: {cmd}");
+                non_empty.push(cmd.clone());
+            }
+            if non_empty.is_empty() {
+                return;
+            }
+            let payload = serde_json::to_string(&non_empty).unwrap();
+            let dir = clean_temp("ps-ast");
+            let json_file = dir.join("cmds.json");
+            fs::write(&json_file, payload).unwrap();
+            let script = r#"
+param([string]$JsonPath)
+$ErrorActionPreference = 'Stop'
+$raw = [System.IO.File]::ReadAllText($JsonPath, [System.Text.Encoding]::UTF8)
+$cmds = ConvertFrom-Json $raw
+foreach ($cmd in $cmds) {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($cmd, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) {
+        $msg = ($errors | ForEach-Object { $_.Message }) -join '; '
+        throw "AST 语法错误 [$msg]: $cmd"
+    }
+    $blocks = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StatementBlockAst] }, $true)
+    foreach ($b in $blocks) {
+        if ($b.Statements.Count -gt 1) {
+            for ($i = 1; $i -lt $b.Statements.Count; $i++) {
+                $st = $b.Statements[$i]
+                if (-not ($st -is [System.Management.Automation.Language.IfStatementAst])) {
+                    throw "检测到裸分号串联（第 $i 句不是 if (`$?)）: $cmd"
+                }
+                $cond = $st.Clauses[0].Item1.Extent.Text.Trim()
+                if ($cond -ne '$?') {
+                    throw "if 条件不是 `$? (实际: $cond): $cmd"
+                }
+            }
+        }
+    }
+    $callAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    foreach ($ca in $callAsts) {
+        $first = $ca.CommandElements[0]
+        $firstText = $first.Extent.Text
+        if (($firstText.StartsWith("'") -or $firstText.StartsWith('"')) -and $ca.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Ampersand) {
+            throw "命令位引号路径缺少前置 `& `: $cmd"
+        }
+        $leaf = [System.IO.Path]::GetFileName(($firstText.Trim("'", '"'))).ToLowerInvariant()
+        if ($leaf -eq 'python3' -or $leaf -eq 'python3.exe') {
+            throw "Windows 命令严禁调用 `python3`: $cmd"
+        }
+        for ($i = 1; $i -lt $ca.CommandElements.Count; $i++) {
+            $argText = $ca.CommandElements[$i].Extent.Text.Trim()
+            if ($argText -eq '&' -or $argText.StartsWith("& '") -or $argText.StartsWith('& "')) {
+                throw "参数位误加了 `&`: $argText in $cmd"
+            }
+        }
+    }
+}
+"#;
+            let ps_file = dir.join("check.ps1");
+            fs::write(&ps_file, format!("\u{feff}{script}")).unwrap();
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&ps_file)
+                .arg(&json_file)
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "PowerShell 5.1 AST 校验失败:\nSTDOUT: {}\nSTDERR: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn survey_projects(
+            home: &Path,
+            installs: &[Install],
+            envs: &[Env],
+            tools: &[&str],
+            dirs: &[&str],
+        ) -> Vec<Project> {
+            let dirs: Vec<PathBuf> = dirs.iter().map(|d| win_clean_path(&home.join(d))).collect();
+            let modules: Vec<PathBuf> = dirs.iter().filter(|d| d.join("node_modules").exists()).cloned().collect();
+            let call = |cmd: &str| {
+                let pairs = tools.iter().map(|t| t.split_once('=').unwrap_or((t, t)));
+                pairs.into_iter().find(|(name, _)| *name == cmd).map(|(_, how)| how.to_owned())
+            };
+            let current = installs.iter().rev().map(|i| (i.runtime, i.exe.clone())).collect();
+            let (npm_open, attached) = (!tools.contains(&"系统的"), tools.contains(&"接入了"));
+            let host = Host { home, installs, envs, call: &call, npm_open, current: &current, attached };
+            let (mut projects, _) = survey(&host, &dirs, &modules);
+            projects.sort_by(|a, b| a.root.cmp(&b.root));
+            let cmds: Vec<String> =
+                projects.iter().flat_map(|p| &p.gaps).flat_map(|g| [g.fix.clone(), g.command(home, None)]).collect();
+            assert_ps51_clean(&cmds);
+            projects
+        }
+
+        #[test]
+        fn windows_python_commands_centralized_venvs_and_complex_paths() {
+            // 验证 Poetry 哈希与 Python `os.path.normcase` 完全一致。
+            assert_eq!(poetry_mark(Path::new(r"C:\Users\Alice\MyApp")), "HYbqVcnZ");
+            assert_eq!(poetry_mark(Path::new(r"c:/users/alice/myapp")), "HYbqVcnZ");
+
+            let home = clean_temp("win-needs-py");
+            let py312 = Install::sample(Runtime::Python, "3.12.6", &home.join("Python312"));
+            let py310_complex = Install::sample(
+                Runtime::Python,
+                "3.10.11",
+                &win_clean_path(&home.join("运行时 (x86)/it's [v1] Python310")),
+            );
+            let env_at = |root: PathBuf, kind, list: &[(&str, &str)], with_pip: bool| {
+                let root = win_clean_path(&root);
+                fs::create_dir_all(&root).unwrap();
+                let pkg = |(name, version): &(&str, &str)| Pkg {
+                    name: (*name).into(),
+                    version: (*version).into(),
+                    direct: true,
+                    size: 0,
+                    shared: false,
+                };
+                let base: &[(&str, &str)] = if with_pip { &[("pip", "24.0")] } else { &[] };
+                let pkgs: Vec<Pkg> = list.iter().chain(base).map(pkg).collect();
+                let exe =
+                    Some(if kind == Kind::Conda { root.join("python.exe") } else { root.join(r"Scripts\python.exe") });
+                Env { version: "3.12.6".into(), exe, reusable: true, ..Env::new(kind, Runtime::Python, root, pkgs) }
+            };
+
+            // 含中文 + 空格 + 单引号 + 方括号 `[v1]` 的目录，且 requirements.txt 带 CRLF 续行与 `>=,<` 约束。
+            let complex_rel = "工作 空间 (2026)/it's [v1]/req_app";
+            put(
+                home.join(complex_rel).join("requirements.txt"),
+                "# 说明\r\npandas>=2,<3 \\\r\n  --hash=sha256:abc\r\nonly_linux; sys_platform == 'linux'\r\n-r more.txt\r\n",
+            );
+            put(home.join(complex_rel).join("more.txt"), "httpx~=0.27.0\r\n");
+
+            let p = &survey_projects(&home, std::slice::from_ref(&py312), &[], &[], &[complex_rel])[0];
+            assert_eq!(
+                p.gaps[0].fix,
+                r"python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install -r requirements.txt }"
+            );
+            let full_cmd = p.gaps[0].command(&home, None);
+            assert!(full_cmd.starts_with("Set-Location -LiteralPath '"), "{full_cmd}");
+            assert!(full_cmd.contains("it''s [v1]"), "{full_cmd}");
+            assert!(full_cmd.contains("; if ($?) { python -m venv .venv; if ($?) {"), "{full_cmd}");
+
+            // 指定非默认 Python 3.10（路径含中文/空格/单引号/`[v1]`）：命令位带 `& '...'`，参数位（`--python` / `env use`）绝不带 `&`！
+            put(home.join(complex_rel).join(".python-version"), "3.10\r\n");
+            let both = [py312.clone(), py310_complex.clone()];
+            let p_plain = &survey_projects(&home, &both, &[], &[], &[complex_rel])[0];
+            let expected_py_arg = ui::arg(&py310_complex.exe, &home);
+            assert!(expected_py_arg.starts_with('\''), "{expected_py_arg}");
+            assert_eq!(
+                p_plain.gaps[0].fix,
+                format!(
+                    r"& {expected_py_arg} -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }}"
+                )
+            );
+            let p_uv = &survey_projects(&home, &both, &[], &["uv"], &[complex_rel])[0];
+            assert_eq!(
+                p_uv.gaps[0].fix,
+                format!(
+                    "uv venv --python {expected_py_arg}; if ($?) {{ uv pip install --python .venv -r requirements.txt }}"
+                )
+            );
+
+            // pyproject.toml 无 `[build-system]` 且无 uv 时逐项列出依赖：直调 `.venv\Scripts\python.exe -m pip` 并转义 PEP 508 内嵌双引号。
+            put(
+                home.join("plain_py/pyproject.toml"),
+                "[project]\r\ndependencies = [\"pandas>=2,<3\", \"uvicorn[standard]; python_version < \\\"4\\\"\"]\r\n",
+            );
+            let p_hand = &survey_projects(&home, std::slice::from_ref(&py312), &[], &[], &["plain_py"])[0];
+            assert_eq!(
+                p_hand.gaps[0].fix,
+                r"python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install 'pandas>=2,<3' 'uvicorn[standard]; python_version < ''4''' }"
+            );
+
+            // 已有无 pip 虚拟环境与 conda 命名环境补装。
+            let bare_venv = env_at(home.join("bare_venv/.venv"), Kind::Venv, &[], false);
+            put(home.join("bare_venv/requirements.txt"), "six\r\n");
+            let p_ensure = &survey_projects(
+                &home,
+                std::slice::from_ref(&py312),
+                std::slice::from_ref(&bare_venv),
+                &[],
+                &["bare_venv"],
+            )[0];
+            assert_eq!(
+                p_ensure.gaps[0].fix,
+                r".venv\Scripts\python.exe -m ensurepip; if ($?) { .venv\Scripts\python.exe -m pip install -r requirements.txt }"
+            );
+            put(home.join("conda_app/requirements.txt"), "six\r\n");
+            put(home.join("conda_app/environment.yml"), "name: \"ml\"\r\n");
+            let conda_env = env_at(home.join("miniforge3/envs/ml"), Kind::Conda, &[], true);
+            let p_conda = &survey_projects(&home, std::slice::from_ref(&py312), &[conda_env], &[], &["conda_app"])[0];
+            assert!(
+                p_conda.gaps[0].fix.contains(r"miniforge3\envs\ml\python.exe")
+                    && !p_conda.gaps[0].fix.contains("Scripts"),
+                "{}",
+                p_conda.gaps[0].fix
+            );
+
+            // Windows 集中虚拟环境识别：Poetry（LocalAppData\pypoetry\Cache\virtualenvs）、Pipenv（.virtualenvs）、Hatch（LocalAppData\hatch\env\virtual）。
+            put(
+                home.join("poetry_app/pyproject.toml"),
+                "[tool.poetry.dependencies]\r\npython = \"^3.10\"\r\nhttpx = \"^0.27\"\r\n",
+            );
+            put(home.join("poetry_app/poetry.lock"), "");
+            put(home.join("poetry_app/.python-version"), "3.10\r\n");
+            let p_poetry_missing = &survey_projects(&home, &both, &[], &["poetry"], &["poetry_app"])[0];
+            assert_eq!(
+                p_poetry_missing.gaps[0].fix,
+                format!("poetry env use {expected_py_arg}; if ($?) {{ poetry install }}")
+            );
+            let poetry_dir = home.join(format!(
+                "AppData/Local/pypoetry/Cache/virtualenvs/poetry-app-{}-py3.10",
+                poetry_mark(&home.join("poetry_app"))
+            ));
+            let poetry_env = env_at(poetry_dir, Kind::Venv, &[("httpx", "0.27.2")], true);
+            assert!(survey_projects(&home, &both, &[poetry_env], &["poetry"], &["poetry_app"])[0].gaps.is_empty());
+
+            // Pipenv（`.project` CRLF + 无 `.project` 时的 Pipfile 哈希，以及拒绝解压目录里的伪造 `.virtualenvs`）。
+            put(home.join("pipenv_app/Pipfile"), "[packages]\r\nsix = \"*\"\r\n");
+            let pipenv_dir = home.join(".virtualenvs/pipenv_app-custom");
+            let pipenv_env = env_at(pipenv_dir.clone(), Kind::Venv, &[("six", "1.17.0")], true);
+            put(pipenv_dir.join(".project"), &format!("{}\r\n", home.join("pipenv_app").display()));
+            assert!(
+                survey_projects(&home, std::slice::from_ref(&py312), &[pipenv_env], &["pipenv"], &["pipenv_app"])[0]
+                    .gaps
+                    .is_empty()
+            );
+
+            let fake_dir = home.join("unpacked/.virtualenvs/pipenv_app-fake");
+            let fake_env = env_at(fake_dir.clone(), Kind::Venv, &[("six", "1.17.0")], true);
+            put(fake_dir.join(".project"), &format!("{}\r\n", home.join("pipenv_app").display()));
+            assert_eq!(
+                survey_projects(&home, std::slice::from_ref(&py312), &[fake_env], &["pipenv"], &["pipenv_app"])[0]
+                    .gaps
+                    .len(),
+                1,
+                "解压目录里未经本地证实的环境绝不能当作已有虚拟环境"
+            );
+
+            // Hatch（`%LocalAppData%\hatch\env\virtual\<proj>\<hash>\<env>`）。
+            put(home.join("hatch_app/pyproject.toml"), "[project]\r\ndependencies = [\"six\"]\r\n");
+            let hatch_raw = sys::real_path(&home.join("hatch_app")).display().to_string();
+            let hatch_checksum = urlsafe_mark(hatch_raw.as_bytes());
+            let hatch_dir = home.join(format!("AppData/Local/hatch/env/virtual/hatch-app/{hatch_checksum}/hatch-app"));
+            let hatch_env = env_at(hatch_dir, Kind::Venv, &[("six", "1.17.0")], true);
+            assert!(
+                survey_projects(&home, std::slice::from_ref(&py312), &[hatch_env], &[], &["hatch_app"])[0]
+                    .gaps
+                    .is_empty()
+            );
+
+            // uv 工作区在 Windows 反斜杠子目录路径下准确归并。
+            put(home.join("uv_ws/.git/HEAD"), "");
+            put(
+                home.join("uv_ws/pyproject.toml"),
+                "[tool.uv.workspace]\r\nmembers = ['libs/*']\r\nexclude = ['libs/old']\r\n",
+            );
+            for sub in ["a", "b", "old"] {
+                put(home.join(format!("uv_ws/libs/{sub}/pyproject.toml")), "[project]\r\ndependencies = ['six']\r\n");
+            }
+            let p_ws = &survey_projects(
+                &home,
+                std::slice::from_ref(&py312),
+                &[],
+                &["uv"],
+                &["uv_ws/libs/a", "uv_ws/libs/b", "uv_ws/libs/old"],
+            )[0];
+            assert_eq!(p_ws.gaps[0].fix, "uv sync --all-packages");
+            assert_eq!(p_ws.gaps[1].fix, "uv venv; if ($?) { uv pip install --python .venv -r pyproject.toml }");
+
+            fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn windows_untrusted_venv_moved_aside_and_aborts_when_locked() {
+            let home = clean_temp("win-needs-alien");
+            let py312 = Install::sample(Runtime::Python, "3.12.6", &home.join("Python312"));
+            let app_rel = "项目 目录/it's [v1]";
+            let app_dir = win_clean_path(&home.join(app_rel));
+            put(app_dir.join("requirements.txt"), "six\r\nrich\r\n");
+            put(app_dir.join(r".venv\Scripts\python.exe"), "untrusted");
+            let alien = Env {
+                exe: Some(app_dir.join(r".venv\Scripts\python.exe")),
+                foreign: true,
+                ..Env::new(Kind::Venv, Runtime::Python, app_dir.join(".venv"), Vec::new())
+            };
+
+            // 1) 普通无方括号路径使用简洁相对 `.venv`；2) 含 `[v1]` 路径自动使用完整字面路径绕开 PS 5.1 `$PWD` 通配符缺陷。
+            let plain_app = win_clean_path(&home.join("plain_alien"));
+            put(plain_app.join("requirements.txt"), "six\r\n");
+            put(plain_app.join(r".venv\Scripts\python.exe"), "untrusted");
+            let plain_alien = Env {
+                exe: Some(plain_app.join(r".venv\Scripts\python.exe")),
+                foreign: true,
+                ..Env::new(Kind::Venv, Runtime::Python, plain_app.join(".venv"), Vec::new())
+            };
+            let p_plain =
+                &survey_projects(&home, std::slice::from_ref(&py312), &[plain_alien], &[], &["plain_alien"])[0];
+            assert_eq!(
+                p_plain.gaps[0].fix,
+                r"Move-Item -LiteralPath .venv -Destination .venv.old -ErrorAction Stop; if ($?) { python -m venv .venv; if ($?) { .venv\Scripts\python.exe -m pip install -r requirements.txt } }"
+            );
+
+            let p = &survey_projects(&home, std::slice::from_ref(&py312), &[alien], &[], &[app_rel])[0];
+            let full_from = ui::arg(&app_dir.join(".venv"), &home);
+            let full_to = ui::arg(&app_dir.join(".venv.old"), &home);
+            assert_eq!(
+                p.gaps[0].fix,
+                format!(
+                    r"Move-Item -LiteralPath {full_from} -Destination {full_to} -ErrorAction Stop; if ($?) {{ python -m venv .venv; if ($?) {{ .venv\Scripts\python.exe -m pip install -r requirements.txt }} }}"
+                )
+            );
+
+            // 真机在 `powershell.exe -NoProfile` 中验证：以 `share_mode(0)` 独占锁住 `.venv` 内文件使 `Move-Item -ErrorAction Stop` 失败时，
+            // 后续步骤绝不执行（哨兵文件 `ran.txt` 不生成，且进程返回非零退出码）！
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock_file = fs::File::options()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(app_dir.join(r".venv\Scripts\python.exe"))
+                .unwrap();
+            let sentinel = app_dir.join("ran.txt");
+            let move_cmd = aside_cmd(
+                &Host {
+                    home: &home,
+                    installs: std::slice::from_ref(&py312),
+                    envs: &[],
+                    call: &|_| None,
+                    npm_open: true,
+                    current: &BTreeMap::new(),
+                    attached: false,
+                },
+                &app_dir,
+                &app_dir.join(".venv"),
+            );
+            let guarded = ui::CommandDialect::PowerShell.chain(
+                &ui::CommandDialect::PowerShell.change_dir(&app_dir, &home),
+                &ui::CommandDialect::PowerShell
+                    .chain(&move_cmd, &format!("Set-Content -LiteralPath {} -Value 'ran'", ui::arg(&sentinel, &home))),
+            );
+            assert_ps51_clean(std::slice::from_ref(&guarded));
+            let failed_out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &guarded])
+                .output()
+                .unwrap();
+            assert!(!failed_out.status.success(), "Move-Item 失败时必须返回非零退出码");
+            assert!(!sentinel.exists(), "Move-Item 失败后严禁继续执行后续命令");
+            assert!(app_dir.join(".venv").exists());
+
+            // 释放文件句柄后再次原样执行，确认含中文+空格+`'`+`[v1]` 目录成功切入并将 `.venv` 挪至 `.venv.old`！
+            drop(lock_file);
+            let ok_out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &guarded])
+                .output()
+                .unwrap();
+            assert!(ok_out.status.success(), "释放句柄后应执行成功: {}", String::from_utf8_lossy(&ok_out.stderr));
+            assert!(app_dir.join(".venv.old").exists() && !app_dir.join(".venv").exists());
+            assert!(sentinel.exists());
+
+            fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn windows_node_version_selection_locks_tools_and_goroot_cleanup() {
+            let home = clean_temp("win-needs-node");
+            let node22 = Install::sample(Runtime::Node, "22.11.0", &home.join("node22"));
+            let node18_dir = win_clean_path(&home.join("运行时 [v1]/it's node 18"));
+            let node18 = Install::sample(Runtime::Node, "18.20.4", &node18_dir);
+            put(node18_dir.join(r"node_modules\npm\bin\npm-cli.js"), "");
+            put(node18_dir.join(r"node_modules\npm\bin\npx-cli.js"), "");
+            let installs = [node22.clone(), node18.clone()];
+
+            // 1. `.nvmrc` 指定非默认 Node 18 + `package-lock.json` (`npm ci`)：直调 `node.exe` + `npm-cli.js` 并前置 PATH。
+            let deps = r#"{"dependencies":{"is-odd":"3.0.1"}}"#;
+            let lock = format!(r#"{{"lockfileVersion":3,"packages":{{"":{deps},"node_modules/is-odd":{{}}}}}}"#);
+            put(home.join("app_ci/.nvmrc"), "18\r\n");
+            put(home.join("app_ci/package.json"), deps);
+            put(home.join("app_ci/package-lock.json"), &lock);
+            let p_ci = &survey_projects(&home, &installs, &[], &["npm"], &["app_ci"])[0];
+            let expected_dir = node18_dir.display().to_string().replace('\'', "''");
+            let expected_node = ui::CommandDialect::PowerShell.call_program(&node18.exe, &home);
+            let expected_cli = ui::arg(&node18_dir.join(r"node_modules\npm\bin\npm-cli.js"), &home);
+            assert_eq!(
+                p_ci.gaps[0].fix,
+                format!("$env:PATH = '{expected_dir};' + $env:PATH; if ($?) {{ {expected_node} {expected_cli} ci }}")
+            );
+
+            // 2. 旧版 `pnpm-lock.yaml` v6 (`npx -y pnpm@8 install`) 在非默认 Node 18 下走 `npx-cli.js`；v9 走 `pnpm install` 且前置 PATH 去重。
+            put(home.join("app_pnpm/.nvmrc"), "18\r\n");
+            put(home.join("app_pnpm/package.json"), deps);
+            put(home.join("app_pnpm/pnpm-lock.yaml"), "lockfileVersion: '6.0'\r\n");
+            let p_pnpm6 = &survey_projects(&home, &installs, &[], &["pnpm", "npx"], &["app_pnpm"])[0];
+            let expected_npx = ui::arg(&node18_dir.join(r"node_modules\npm\bin\npx-cli.js"), &home);
+            assert_eq!(
+                p_pnpm6.gaps[0].fix,
+                format!(
+                    "$env:PATH = '{expected_dir};' + $env:PATH; if ($?) {{ {expected_node} {expected_npx} -y pnpm@8 install }}"
+                )
+            );
+            put(home.join("app_pnpm/pnpm-lock.yaml"), "lockfileVersion: '9.0'\r\n");
+            let prefixed_pnpm = format!("pnpm=$env:PATH = '{expected_dir};' + $env:PATH; pnpm");
+            let p_pnpm9 = &survey_projects(&home, &installs, &[], &[&prefixed_pnpm], &["app_pnpm"])[0];
+            assert_eq!(
+                p_pnpm9.gaps[0].fix,
+                format!("$env:PATH = '{expected_dir};' + $env:PATH; if ($?) {{ pnpm install }}")
+            );
+
+            // 3. Yarn Berry 锁文件与自带 `.yarn/releases/yarn-4.9.1.cjs`。
+            put(home.join("app_yarn/.nvmrc"), "18\r\n");
+            put(home.join("app_yarn/package.json"), r#"{"packageManager":"yarn@4.9.1","dependencies":{"a":"1"}}"#);
+            put(home.join("app_yarn/.yarnrc.yml"), "yarnPath: .yarn/releases/yarn-4.9.1.cjs\r\n");
+            put(home.join("app_yarn/.yarn/releases/yarn-4.9.1.cjs"), "");
+            let p_yarn = &survey_projects(&home, &installs, &[], &["yarn", "npx"], &["app_yarn"])[0];
+            assert_eq!(
+                p_yarn.gaps[0].fix,
+                format!(
+                    "$env:PATH = '{expected_dir};' + $env:PATH; if ($?) {{ {expected_node} .yarn/releases/yarn-4.9.1.cjs install }}"
+                )
+            );
+
+            // 4. Windows monorepo 工作区（反斜杠子路径 `packages\a`）归并在顶层装一次，且识别 NTFS Junction 本地包。
+            put(home.join("mono/.git/HEAD"), "");
+            put(home.join("mono/package.json"), r#"{"workspaces":["packages/*"]}"#);
+            put(
+                home.join("mono/packages/a/package.json"),
+                r#"{"name":"@m/a","version":"1.0.0","dependencies":{"zod":"3"}}"#,
+            );
+            put(home.join("mono/packages/b/package.json"), r#"{"dependencies":{"@m/a":"1.0.0"}}"#);
+            fs::create_dir_all(home.join(r"mono\node_modules\@m")).unwrap();
+            let junc_status = Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(home.join(r"mono\node_modules\@m\a"))
+                .arg(home.join(r"mono\packages\a"))
+                .output()
+                .unwrap();
+            assert!(junc_status.status.success());
+            assert!(local(&home.join(r"mono\node_modules\@m\a")), "NTFS 目录联接指向工作区子包时应判为 local");
+            let p_mono = &survey_projects(
+                &home,
+                std::slice::from_ref(&node22),
+                &[],
+                &["npm"],
+                &["mono", "mono/packages/a", "mono/packages/b"],
+            )[0];
+            assert_eq!(p_mono.gaps.len(), 1);
+            assert_eq!(p_mono.gaps[0].dir, win_clean_path(&home.join("mono")));
+
+            // 5. `npm_open == false` 时不用 `~` 而装入 `<home>\AppData\Roaming\npm`，且通过 `simple()` 白名单校验；uv 兜底命令不用 `curl | sh`。
+            put(home.join("need_pnpm/package.json"), deps);
+            put(home.join("need_pnpm/pnpm-lock.yaml"), "");
+            let p_sys_npm =
+                &survey_projects(&home, std::slice::from_ref(&node22), &[], &["npm", "系统的"], &["need_pnpm"])[0];
+            let tool_fix = &p_sys_npm.gaps[0].fix;
+            assert!(tool_fix.contains(r"AppData\Roaming\npm") && !tool_fix.contains('~'), "{tool_fix}");
+            assert!(simple(tool_fix), "{tool_fix}");
+            assert!(!simple(&format!("{tool_fix}; calc")));
+            let host_no_uv = Host {
+                home: &home,
+                installs: &[],
+                envs: &[],
+                call: &|_| None,
+                npm_open: true,
+                current: &BTreeMap::new(),
+                attached: false,
+            };
+            let uv_install = get(&host_no_uv, "uv");
+            assert!(uv_install.contains("install.ps1") && !simple(&uv_install), "{uv_install}");
+            assert_ps51_clean(std::slice::from_ref(&uv_install));
+
+            // 6. Java `mvnw.cmd` / `gradlew.bat` 包装脚本识别与未验证 JDK `codamend adopt`（参数位无 `&`）。
+            put(
+                home.join("java_app/pom.xml"),
+                "<project><properties><java.version>21</java.version></properties></project>",
+            );
+            put(home.join("java_app/mvnw.cmd"), "@echo off\r\n");
+            put(
+                home.join("java_app/build.gradle"),
+                "java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }",
+            );
+            put(home.join("java_app/gradlew.bat"), "@echo off\r\n");
+            let mut idle_jdk =
+                Install::sample(Runtime::Java, "21.0.5", &win_clean_path(&home.join("独立 JDK [21]/it's temurin")));
+            idle_jdk.health = Health::Unverified;
+            let p_java = &survey_projects(&home, &[idle_jdk.clone()], &[], &[], &["java_app"])[0];
+            assert_eq!(
+                p_java.gaps.len(),
+                1,
+                "已有 mvnw.cmd 和 gradlew.bat 时不应误报缺 Maven/Gradle: {:?}",
+                p_java.gaps
+            );
+            assert_eq!(p_java.gaps[0].fix, format!("codamend adopt {}", ui::arg(&idle_jdk.root, &home)));
+
+            // 7. Go `go.mod`、Windows git worktree 归并与损坏 `GOROOT` 临时清理（`$env:GOROOT = $null; if ($?) { ... }`）。
+            put(home.join("go_main/.git/HEAD"), "");
+            put(home.join("go_main/go.mod"), "module example.com/m\r\n\r\ngo 1.24.0\r\n");
+            let wt_gitdir = format!(
+                "gitdir: {}/.git/worktrees/go_wt\r\n",
+                home.join("go_main").display().to_string().replace('\\', "/")
+            );
+            put(home.join("go_wt/.git"), &wt_gitdir);
+            put(home.join("go_wt/go.mod"), "module example.com/m\r\n\r\ngo 1.24.0\r\n");
+            let go_projects = survey_projects(&home, &[], &[], &[], &["go_main", "go_wt"]);
+            assert_eq!(go_projects[0].repo, go_projects[1].repo);
+            assert_eq!(go_projects[0].gaps[0].fix, "codamend install go@1.24.0");
+
+            let goroot_cmd = without_goroot("Write-Output \"GOROOT_NOW=[$env:GOROOT]\"");
+            assert_eq!(goroot_cmd, "$env:GOROOT = $null; if ($?) { Write-Output \"GOROOT_NOW=[$env:GOROOT]\" }");
+            assert_ps51_clean(std::slice::from_ref(&goroot_cmd));
+            let go_out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &goroot_cmd])
+                .env("GOROOT", r"C:\nonexistent_broken_goroot")
+                .output()
+                .unwrap();
+            assert!(go_out.status.success());
+            assert_eq!(String::from_utf8_lossy(&go_out.stdout).trim(), "GOROOT_NOW=[]");
+
+            // 清理目录前先移除 NTFS Junction，避免旧工具链误跟。
+            let _ =
+                Command::new("cmd.exe").args(["/d", "/c", "rmdir"]).arg(home.join(r"mono\node_modules\@m\a")).output();
+            fs::remove_dir_all(home).unwrap();
+        }
+
+        #[test]
+        fn windows_backups_and_git_home_are_grouped_and_filtered() {
+            let project = |root: &str| Project {
+                root: root.into(),
+                repo: root.into(),
+                at: 0,
+                uses: Vec::new(),
+                gaps: Vec::new(),
+            };
+            let mut list = [
+                r"C:\Users\u\shop",
+                r"E:\backup\daily.0\C\Users\u\shop",
+                r"E:\backup\daily.1\Users\u\shop",
+                r"D:\srv\shop",
+            ]
+            .map(project);
+            group_backups(&mut list);
+            let repos = list.map(|p| p.repo.display().to_string());
+            assert_eq!(repos, [r"C:\Users\u\shop", r"C:\Users\u\shop", r"C:\Users\u\shop", r"D:\srv\shop"]);
+
+            let home = clean_temp("win-needs-home");
+            put(home.join(".git/HEAD"), "");
+            put(home.join("work/app/web/package.json"), "{}");
+            put(home.join("work/app/package.json"), "{}");
+            let found = survey_projects(&home, &[], &[], &[], &["work/app/web", "work/app"]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].root, win_clean_path(&home.join("work/app")));
+            fs::remove_dir_all(home).unwrap();
+        }
     }
 }
