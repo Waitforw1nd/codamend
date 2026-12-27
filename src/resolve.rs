@@ -262,20 +262,20 @@ pub struct Heir {
 pub fn heir(ctx: &Ctx, rt: Runtime, lost: &Path, version: Option<&Version>) -> Option<Heir> {
     let usable: Vec<&Install> = ctx.installs_of(rt).filter(|i| i.eligible() && i.exe.exists()).collect();
     let same_line = |i: &&&Install| version.is_some_and(|v| i.version.line(rt) == v.line(rt));
-    let root = lost.ancestors().nth(2)?;
+    let root = rt.root_from_exe(lost)?;
     let system = |root: &Path| root.starts_with("/usr") && !root.starts_with("/usr/local");
     let source = |root: &Path| match owner::territory(root, &ctx.layout.root) {
         None if system(root) => Some("/usr".into()),
         None => Some(root.to_owned()),
         found => found,
     };
-    let home = source(root)?;
+    let home = source(&root)?;
     if let Some(i) = usable.iter().filter(same_line).find(|i| source(&i.root).as_ref() == Some(&home)) {
         return Some(Heir { install: (*i).clone(), why: None });
     }
     // 同一个目录里现在叫这个名字的；系统和 Homebrew 另有固定的入口。
-    let mut now = vec![lost.with_file_name(rt.command())];
-    if system(root) {
+    let mut now = vec![lost.with_file_name(rt.exe_name())];
+    if system(&root) {
         now.push(Path::new("/usr/bin").join(rt.command()));
     }
     if let Some((prefix, formula)) = lost.to_str().and_then(|p| p.split_once("/Cellar/")) {
@@ -284,8 +284,8 @@ pub fn heir(ctx: &Ctx, rt: Runtime, lost: &Path, version: Option<&Version>) -> O
             [format!("{prefix}/opt/{formula}/bin/"), format!("{prefix}/bin/")].map(|d| PathBuf::from(d + rt.command())),
         );
     }
-    let mut real = now.iter().filter_map(|path| fs::canonicalize(path).ok());
-    if let Some(i) = real.find_map(|exe| usable.iter().find(|i| i.exe == exe)) {
+    let mut real = now.iter().filter(|path| path.exists()).map(|path| sys::real_path(path));
+    if let Some(i) = real.find_map(|exe| usable.iter().find(|i| sys::real_path(&i.exe) == exe)) {
         return Some(Heir { install: (*i).clone(), why: Some("同一处现在的".into()) });
     }
     if let Some(p) = presets_in(&home, &ctx.home, rt, &usable).into_iter().next() {
@@ -298,13 +298,16 @@ pub fn heir(ctx: &Ctx, rt: Runtime, lost: &Path, version: Option<&Version>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     fn write(home: &Path, path: &str, text: &str) {
         fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
         fs::write(home.join(path), text).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn each_manager_names_the_version_that_replaces_a_lost_default() {
         use Runtime::*;
@@ -354,22 +357,26 @@ mod tests {
     #[test]
     fn a_lost_default_is_replaced_from_the_same_place_first() {
         use Runtime::Python;
-        let home = fs::canonicalize(sys::temp_dir("heir")).unwrap();
+        let home = sys::real_path(&sys::temp_dir("heir"));
         let version = |v: &str| Version::parse(Python, v).unwrap();
         let mut ctx = Ctx::at(&home);
         let uv = Install::sample(Python, "3.11.9", &home.join(".local/share/uv/python/cpython-3.11.9"));
         let conda = Install::sample(Python, "3.13.1", &home.join("miniforge3"));
         ctx.adopt([uv.clone(), conda.clone()]);
         // conda 里的 Python 换了小版本：接着用 conda 的，而不是别处同为 3.11 的那份。
-        let lost = home.join("miniforge3/bin/python3.11");
+        let lost = Python.exe_candidates(&home.join("miniforge3"))[0].with_file_name(if cfg!(windows) {
+            "python311.exe"
+        } else {
+            "python3.11"
+        });
         let found = heir(&ctx, Python, &lost, Some(&version("3.11.2"))).unwrap();
-        assert_eq!((found.install.exe, found.why.as_deref()), (conda.exe, Some("同一处现在的")));
+        assert_eq!((sys::real_path(&found.install.exe), found.why.as_deref()), (conda.exe, Some("同一处现在的")));
         // uv 的补丁升级，悄悄跟上。
-        let lost = home.join(".local/share/uv/python/cpython-3.11.2/bin/python3.11");
+        let lost = Python.exe_candidates(&home.join(".local/share/uv/python/cpython-3.11.2"))[0].clone();
         let found = heir(&ctx, Python, &lost, Some(&version("3.11.2"))).unwrap();
         assert_eq!((&found.install.exe, found.why), (&uv.exe, None));
         // 原来的地方什么都不剩：同一大版本的可以顶上，但要说一声；没有就不替用户决定。
-        let lost = home.join("opt/python/bin/python3.11");
+        let lost = Python.exe_candidates(&home.join("opt/python"))[0].clone();
         let found = heir(&ctx, Python, &lost, Some(&version("3.11.2"))).unwrap();
         assert!(found.install.exe == uv.exe && found.why.is_some_and(|why| why.contains("uv")));
         assert!(heir(&ctx, Python, &lost, Some(&version("3.8.1"))).is_none());

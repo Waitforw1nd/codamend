@@ -816,10 +816,7 @@ fn title(root: &Path) -> String {
 
 fn history(ctx: &Ctx) -> Vec<Value> {
     let list = Journal::open(ctx.layout.journal()).list().unwrap_or_default();
-    let step = |s: &Step| {
-        let (Step::Write { why, .. } | Step::Link { why, .. } | Step::Move { why, .. }) = s;
-        json!([ctx.show(s.path()), why])
-    };
+    let step = |s: &Step| json!([ctx.show(s.path()), s.why()]);
     let swaps = |r: &crate::journal::Record| -> BTreeMap<String, String> {
         let place = |exe: &Option<PathBuf>| exe.as_ref().map_or("没有".into(), |exe| ctx.show(exe));
         let text = |(a, b): &(Option<PathBuf>, Option<PathBuf>)| format!("{} → {}", place(a), place(b));

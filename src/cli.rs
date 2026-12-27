@@ -858,10 +858,7 @@ fn history(ctx: &Ctx) -> Result<()> {
         };
         say!("{}  {}  {state}", bold(&r.id), r.title);
         for s in &r.steps {
-            let why = match s {
-                Step::Write { why, .. } | Step::Link { why, .. } | Step::Move { why, .. } => why,
-            };
-            say!("  {}  {}", ctx.show(s.path()), dim(why));
+            say!("  {}  {}", ctx.show(s.path()), dim(s.why()));
         }
         for (rt, (before, after)) in &r.defaults {
             let place = |exe: &Option<PathBuf>| exe.as_ref().map_or("没有".into(), |exe| ctx.show(exe));

@@ -761,8 +761,18 @@ mod tests {
         mode.set_readonly(true);
         fs::set_permissions(&locked, mode).unwrap();
         assert!(why(&locked).contains("只读"));
-        std::os::unix::fs::symlink(dir.join("gone"), dir.join("link")).unwrap();
-        assert!(why(&dir.join("link")).contains("已经不在了"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("gone"), dir.join("link")).unwrap();
+            assert!(why(&dir.join("link")).contains("已经不在了"));
+        }
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut mode = fs::metadata(&locked).unwrap().permissions();
+            mode.set_readonly(false);
+            fs::set_permissions(&locked, mode).unwrap();
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

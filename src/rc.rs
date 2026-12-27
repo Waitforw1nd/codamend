@@ -116,6 +116,20 @@ pub fn paths(shell: ShellKind, home: &Path, env: &BTreeMap<String, String>) -> V
         }
         ShellKind::Fish => vec![base("XDG_CONFIG_HOME", home.join(".config")).join("fish/config.fish")],
         ShellKind::Sh => vec![home.join(".profile")],
+        #[cfg(windows)]
+        ShellKind::PowerShell => vec![
+            home.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+            home.join("Documents/WindowsPowerShell/profile.ps1"),
+        ],
+        #[cfg(windows)]
+        ShellKind::Pwsh => vec![
+            home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+            home.join("Documents/PowerShell/profile.ps1"),
+        ],
+        #[cfg(windows)]
+        ShellKind::Cmd => Vec::new(),
+        #[cfg(windows)]
+        ShellKind::GitBash => vec![home.join(".bashrc"), home.join(".bash_profile"), home.join(".profile")],
     }
 }
 

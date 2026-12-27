@@ -1129,6 +1129,7 @@ mod tests {
     }
 
     /// 每个项目一行：`目录：缺口…`。
+    #[cfg(unix)]
     fn show(home: &Path, installs: &[Install], envs: &[Env], tools: &[&str], dirs: &[&str]) -> Vec<String> {
         let dirs: Vec<PathBuf> = dirs.iter().map(|d| home.join(d)).collect();
         let modules: Vec<PathBuf> = dirs.iter().filter(|d| d.join("node_modules").exists()).cloned().collect();
@@ -1154,6 +1155,7 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_missing_node_things_once_per_project() {
         let home = fs::canonicalize(sys::temp_dir("needs-node")).unwrap();
@@ -1225,6 +1227,7 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn node_packages_are_installed_the_way_the_repository_expects() {
         let home = fs::canonicalize(sys::temp_dir("needs-how")).unwrap();
@@ -1332,6 +1335,7 @@ mod tests {
         assert_eq!(relative(Path::new("/r/.yarn/y.cjs"), Path::new("/r/a/b")), "../../.yarn/y.cjs");
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_missing_python_things_and_how_to_get_them() {
         let home = fs::canonicalize(sys::temp_dir("needs-py")).unwrap();
@@ -1436,6 +1440,7 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_the_environment_wherever_it_is() {
         let home = fs::canonicalize(sys::temp_dir("needs-env")).unwrap();
@@ -1518,6 +1523,7 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_came_with_the_repository_is_moved_aside_instead_of_used() {
         let home = fs::canonicalize(sys::temp_dir("needs-alien")).unwrap();
@@ -1566,6 +1572,7 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn poetry_marks_are_computed_like_poetry_does() {
         // base64.urlsafe_b64encode(hashlib.sha256(b"/home/me/shop").digest())[:8]
@@ -1598,6 +1605,7 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn copies_on_a_backup_disk_belong_to_the_original() {
         let project =
@@ -1609,6 +1617,7 @@ mod tests {
         assert_eq!(repos, ["/home/u/shop", "/home/u/shop", "/home/u/shop", "/srv/shop"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_home_directory_kept_in_git_is_not_a_project() {
         let home = fs::canonicalize(sys::temp_dir("needs-home")).unwrap();

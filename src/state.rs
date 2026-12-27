@@ -24,9 +24,28 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// 所有垫片都是指向它的符号链接。
+    /// 所有垫片都指向（或硬链接到）这个本体。
     pub fn program(&self) -> PathBuf {
-        self.root.join("bin/codamend")
+        #[cfg(unix)]
+        {
+            self.root.join("bin/codamend")
+        }
+        #[cfg(windows)]
+        {
+            self.root.join("bin/codamend.exe")
+        }
+    }
+    /// Windows 上给 `pythonw.exe`、`javaw.exe` 使用的无黑窗口图形子系统垫片本体。
+    #[allow(dead_code)]
+    pub fn windowless_program(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.program()
+        }
+        #[cfg(windows)]
+        {
+            self.root.join("bin/codamendw.exe")
+        }
     }
     /// 垫片，只含运行时自己的命令。
     pub fn shims(&self) -> PathBuf {
@@ -96,7 +115,10 @@ impl Layout {
 /// 按样子认，不和自己的路径比：别的用户也可能装了 codamend，路径里也可能有链接。
 pub fn stand_in(java_home: &Path) -> bool {
     java_home.ends_with("current/java")
-        && java_home.ancestors().nth(2).is_some_and(|root| root.join("bin/codamend").exists())
+        && java_home
+            .ancestors()
+            .nth(2)
+            .is_some_and(|root| root.join("bin/codamend").exists() || root.join("bin/codamend.exe").exists())
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -414,7 +436,10 @@ impl Ctx {
 /// 只认自己的：上级目录里碰巧有别的程序的 `state.json`，就会照着那里的配置做事，还会改掉、删掉那里的文件。
 /// 谁都能写的目录（如 `/tmp`）里的也不认，那可能是别人放好了等着的。
 fn root_of(program: &Path) -> Option<PathBuf> {
-    let named = program.file_name()? == "codamend" && program.parent()?.ends_with("bin");
+    let file = program.file_name()?;
+    let is_own_name =
+        file == "codamend" || file.eq_ignore_ascii_case("codamend.exe") || file.eq_ignore_ascii_case("codamendw.exe");
+    let named = is_own_name && program.parent()?.ends_with("bin");
     let up = if program.parent()?.ends_with("current/java/bin") { 4 } else { 2 };
     let root = program.ancestors().nth(up).filter(|root| (named || up == 4) && sys::is_ours(root))?;
     let text = sys::read_file(&root.join("state.json"))?;
@@ -463,6 +488,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_its_own_directory_is_taken_for_the_data_directory() {
         use std::os::unix::fs::PermissionsExt;
@@ -502,6 +528,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_copy_inside_a_project_counts_only_after_the_user_chose_it() {
         let dir = fs::canonicalize(sys::temp_dir("vouched")).unwrap();
@@ -545,6 +572,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn default_follows_patch_upgrades_but_never_jumps_lines() {
         let dir = sys::temp_dir("adopt");

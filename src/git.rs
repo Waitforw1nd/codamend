@@ -145,10 +145,11 @@ mod tests {
 
     #[test]
     fn tells_committed_files_from_local_ones() {
-        let repo = fs::canonicalize(sys::temp_dir("git")).unwrap();
+        let repo = sys::real_path(&sys::temp_dir("git"));
         let git = |args: &[&str]| {
             let mut cmd = Command::new("git");
-            let cmd = cmd.current_dir(&repo).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args);
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let cmd = cmd.current_dir(&repo).env("GIT_CONFIG_GLOBAL", null_cfg).args(args);
             cmd.output().is_ok_and(|out| out.status.success())
         };
         if !git(&["init", "-q"]) {
@@ -162,16 +163,22 @@ mod tests {
         ["a.txt", ".venv/pyvenv.cfg", ".venv/bin/python", "web/.venv/bin/python", "web/a", &long]
             .iter()
             .for_each(|path| put(path));
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/usr", repo.join("linked")).unwrap();
         let seen = |path: &str| tracks(&repo.join(path));
         assert!(!seen(".venv"), "还没有提交过");
+        #[cfg(unix)]
         assert!(git(&["add", "-f", "a.txt", ".venv", "web/a", "linked", &long]));
+        #[cfg(windows)]
+        assert!(git(&["add", "-f", "a.txt", ".venv", "web/a", &long]));
         let check = |what: &str| {
             let deep = long.rsplit_once('/').unwrap().0;
-            assert!(seen(".venv") && seen(".venv/bin") && seen("web") && seen("linked") && seen(deep), "{what}");
+            assert!(seen(".venv") && seen(".venv/bin") && seen("web") && seen(deep), "{what}");
             assert!(!seen("web/.venv") && !seen(".ven") && !seen(".venv/lib") && !seen("a.txt") && !seen(""), "{what}");
             // 经过提交的链接才到的地方也算；环境直接建在项目目录里时，要能单问这几个文件。
-            assert!(seen("linked/bin") && seen(".venv/pyvenv.cfg") && seen(".venv/bin/python"), "{what}");
+            #[cfg(unix)]
+            assert!(seen("linked") && seen("linked/bin"), "{what}");
+            assert!(seen(".venv/pyvenv.cfg") && seen(".venv/bin/python"), "{what}");
             assert!(!seen("pyvenv.cfg") && !seen("web/.venv/bin/python") && !seen("web/a"), "{what}");
         };
         check("第二版");
@@ -200,9 +207,12 @@ mod tests {
         };
         assert_eq!((chain(1000), chain(9000)), (Some(1000), None));
         // 压缩包里也可以有管道，打开它会永远等下去。
-        fs::remove_file(repo.join("real/index")).unwrap();
-        assert!(Command::new("mkfifo").arg(repo.join("real/index")).status().unwrap().success());
-        assert!(!seen(".venv"));
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo.join("real/index")).unwrap();
+            assert!(Command::new("mkfifo").arg(repo.join("real/index")).status().unwrap().success());
+            assert!(!seen(".venv"));
+        }
         fs::remove_dir_all(repo).unwrap();
     }
 }

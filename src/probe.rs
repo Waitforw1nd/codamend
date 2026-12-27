@@ -28,6 +28,14 @@ pub enum ShellKind {
     Fish,
     /// dash、ash、ksh 等，只读 `.profile`。服务器上新建的账户常常就是 `/bin/sh`。
     Sh,
+    #[cfg(windows)]
+    PowerShell,
+    #[cfg(windows)]
+    Pwsh,
+    #[cfg(windows)]
+    Cmd,
+    #[cfg(windows)]
+    GitBash,
 }
 
 impl ShellKind {
@@ -37,11 +45,30 @@ impl ShellKind {
             ShellKind::Zsh => "zsh",
             ShellKind::Fish => "fish",
             ShellKind::Sh => "sh",
+            #[cfg(windows)]
+            ShellKind::PowerShell => "powershell",
+            #[cfg(windows)]
+            ShellKind::Pwsh => "pwsh",
+            #[cfg(windows)]
+            ShellKind::Cmd => "cmd",
+            #[cfg(windows)]
+            ShellKind::GitBash => "git-bash",
         }
     }
 
     pub fn of(path: &Path) -> Option<Self> {
-        match path.file_name()?.to_str()? {
+        let name = path.file_name()?.to_str()?;
+        #[cfg(windows)]
+        {
+            match name.to_ascii_lowercase().as_str() {
+                "powershell" | "powershell.exe" => return Some(ShellKind::PowerShell),
+                "pwsh" | "pwsh.exe" => return Some(ShellKind::Pwsh),
+                "cmd" | "cmd.exe" => return Some(ShellKind::Cmd),
+                "bash.exe" => return Some(ShellKind::GitBash),
+                _ => {}
+            }
+        }
+        match name {
             "bash" => Some(ShellKind::Bash),
             "zsh" => Some(ShellKind::Zsh),
             "fish" => Some(ShellKind::Fish),
@@ -51,6 +78,10 @@ impl ShellKind {
     }
 
     pub fn find(self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if matches!(self, ShellKind::PowerShell | ShellKind::Pwsh | ShellKind::Cmd | ShellKind::GitBash) {
+            todo!("step1: 定位 Windows 上的 PowerShell 5.1 / PowerShell 7 / cmd.exe / Git Bash 可执行文件");
+        }
         ["/bin", "/usr/bin", "/usr/local/bin"].iter().map(|d| Path::new(d).join(self.name())).find(|p| p.is_file())
     }
 }
@@ -316,6 +347,8 @@ fn reads_over_ssh(kind: ShellKind, exe: &Path) -> bool {
         ShellKind::Bash => *BASH.get_or_init(ask),
         ShellKind::Zsh | ShellKind::Fish => true,
         ShellKind::Sh => false,
+        #[cfg(windows)]
+        ShellKind::PowerShell | ShellKind::Pwsh | ShellKind::Cmd | ShellKind::GitBash => false,
     }
 }
 
@@ -339,6 +372,8 @@ fn launch(scene: Scene, kind: ShellKind, exe: &Path, flags: &[&str], base: &Vars
             format!("for c in {WATCHED}; echo $c (type -t $c 2>/dev/null); end > {}", sys::quote(&type_file))
         }
         ShellKind::Sh => ":".into(),
+        #[cfg(windows)]
+        ShellKind::PowerShell | ShellKind::Pwsh | ShellKind::Cmd | ShellKind::GitBash => String::new(),
     };
     let mut cmd = Command::new(exe);
     cmd.args(flags).arg("-c").arg(format!("{dump}; {types}")).env_clear().envs(base);
@@ -422,13 +457,25 @@ const BY: &str = "_CODAMEND_BY";
 
 /// 由 `codamend __env` 写出：以 NUL 分隔的环境变量。`last` 表示写完就结束启动它的 shell。
 pub fn dump_env(file: &Path, last: bool) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let mut buf = Vec::new();
-    for (k, v) in std::env::vars_os() {
-        buf.extend_from_slice(k.as_bytes());
-        buf.push(b'=');
-        buf.extend_from_slice(v.as_bytes());
-        buf.push(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for (k, v) in std::env::vars_os() {
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(v.as_bytes());
+            buf.push(0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (k, v) in std::env::vars_os() {
+            buf.extend_from_slice(k.to_string_lossy().as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(v.to_string_lossy().as_bytes());
+            buf.push(0);
+        }
     }
     if let Some((exe, args)) = sys::parent() {
         buf.extend_from_slice(format!("{BY}={}\n{}\0", exe.display(), args.join("\n")).as_bytes());
@@ -610,7 +657,7 @@ pub fn collect(ctx: &Ctx) -> Probes {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -623,6 +670,7 @@ mod tests {
         assert_eq!(dirs(ShellKind::Zsh), ["~/bin", "/usr/bin", "~other/bin"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_path_edited_by_startup_files_can_be_traced_back() {
         let list = |text: &str| text.split_whitespace().map(PathBuf::from).collect::<Vec<_>>();

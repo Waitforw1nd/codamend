@@ -130,6 +130,7 @@ pub fn duplicates(ctx: &Ctx, installs: &[Install], used: &Used, deep: bool) -> V
             OwnerKind::Temp,
             OwnerKind::Bundled,
             OwnerKind::Other,
+            OwnerKind::Stub,
         ];
         // 临时位置的副本用得再多也不可靠，不能因为它在用就留它。
         let busy = i.owner.adoptable() && used.who(i).is_some();
@@ -153,6 +154,7 @@ fn judge(ctx: &Ctx, i: &Install, keep: &Install, installs: &[Install], used: &Us
     match i.owner.kind {
         OwnerKind::Bundled => return Action::Keep(format!("{name}，删掉会弄坏那个应用")),
         OwnerKind::Other => return Action::Keep(format!("属于{name}")),
+        OwnerKind::Stub => return Action::Keep("它是系统应用商店的占位入口".into()),
         _ => {}
     }
     if !keep.owner.adoptable() {
@@ -483,7 +485,7 @@ pub fn caches(ctx: &Ctx, used: &Used, env: &Vars, call: &dyn Fn(&str) -> Option<
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::model::Owner;

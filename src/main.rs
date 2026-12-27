@@ -28,6 +28,7 @@ mod venv;
 mod version;
 mod walk;
 mod web;
+mod win;
 
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 

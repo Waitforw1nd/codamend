@@ -147,6 +147,12 @@ const KNOWN_SYSTEM: &[(&str, u16)] = &[
 /// Fedora 的 `/usr/bin/node` 指向 `node-22`，openSUSE 指向 `node22`，Debian 旧版指向 `nodejs`，
 /// RHEL 8 的 `python3` 指向 `platform-python3.6`。
 fn runtime_of(name: &str) -> Option<Runtime> {
+    #[cfg(windows)]
+    let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE"))?;
+    #[cfg(windows)]
+    let lower_buf = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    let name = lower_buf.as_str();
     let name = name.strip_prefix("platform-").filter(|n| n.starts_with("python")).unwrap_or(name);
     let version = |rest: &str| rest.chars().all(|c| c.is_ascii_digit() || c == '.');
     let node = |name: &str| name.strip_prefix("nodejs").or_else(|| name.strip_prefix("node")).map(str::to_owned);
@@ -276,7 +282,7 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Scan {
     let grounds = grounds(ctx, &[opts.grounds.clone(), owner::behind(&opts.path_dirs)].concat());
     let listed = owner::listed(&grounds);
     for rt in Runtime::ALL.into_iter().filter(|rt| opts.only.is_none_or(|only| only == *rt)) {
-        candidates.extend(listed.iter().map(|bin| bin.join(rt.command())));
+        candidates.extend(listed.iter().map(|bin| bin.join(rt.exe_name())));
     }
     let trusted = [opts.path_dirs.as_slice(), &listed].concat();
     let mut installs = identify_all(ctx, candidates, &trusted, &grounds);
@@ -508,13 +514,16 @@ fn identify_all(ctx: &Ctx, candidates: Vec<PathBuf>, path_dirs: &[PathBuf], grou
 }
 
 fn identify(ctx: &Ctx, rt: Runtime, exe: &Path, on_path: bool, grounds: &[PathBuf]) -> Option<Install> {
+    if owner::is_store_stub(exe) {
+        return None;
+    }
     let arch = sys::binary_arch(exe)?;
-    let root = exe.parent()?.parent()?.to_owned();
+    let root = rt.root_from_exe(exe)?;
     let guess = static_version(rt, &root, exe);
     let unknown = Version { nums: vec![0], pre: None };
     let shown = guess.clone().unwrap_or_else(|| unknown.clone());
     let managed = ctx.layout.installs();
-    let place = Place { managed: &managed, home: &ctx.home, on_path, grounds };
+    let place = Place { managed: &managed, home: &ctx.home, on_path, grounds, installers: &[] };
     let owner = owner::classify(rt, &shown, &root, place);
     let mut install = Install {
         runtime: rt,
@@ -751,6 +760,7 @@ fn verify(install: &mut Install) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn only_real_runtime_names_count() {
         for good in ["node", "nodejs", "node-22", "node22", "java", "go", "python3", "python2.7", "platform-python3.6"]
@@ -767,6 +777,17 @@ mod tests {
             "python3.13t",
             "platform-node",
         ] {
+            assert!(runtime_of(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_only_recognizes_real_runtime_exe_names() {
+        for good in ["node.exe", "NODE.EXE", "python.exe", "python3.12.exe", "java.exe", "go.exe"] {
+            assert!(runtime_of(good).is_some(), "{good}");
+        }
+        for bad in ["node", "pythonw.exe", "javaw.exe", "javac.exe", "gofmt.exe", "python312.dll", "node.lib"] {
             assert!(runtime_of(bad).is_none(), "{bad}");
         }
     }

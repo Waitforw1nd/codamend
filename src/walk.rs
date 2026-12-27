@@ -155,7 +155,7 @@ pub fn size(root: &Path) -> u64 {
     total.into_inner()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

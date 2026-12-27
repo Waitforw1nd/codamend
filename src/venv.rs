@@ -45,12 +45,39 @@ fn name(minor: &[u64]) -> String {
 
 /// 环境里的解释器。
 pub fn python(root: &Path) -> PathBuf {
-    root.join("bin/python")
+    #[cfg(unix)]
+    {
+        root.join("bin/python")
+    }
+    #[cfg(windows)]
+    {
+        root.join("Scripts/python.exe")
+    }
+}
+
+/// Windows 虚拟环境里的无黑窗口解释器 `pythonw.exe`（Unix 上等同于 `python`）。
+#[allow(dead_code)]
+pub fn pythonw(root: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        python(root)
+    }
+    #[cfg(windows)]
+    {
+        root.join("Scripts/pythonw.exe")
+    }
 }
 
 /// 激活脚本，里面写着建环境时的绝对路径。
 pub fn activate(root: &Path) -> PathBuf {
-    root.join("bin/activate")
+    #[cfg(unix)]
+    {
+        root.join("bin/activate")
+    }
+    #[cfg(windows)]
+    {
+        root.join("Scripts/activate")
+    }
 }
 
 /// 解释器是环境自带的一个文件，不是通到本机某份 Python 的链接。`--copies` 会这样建，但那也可以是任何程序。
@@ -89,6 +116,19 @@ pub fn is_alone(root: &Path) -> bool {
 
 /// 放包的目录，和它对应的 Python 小版本。
 pub fn sites(root: &Path) -> Vec<(Vec<u64>, PathBuf)> {
+    #[cfg(windows)]
+    {
+        let win_site = root.join("Lib/site-packages");
+        if win_site.is_dir() {
+            let cfg = sys::read_text(&root.join("pyvenv.cfg")).unwrap_or_default();
+            let raw = field(&cfg, "version").or_else(|| field(&cfg, "version_info")).unwrap_or_default();
+            if let Some(v) = Version::parse(Runtime::Python, raw)
+                && v.nums.len() >= 2
+            {
+                return vec![(vec![v.nums[0], v.nums[1]], win_site)];
+            }
+        }
+    }
     let entries = fs::read_dir(root.join("lib")).into_iter().flatten().flatten();
     let sites = entries.filter_map(|e| Some((minor_of(e.file_name().to_str()?)?, e.path().join("site-packages"))));
     sites.filter(|(_, site)| site.is_dir()).collect()
@@ -232,7 +272,7 @@ fn rewrite(cfg: &str, base: &Install) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

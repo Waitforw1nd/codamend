@@ -2,27 +2,49 @@
 //!
 //! 记录在执行前就落盘。中途崩溃也没关系：撤销时逐步比对现状，已改的退回、没改的跳过。
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{agents, model::Runtime, rc, state, sys};
+use crate::{
+    agents,
+    model::Runtime,
+    rc, state, sys,
+    win::registry::{RegHive, RegRoot, RegValue},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Step {
     /// 写文本文件；两端为空分别表示原来没有、改后删除。
     Write { path: PathBuf, before: Option<String>, after: Option<String>, why: String },
-    /// 建立、改指或删除符号链接；两端为空分别表示原来没有、改后删除。
+    /// 建立、改指或删除符号链接（Windows 上也含目录联接）；两端为空分别表示原来没有、改后删除。
     Link { path: PathBuf, before: Option<PathBuf>, after: Option<PathBuf>, why: String },
     /// 改名移动，用于隔离目录。
     Move { from: PathBuf, to: PathBuf, why: String },
+    /// 修改 Windows 注册表键值（同时保存改动前后的未展开原文与注册表类型，撤销后内容和类型一字不差）。
+    Registry {
+        #[serde(default)]
+        root: RegRoot,
+        hive: RegHive,
+        subkey: String,
+        name: String,
+        /// 显示与冲突提示用的注册表逻辑路径，如 `HKCU\Environment\Path`。
+        key_path: PathBuf,
+        before: Option<RegValue>,
+        after: Option<RegValue>,
+        /// 改动前导出的 `.reg` 备份文件（可选）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_reg: Option<PathBuf>,
+        why: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +79,9 @@ impl Record {
     fn roll_back(&mut self, half: bool) -> Vec<(PathBuf, Outcome)> {
         let (mut out, mut left) = (Vec::new(), Vec::new());
         for step in self.steps.iter().rev() {
-            sys::tidy(step.path());
+            if !matches!(step, Step::Registry { .. }) {
+                sys::tidy(step.path());
+            }
             if let Step::Move { to, .. } = step {
                 sys::tidy(to);
             }
@@ -125,10 +149,36 @@ fn put_link(path: &Path, target: Option<&Path>) -> io::Result<()> {
 }
 
 impl Step {
+    /// 构造一条注册表键值变更步骤（连同未展开原文与类型一并记账）。
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn registry(
+        root: RegRoot,
+        hive: RegHive,
+        subkey: impl Into<String>,
+        name: impl Into<String>,
+        before: Option<RegValue>,
+        after: Option<RegValue>,
+        backup_reg: Option<PathBuf>,
+        why: impl Into<String>,
+    ) -> Self {
+        let (subkey, name) = (subkey.into(), name.into());
+        let key_path = PathBuf::from(format!(r"{}\{}\{}", hive.short_name(), subkey.trim_matches('\\'), name));
+        Step::Registry { root, hive, subkey, name, key_path, before, after, backup_reg, why: why.into() }
+    }
+
     pub fn path(&self) -> &Path {
         match self {
             Step::Write { path, .. } | Step::Link { path, .. } => path,
             Step::Move { from, .. } => from,
+            Step::Registry { key_path, .. } => key_path,
+        }
+    }
+
+    pub fn why(&self) -> &str {
+        match self {
+            Step::Write { why, .. } | Step::Link { why, .. } | Step::Move { why, .. } | Step::Registry { why, .. } => {
+                why
+            }
         }
     }
 
@@ -138,6 +188,7 @@ impl Step {
             Step::Write { path, before, .. } => read_text(path)? == *before,
             Step::Link { path, before, .. } => read_link(path).unwrap_or(None) == *before,
             Step::Move { from, to, .. } => from.exists() && fs::symlink_metadata(to).is_err(),
+            Step::Registry { .. } => todo!("step3: 校验注册表当前原文与类型是否与 before 一致"),
         };
         if !fresh {
             bail!("{} 在方案生成后被改动过，请重新运行", self.path().display());
@@ -150,6 +201,7 @@ impl Step {
             Step::Write { path, after, .. } => put_text(path, after.as_deref()),
             Step::Link { path, after, .. } => put_link(path, after.as_deref()),
             Step::Move { from, to, .. } => sys::move_dir(from, to),
+            Step::Registry { .. } => todo!("step3: 按 after 的值与类型写入或删除注册表键值并广播"),
         }
     }
 
@@ -216,6 +268,7 @@ impl Step {
                 (_, false) => Outcome::Conflict(format!("{path} 的隔离副本已被清除，无法找回")),
                 (true, true) => Outcome::Conflict(format!("{path} 已有新内容，隔离副本仍在 {}", to.display())),
             },
+            Step::Registry { .. } => todo!("step3: 还原注册表原始键值与类型（含 REG_SZ / REG_EXPAND_SZ）"),
         })
     }
 }
@@ -224,7 +277,11 @@ impl Step {
 ///
 /// 搬到另一块磁盘是先复制、再删原来的，删到一半断电，留下的就是这样。
 fn remains(part: &Path, whole: &Path) -> bool {
-    let look = |path| fs::symlink_metadata(path).map(|m| (m.file_type(), m.is_file().then(|| (m.len(), m.mtime()))));
+    #[cfg(unix)]
+    let stamp = |m: &fs::Metadata| Some(m.mtime());
+    #[cfg(windows)]
+    let stamp = |m: &fs::Metadata| m.modified().ok();
+    let look = |path| fs::symlink_metadata(path).map(|m| (m.file_type(), m.is_file().then(|| (m.len(), stamp(&m)))));
     let (Ok(a), Ok(b)) = (look(part), look(whole)) else { return false };
     let inner = || {
         fs::read_dir(part).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| remains(&e.path(), &whole.join(e.file_name())))))
@@ -327,6 +384,7 @@ impl Journal {
         }
         fs::create_dir_all(&self.dir)?;
         // 启动脚本里可能写着令牌，记录里有它们的副本，不能让别的用户读到。
+        #[cfg(unix)]
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
         // 撤销靠编号分先后，新的一定要排在最后。一秒里可能有好几笔；换了时区、调过时钟，时间还会倒着走。
         let now = sys::stamp();
@@ -429,21 +487,52 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{os::unix::fs::symlink, process::Command};
 
+    #[cfg(unix)]
     fn setup(tag: &str) -> (PathBuf, Journal) {
         let dir = sys::temp_dir(tag);
         let journal = Journal::open(dir.join("journal"));
         (dir, journal)
     }
+    #[cfg(unix)]
     fn undo(journal: &Journal, record: &mut Record) -> Vec<(PathBuf, Outcome)> {
         let half = journal.reopen(record);
         journal.undo(record, half).unwrap()
     }
+    #[cfg(unix)]
     fn write(path: PathBuf, before: Option<&str>, after: &str) -> Step {
         Step::Write { path, before: before.map(Into::into), after: Some(after.into()), why: String::new() }
     }
 
+    #[test]
+    fn registry_step_preserves_raw_value_and_exact_reg_type_in_json() {
+        use crate::win::registry::RegType;
+        let root = RegRoot::redirected(r"HKCU\Software\codamend-test\journal").unwrap();
+        let step = Step::registry(
+            root.clone(),
+            RegHive::Hkcu,
+            "Environment",
+            "Path",
+            Some(RegValue::sz(r"%JAVA_HOME%\bin;C:\Tools")),
+            Some(RegValue::expand_sz(r"%JAVA_HOME%\bin;C:\Tools")),
+            Some(PathBuf::from(r"C:\Users\u\.codamend\journal\hkcu.reg")),
+            "修正用户 Path 类型为 REG_EXPAND_SZ",
+        );
+        assert_eq!(step.path(), Path::new(r"HKCU\Environment\Path"));
+        assert_eq!(step.why(), "修正用户 Path 类型为 REG_EXPAND_SZ");
+        let json = serde_json::to_string_pretty(&step).unwrap();
+        let loaded: Step = serde_json::from_str(&json).unwrap();
+        let Step::Registry { root: r2, hive, before, after, .. } = loaded else {
+            panic!("应反序列化为 Registry 步骤")
+        };
+        assert_eq!((r2, hive), (root, RegHive::Hkcu));
+        assert_eq!(before.unwrap().kind, RegType::Sz);
+        assert_eq!(after.unwrap().kind, RegType::ExpandSz);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn undo_restores_files_links_and_moves() {
         let (dir, j) = setup("undo");
@@ -480,6 +569,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_never_overwrite_real_files() {
         let (dir, j) = setup("occupied");
@@ -503,6 +593,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn failure_midway_rolls_everything_back() {
         let (dir, j) = setup("fail");
@@ -518,6 +609,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn incomplete_rollback_says_so_and_can_be_resumed() {
         let (dir, j) = setup("partly");
@@ -538,6 +630,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn stale_plan_is_refused_before_touching_anything() {
         let (dir, j) = setup("stale");
@@ -549,6 +642,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn later_edits_survive_undo_or_are_reported() {
         let (dir, j) = setup("merge");
@@ -569,6 +663,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn purged_copies_leave_the_link_working() {
         let (dir, j) = setup("purge");
@@ -587,6 +682,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_cut_off_while_being_overwritten_in_place_is_restored() {
         let (dir, j) = setup("cut");
@@ -609,6 +705,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_move_cut_off_while_deleting_the_original_is_restored() {
         let (dir, j) = setup("half");
@@ -642,6 +739,7 @@ mod tests {
     }
 
     /// 撤销要倒着退，所以先后一步都不能错。
+    #[cfg(unix)]
     #[test]
     fn records_keep_their_order_within_a_second_and_when_the_clock_goes_back() {
         let (dir, j) = setup("order");
@@ -670,6 +768,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn interrupted_run_blocks_new_changes_until_undone() {
         let (dir, j) = setup("crash");

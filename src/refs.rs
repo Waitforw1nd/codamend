@@ -255,7 +255,7 @@ fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
     absolute.filter_map(|p| fs::canonicalize(p).ok()).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

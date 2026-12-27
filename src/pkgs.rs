@@ -816,6 +816,7 @@ mod tests {
         assert_eq!(waste(copies.into_iter()), BTreeMap::from([(1, 100)]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn weighs_each_node_package_by_itself() {
         let dir = sys::temp_dir("weigh");
@@ -844,6 +845,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn named_conda_environments_count_and_the_base_does_not_include_them() {
         let dir = fs::canonicalize(sys::temp_dir("conda")).unwrap();
@@ -875,6 +877,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_renamed_project_is_told_apart_from_an_unpacked_one() {
         let dir = fs::canonicalize(sys::temp_dir("moved")).unwrap();
@@ -893,6 +896,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_environment_made_right_in_the_project_directory_is_told_apart_from_the_project() {
         let dir = fs::canonicalize(sys::temp_dir("here")).unwrap();
@@ -934,6 +938,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_environment_that_came_with_a_repository_is_never_recommended() {
         let dir = fs::canonicalize(sys::temp_dir("foreign")).unwrap();
@@ -1062,6 +1067,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_moved_npm_prefix_is_not_a_project() {
         let dir = sys::temp_dir("prefix");

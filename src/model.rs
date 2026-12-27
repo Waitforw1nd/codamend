@@ -38,9 +38,98 @@ impl Runtime {
 
     /// 代表这个运行时的主命令。
     pub fn command(self) -> &'static str {
-        match self {
-            Runtime::Python => "python3",
-            other => other.id(),
+        #[cfg(unix)]
+        {
+            match self {
+                Runtime::Python => "python3",
+                other => other.id(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.id()
+        }
+    }
+
+    /// 主命令对应的可执行文件名（Windows 带 `.exe`）。
+    pub fn exe_name(self) -> &'static str {
+        #[cfg(unix)]
+        {
+            self.command()
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Runtime::Node => "node.exe",
+                Runtime::Python => "python.exe",
+                Runtime::Java => "java.exe",
+                Runtime::Go => "go.exe",
+            }
+        }
+    }
+
+    /// Windows 上对应的无窗口图形子系统程序名（`pythonw.exe`、`javaw.exe`）。
+    #[allow(dead_code)]
+    pub fn windowless_exe(self) -> Option<&'static str> {
+        #[cfg(unix)]
+        {
+            let _ = self;
+            None
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Runtime::Python => Some("pythonw.exe"),
+                Runtime::Java => Some("javaw.exe"),
+                _ => None,
+            }
+        }
+    }
+
+    /// 是否为无控制台黑窗口的伴随命令（`pythonw`、`javaw`）。
+    pub fn is_windowless_tool(cmd: &str) -> bool {
+        let stem = cmd.strip_suffix(".exe").or_else(|| cmd.strip_suffix(".EXE")).unwrap_or(cmd);
+        stem.eq_ignore_ascii_case("pythonw") || stem.eq_ignore_ascii_case("javaw")
+    }
+
+    /// 安装根目录 `root` 下可能存放主可执行文件的相对布局（按优先级排列）。
+    ///
+    /// Windows 上 `node.exe`、`python.exe` 直接位于安装根目录，Java 与 Go 位于 `bin`。
+    #[allow(dead_code)]
+    pub fn exe_candidates(self, root: &Path) -> Vec<PathBuf> {
+        #[cfg(unix)]
+        {
+            vec![root.join("bin").join(self.command())]
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Runtime::Node => vec![root.join("node.exe"), root.join("bin").join("node.exe")],
+                Runtime::Python => vec![root.join("python.exe"), root.join("bin").join("python.exe")],
+                Runtime::Java => vec![root.join("bin").join("java.exe")],
+                Runtime::Go => vec![root.join("bin").join("go.exe")],
+            }
+        }
+    }
+
+    /// 由发现的主可执行文件路径反推安装根目录 `root`。
+    pub fn root_from_exe(self, exe: &Path) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            let _ = self;
+            Some(exe.parent()?.parent()?.to_owned())
+        }
+        #[cfg(windows)]
+        {
+            let dir = exe.parent()?;
+            let sub = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if sub.eq_ignore_ascii_case("bin") || sub.eq_ignore_ascii_case("scripts") {
+                dir.parent().map(Path::to_owned)
+            } else if matches!(self, Runtime::Node | Runtime::Python) {
+                Some(dir.to_owned())
+            } else {
+                None
+            }
         }
     }
 
@@ -75,6 +164,8 @@ pub enum OwnerKind {
     Temp,
     /// 本机其他用户的。root 能看到它们，但登记后等于以 root 身份运行别人随时能改的程序
     Other,
+    /// 应用商店占位程序（如 `WindowsApps` 下的 `python.exe`），运行会弹出商店窗口，绝不执行与登记
+    Stub,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,34 +231,129 @@ impl Install {
         self.exe.parent().unwrap_or(&self.root)
     }
 
-    /// 这份安装里某条命令的位置。
-    ///
-    /// Fedora、openSUSE 把几个版本装在同一个目录里，用 `node-22`、`npm-22` 这样的后缀区分。
-    pub fn tool(&self, cmd: &str) -> PathBuf {
-        if cmd == self.runtime.id() {
-            return self.exe.clone();
+    /// Python 在 Windows 上存放 `pip.exe` 与第三方命令行工具的 `Scripts` 目录。
+    #[allow(dead_code)]
+    pub fn scripts_dir(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if self.runtime == Runtime::Python {
+            return Some(self.root.join("Scripts"));
         }
-        let name = self.exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let suffix = name.strip_prefix(self.runtime.id()).unwrap_or_default();
-        let named = self.bin().join(format!("{cmd}{suffix}"));
-        if !suffix.is_empty() && named.exists() { named } else { self.bin().join(cmd) }
+        None
     }
 
-    /// 目录是否只属于这个运行时。`/usr`、`~` 这类公共位置不能整体搬动或统计体积。
+    /// 这份安装对外提供命令的目录列表（Windows 的 Python 同时包含根目录与 `Scripts`）。
+    #[allow(dead_code)]
+    pub fn bin_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.bin().to_owned()];
+        if let Some(scripts) = self.scripts_dir().filter(|d| !dirs.contains(d)) {
+            dirs.push(scripts);
+        }
+        dirs
+    }
+
+    /// Node 自带 `npm-cli.js` 的位置（Windows 垫片直接用 `node.exe` 执行它，避免经过 `.cmd` 批处理）。
+    #[allow(dead_code)]
+    pub fn npm_cli_js(&self) -> Option<PathBuf> {
+        if self.runtime != Runtime::Node {
+            return None;
+        }
+        ["node_modules/npm/bin/npm-cli.js", "lib/node_modules/npm/bin/npm-cli.js"]
+            .into_iter()
+            .map(|rel| self.root.join(rel))
+            .find(|p| p.is_file())
+    }
+
+    /// 这份安装里某条命令的位置。
+    ///
+    /// Fedora、openSUSE 把几个版本装在同一个目录里，用 `node-22`、`npm-22` 这样的后缀区分；
+    /// Windows 上 `node.exe`、`python.exe` 直接在根目录，`pip.exe` 在 `Scripts`，Java/Go 在 `bin`。
+    pub fn tool(&self, cmd: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            if cmd == self.runtime.id() {
+                return self.exe.clone();
+            }
+            let name = self.exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let suffix = name.strip_prefix(self.runtime.id()).unwrap_or_default();
+            let named = self.bin().join(format!("{cmd}{suffix}"));
+            if !suffix.is_empty() && named.exists() { named } else { self.bin().join(cmd) }
+        }
+        #[cfg(windows)]
+        {
+            let stem = [".exe", ".cmd", ".bat", ".EXE", ".CMD", ".BAT"]
+                .into_iter()
+                .find_map(|ext| cmd.strip_suffix(ext))
+                .unwrap_or(cmd);
+            if stem.eq_ignore_ascii_case(self.runtime.id())
+                || (self.runtime == Runtime::Python && stem.eq_ignore_ascii_case("python3"))
+            {
+                return self.exe.clone();
+            }
+            if Runtime::is_windowless_tool(stem) {
+                return self.bin().join(format!("{}.exe", stem.to_ascii_lowercase()));
+            }
+            match self.runtime {
+                Runtime::Python => {
+                    let scripts = self.root.join("Scripts");
+                    for dir in [&scripts, self.bin()] {
+                        for ext in ["exe", "cmd", "bat"] {
+                            let candidate = dir.join(format!("{stem}.{ext}"));
+                            if candidate.exists() {
+                                return candidate;
+                            }
+                        }
+                    }
+                    scripts.join(format!("{stem}.exe"))
+                }
+                Runtime::Node => {
+                    for ext in ["cmd", "exe", "bat"] {
+                        let candidate = self.bin().join(format!("{stem}.{ext}"));
+                        if candidate.exists() {
+                            return candidate;
+                        }
+                    }
+                    self.bin().join(format!("{stem}.cmd"))
+                }
+                Runtime::Java | Runtime::Go => self.bin().join(format!("{stem}.exe")),
+            }
+        }
+    }
+
+    /// 目录是否只属于这个运行时。`/usr`、`~`、`C:\Windows` 这类公共位置不能整体搬动或统计体积。
     ///
     /// 有人会把单个程序放进 `~/bin`，那样推出来的目录就是整个家目录，所以还要看有没有运行时自己的文件。
     pub fn exclusive(&self) -> bool {
-        const SHARED: [&str; 5] = ["/usr", "/usr/local", "/opt/homebrew", "/home/linuxbrew/.linuxbrew", "/opt"];
-        let mark = match self.runtime {
-            Runtime::Node => "include/node".to_owned(),
-            Runtime::Python => format!("lib/python{}", self.version.line_text(Runtime::Python)),
-            Runtime::Java => "release".to_owned(),
-            Runtime::Go => "VERSION".to_owned(),
-        };
-        !SHARED.iter().any(|s| self.root == Path::new(s))
-            && !self.root.ends_with(".local")
-            && !sys::home_dir().is_some_and(|home| home.starts_with(&self.root))
-            && self.root.join(mark).exists()
+        #[cfg(unix)]
+        {
+            const SHARED: [&str; 5] = ["/usr", "/usr/local", "/opt/homebrew", "/home/linuxbrew/.linuxbrew", "/opt"];
+            let mark = match self.runtime {
+                Runtime::Node => "include/node".to_owned(),
+                Runtime::Python => format!("lib/python{}", self.version.line_text(Runtime::Python)),
+                Runtime::Java => "release".to_owned(),
+                Runtime::Go => "VERSION".to_owned(),
+            };
+            !SHARED.iter().any(|s| self.root == Path::new(s))
+                && !self.root.ends_with(".local")
+                && !sys::home_dir().is_some_and(|home| home.starts_with(&self.root))
+                && self.root.join(mark).exists()
+        }
+        #[cfg(windows)]
+        {
+            const SHARED: [&str; 4] =
+                [r"C:\Windows", r"C:\Windows\System32", r"C:\Program Files", r"C:\Program Files (x86)"];
+            let has_mark = match self.runtime {
+                Runtime::Node => {
+                    self.root.join("node_modules/npm").exists()
+                        || self.root.join("nodevars.bat").exists()
+                        || self.root.join("include/node").exists()
+                }
+                Runtime::Python => self.root.join("Lib").exists() || self.root.join("DLLs").exists(),
+                Runtime::Java => self.root.join("release").exists(),
+                Runtime::Go => self.root.join("VERSION").exists(),
+            };
+            let is_drive_root = self.root.parent().is_none();
+            !is_drive_root && !SHARED.iter().any(|s| self.root.as_os_str().eq_ignore_ascii_case(s)) && has_mark
+        }
     }
 
     /// 同一条卸载命令也对得上的另一份安装，例如备份里的旧家目录。
@@ -210,11 +396,11 @@ impl Install {
         format!("{}@{}", self.runtime.id(), self.version)
     }
 
-    /// 测试用：在 `root/bin` 里放一个空文件，当作一份能用的安装。
+    /// 测试用：按当前平台的可执行文件布局放一个空文件，当作一份能用的安装。
     #[cfg(test)]
     pub fn sample(rt: Runtime, version: &str, root: &std::path::Path) -> Self {
-        let exe = root.join("bin").join(rt.command());
-        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = rt.exe_candidates(root).remove(0);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "").unwrap();
         Install {
             runtime: rt,
@@ -236,6 +422,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(unix)]
     #[test]
     fn versions_sharing_one_directory_are_told_apart_by_suffix() {
         let bin = sys::temp_dir("suffix");
@@ -257,5 +444,34 @@ mod tests {
         assert_eq!(at("node-22").tool("npm"), bin.join("npm"), "没有带后缀的就用通用的那个");
         assert_eq!(at("node").tool("npm"), bin.join("npm"));
         fs::remove_dir_all(bin).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_layout_places_exes_and_companion_tools_correctly() {
+        let dir = sys::temp_dir("win-layout");
+        let node = Install::sample(Runtime::Node, "22.11.0", &dir.join("nodejs"));
+        assert_eq!(node.exe, dir.join("nodejs").join("node.exe"));
+        assert_eq!(Runtime::Node.root_from_exe(&node.exe), Some(dir.join("nodejs")));
+        assert_eq!(node.tool("npm"), dir.join("nodejs").join("npm.cmd"));
+
+        let py = Install::sample(Runtime::Python, "3.12.6", &dir.join("Python312"));
+        assert_eq!(py.exe, dir.join("Python312").join("python.exe"));
+        assert_eq!(Runtime::Python.root_from_exe(&py.exe), Some(dir.join("Python312")));
+        assert_eq!(py.tool("pythonw"), dir.join("Python312").join("pythonw.exe"));
+        assert_eq!(py.tool("pip"), dir.join("Python312").join("Scripts").join("pip.exe"));
+
+        let java = Install::sample(Runtime::Java, "21.0.5", &dir.join("jdk-21"));
+        assert_eq!(java.exe, dir.join("jdk-21").join("bin").join("java.exe"));
+        assert_eq!(Runtime::Java.root_from_exe(&java.exe), Some(dir.join("jdk-21")));
+        assert_eq!(java.tool("javaw"), dir.join("jdk-21").join("bin").join("javaw.exe"));
+        assert_eq!(java.tool("javac"), dir.join("jdk-21").join("bin").join("javac.exe"));
+
+        let go = Install::sample(Runtime::Go, "1.23.4", &dir.join("Go"));
+        assert_eq!(go.exe, dir.join("Go").join("bin").join("go.exe"));
+        assert_eq!(Runtime::Go.root_from_exe(&go.exe), Some(dir.join("Go")));
+        assert_eq!(go.tool("gofmt"), dir.join("Go").join("bin").join("gofmt.exe"));
+        assert!(!Owner { kind: OwnerKind::Stub, name: "Microsoft Store".into(), remove: None }.adoptable());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

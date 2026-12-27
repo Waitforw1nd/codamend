@@ -1,0 +1,67 @@
+//! Windows 平台原语，按文件系统、宿主探针与进程控制拆分子模块。
+#![allow(dead_code)]
+
+pub mod fs;
+pub mod host;
+pub mod process;
+
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub use fs::*;
+pub use host::*;
+pub use process::*;
+
+/// 系统 PATH 缺失基本目录时的兜底基准。
+pub const BASE_PATH: &str =
+    r"C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\";
+
+/// 当前进程的环境变量；设成空的等于没设。
+pub fn env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// PATH 里的目录，写成相对路径的不要：当前目录可能是别人的仓库。
+pub fn path_dirs<T: AsRef<OsStr> + ?Sized>(path: &T) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path).filter(|dir| dir.is_absolute())
+}
+
+/// 现在的时间，1970 年以来的秒数。
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// 写进 Windows PowerShell 命令行的完整单引号路径引用（不使用 `~`，单引号杜绝 `$` 变量展开）。
+pub fn quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+/// 会话一开始所在的目录。
+pub fn start_dir(env: &BTreeMap<String, String>) -> &Path {
+    env.get("USERPROFILE")
+        .or_else(|| env.get("HOME"))
+        .map(Path::new)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| Path::new(r"C:\"))
+}
+
+pub fn in_wsl() -> bool {
+    false
+}
+
+/// 容器和 WSL 才有外部注入的会话初始环境，原生 Windows 直接读注册表。
+pub fn given_env() -> Option<(Vec<u8>, bool)> {
+    None
+}
+
+pub fn is_musl() -> bool {
+    false
+}
+
+pub fn glibc() -> Option<(u64, u64)> {
+    None
+}
