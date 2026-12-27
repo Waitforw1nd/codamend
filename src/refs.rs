@@ -3,11 +3,12 @@
 //! PATH、项目声明和虚拟环境之外，别处的链接、脚本首行、定时任务、系统服务、编辑器和 AI 代理的配置里
 //! 也会直接写着路径。建议卸载之前都要看一遍：它们坏了，用户往往过很久才发现。
 
+#[cfg(unix)]
+use std::io::Read;
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -45,6 +46,7 @@ const HOME: &[(&str, u16)] = &[
     (".pm2", 0),
     (".cargo", 0),
 ];
+#[cfg(unix)]
 const SYSTEM: &[(&str, u16)] = &[
     ("/etc/crontab", 0),
     ("/var/spool/cron", 2),
@@ -119,8 +121,18 @@ pub struct Refs(Vec<(PathBuf, PathBuf)>);
 impl Refs {
     /// `links` 是全盘扫描时见到的、指向某份安装的链接；`bins` 是用户自己放命令的目录。
     pub fn gather(ctx: &Ctx, links: &[PathBuf], projects: &[PathBuf], bins: &[PathBuf]) -> Self {
+        #[cfg(unix)]
         let mut found: Vec<(PathBuf, PathBuf)> =
             links.iter().filter_map(|l| Some((l.clone(), fs::canonicalize(l).ok()?))).collect();
+        #[cfg(windows)]
+        let mut found: Vec<(PathBuf, PathBuf)> = {
+            let fixed = fixed_drive_letters();
+            links
+                .iter()
+                .filter(|l| is_on_fixed_drive(l, &fixed))
+                .filter_map(|l| fs::metadata(l).ok().map(|_| (l.clone(), sys::real_path(l))))
+                .collect()
+        };
         let mut look = |who: &Path, text: &str| {
             found.extend(paths(text, &ctx.home).into_iter().map(|real| (who.to_owned(), real)));
         };
@@ -136,6 +148,7 @@ impl Refs {
             }
         }
         files.push(ctx.home.join(".ssh/config"));
+        #[cfg(unix)]
         files.extend(files_in(SYSTEM.iter().map(|(d, depth)| (d.into(), *depth))));
         // 同一个服务在 /etc/systemd/system 里往往有好几个链接，只看一次，报出最直接的那个。
         files.sort_by_key(|f| f.components().count());
@@ -150,7 +163,10 @@ impl Refs {
             look(&file, &read(&file, PROJECT_LIMIT, false));
         }
         // 用户自己的命令只看脚本，编译好的程序不用读。/usr/local 里的脚本多半是管理员写的，一样要看。
-        let system = ["/usr/local/bin", "/usr/local/sbin"].map(PathBuf::from);
+        #[cfg(unix)]
+        let system: [PathBuf; 2] = ["/usr/local/bin", "/usr/local/sbin"].map(PathBuf::from);
+        #[cfg(windows)]
+        let system: [PathBuf; 0] = [];
         let dirs: BTreeSet<&PathBuf> = bins.iter().chain(&system).collect();
         for file in dirs.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
             look(&file.path(), &read(&file.path(), LIMIT, true));
@@ -217,6 +233,7 @@ fn is_noise(file: &Path) -> bool {
 }
 
 /// 读不了、太大或不是文本的，都当作空的。
+#[cfg(unix)]
 fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
     let load = || {
         let meta = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= limit)?;
@@ -230,9 +247,54 @@ fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
     load().unwrap_or_default()
 }
 
+/// Windows 下经 `sys::read_file` 读取（拦截命名管道与字符设备），`only_scripts` 仅看批处理、PowerShell 与 `#!` 脚本。
+#[cfg(windows)]
+fn read(path: &Path, limit: u64, only_scripts: bool) -> String {
+    let load = || {
+        let meta = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= limit)?;
+        if only_scripts {
+            let ext = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+            let is_win_script = ["cmd", "bat", "ps1", "sh"].iter().any(|s| ext.eq_ignore_ascii_case(s));
+            if !is_win_script && meta.len() < 2 {
+                return None;
+            }
+            let bytes = sys::read_file(path)?;
+            if bytes.len() as u64 > limit || (!is_win_script && !bytes.starts_with(b"#!")) {
+                return None;
+            }
+            return String::from_utf8(bytes).ok();
+        }
+        let bytes = sys::read_file(path)?;
+        (bytes.len() as u64 <= limit).then(|| String::from_utf8(bytes).ok())?
+    };
+    load().unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn fixed_drive_letters() -> Vec<u8> {
+    sys::local_fixed_drives()
+        .into_iter()
+        .filter_map(|d| d.as_os_str().to_str()?.as_bytes().first().copied())
+        .filter(u8::is_ascii_alphabetic)
+        .map(|b| b.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(windows)]
+fn is_on_fixed_drive(path: &Path, fixed: &[u8]) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+        && fixed.contains(&b[0].to_ascii_lowercase())
+}
+
 /// 文本里写着的、确实存在的绝对路径，已经解开链接。注释里的不算。
 ///
 /// 家目录的各种写法都认得，见 `HOME_NAMES`。
+#[cfg(unix)]
 fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
     // 家目录名里可能有空格，切分之前先换成一个记号。
     const MARK: &str = "\u{1}";
@@ -254,6 +316,76 @@ fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
         (word.starts_with('/') && word.len() > 1).then(|| PathBuf::from(word))
     });
     absolute.filter_map(|p| fs::canonicalize(p).ok()).collect()
+}
+
+/// Windows 下仅识别本地固定磁盘盘符开头的绝对路径，绝不将 `https://...` 拆出的 `//域名/...`、UNC 共享或命名管道交给文件系统打开。
+#[cfg(windows)]
+fn paths(text: &str, home: &Path) -> BTreeSet<PathBuf> {
+    let fixed = fixed_drive_letters();
+    if fixed.is_empty() {
+        return BTreeSet::new();
+    }
+    let home_str = home.display().to_string();
+    let home_json = home_str.replace('\\', r"\\");
+    let mut candidates = BTreeSet::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if !raw_line.starts_with("#!")
+            && (trimmed.starts_with(['#', ';']) || trimmed.to_ascii_lowercase().starts_with("rem "))
+        {
+            continue;
+        }
+        let mut line = raw_line.trim_start_matches("#!").to_owned();
+        for marker in
+            ["%USERPROFILE%", "$env:USERPROFILE", "${env:USERPROFILE}"].into_iter().chain(HOME_NAMES.iter().copied())
+        {
+            if line.contains(marker) {
+                line = line.replace(marker, &home_str);
+            }
+        }
+        if line.contains(&home_json) && home_json != home_str {
+            line = line.replace(&home_json, &home_str);
+        }
+        if line.contains(r"\\") {
+            line = line.replace(r"\\", r"\");
+        }
+        // 提取引号包裹段（支持 `C:\Program Files\...` 带空格路径）与普通空白/分隔符切分段（不按 `:` 切分，保留盘符 `C:\`）。
+        for piece in line.split(['"', '\'']) {
+            collect_win_drive_candidates(piece, &home_str, &fixed, &mut candidates);
+            for token in piece.split(|c: char| c.is_whitespace() || "`=,;()[]{}<>|&".contains(c)) {
+                collect_win_drive_candidates(token, &home_str, &fixed, &mut candidates);
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|p| is_on_fixed_drive(p, &fixed) && fs::metadata(p).is_ok())
+        .map(|p| sys::real_path(&p))
+        .collect()
+}
+
+#[cfg(windows)]
+fn collect_win_drive_candidates(raw: &str, home_str: &str, fixed: &[u8], out: &mut BTreeSet<PathBuf>) {
+    let s = raw.trim().trim_end_matches(['\\', '/']);
+    if s.is_empty() {
+        return;
+    }
+    let expanded = if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix(r"~\")) {
+        format!(r"{home_str}\{rest}")
+    } else {
+        s.to_owned()
+    };
+    let b = expanded.as_bytes();
+    if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+        && fixed.contains(&b[0].to_ascii_lowercase())
+    {
+        out.insert(PathBuf::from(expanded));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -318,6 +450,45 @@ mod tests {
         let found: BTreeSet<PathBuf> =
             refs.0.iter().filter(|(_, to)| *to == node.exe).map(|(who, _)| who.clone()).collect();
         assert_eq!(found, seen.iter().map(|f| home.join(f)).collect());
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn windows_paths_finds_local_drive_refs_and_never_dials_unc_or_urls() {
+        let home = sys::real_path(&sys::temp_dir("win-refs"));
+        let py = home.join("Program Files").join("Python 3.12").join("python.exe");
+        let node = home.join("tools").join("node.exe");
+        fs::create_dir_all(py.parent().unwrap()).unwrap();
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(&py, "pe").unwrap();
+        fs::write(&node, "pe").unwrap();
+
+        let py_json = py.display().to_string().replace('\\', r"\\");
+        let text = format!(
+            "{{\n\
+               \"$schema\": \"https://json.schemastore.org/tsconfig\",\n\
+               \"registry\": \"https://registry.npmjs.org/\",\n\
+               \"unc\": \"\\\\\\\\192.0.2.1\\\\share\\\\node.exe\",\n\
+               \"pipe\": \"\\\\\\\\.\\\\pipe\\\\codamend_never_open\",\n\
+               \"python.defaultInterpreterPath\": \"{py_json}\",\n\
+               \"script\": \"%USERPROFILE%\\\\tools\\\\node.exe\"\n\
+             }}\n\
+             REM {0}\\tools\\gone.exe\n",
+            home.display()
+        );
+        let t0 = Instant::now();
+        let found = paths(&text, &home);
+        assert!(t0.elapsed().as_secs() < 2, "解析引用耗时异常：{:?}", t0.elapsed());
+        assert!(found.contains(&sys::real_path(&py)), "{found:?}");
+        assert!(found.contains(&sys::real_path(&node)), "{found:?}");
+        assert_eq!(found.len(), 2, "{found:?}");
         fs::remove_dir_all(home).unwrap();
     }
 }

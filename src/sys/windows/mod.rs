@@ -66,6 +66,17 @@ pub fn glibc() -> Option<(u64, u64)> {
     None
 }
 
+/// 在首次调用 `SHGetKnownFolderPath` / Shell COM 之前先完成一次回环套接字初始化。
+///
+/// 部分 Windows 机器装有第三方 Winsock LSP，首次 `WSASocketW` 会在持有 `LoaderLock` 时调 `SHGetSpecialFolderPathW`；
+/// 若另一线程同时首次进入 `SHGetKnownFolderPath`（持有 `windows.storage` 初始化锁再去解析延迟加载 DLL），会形成操作系统级 AB-BA 死锁。
+pub fn warm_winsock_before_shell() {
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READY.get_or_init(|| {
+        let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

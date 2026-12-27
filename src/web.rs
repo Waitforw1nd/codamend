@@ -392,6 +392,7 @@ mod win_lnk {
 
     impl ComInitGuard {
         fn init() -> Result<Self> {
+            crate::sys::warm_winsock_before_shell();
             let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
             if hr >= 0 {
                 Ok(Self { uninit: true })
@@ -473,6 +474,7 @@ mod win_lnk {
 
     /// 解析当前用户的开始菜单程序目录（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\codamend.lnk`）。
     pub(super) fn start_menu_lnk_path(ctx: &Ctx) -> PathBuf {
+        crate::sys::warm_winsock_before_shell();
         let mut raw: *mut u16 = null_mut();
         let folder = unsafe {
             let hr = SHGetKnownFolderPath(&FOLDERID_PROGRAMS, 0, null_mut(), &mut raw);

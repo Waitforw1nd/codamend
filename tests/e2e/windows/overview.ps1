@@ -132,7 +132,26 @@ function Get-IndependentGroundTruth {
     foreach ($rv in $regViews) {
         $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($rv.Hive, $rv.View)
         try {
-            # Uninstall 三处（跳过 SystemComponent == 1）
+            # Uninstall 三处（跳过 SystemComponent == 1，剥去第三方安装器带的双引号与非法字符）
+            $cleanRegPath = {
+                param([string]$Raw)
+                if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+                $s = $Raw.Trim().Trim('"').Trim()
+                if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+                if ($s.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0) { return '' }
+                return $s
+            }
+            $joinRegExe = {
+                param([string]$RawDir, [string]$RelExe)
+                $d = & $cleanRegPath $RawDir
+                if ([string]::IsNullOrWhiteSpace($d)) { return '' }
+                try {
+                    if (-not (Test-Path -LiteralPath $d -PathType Container -ErrorAction SilentlyContinue)) { return '' }
+                    return (Join-Path $d $RelExe)
+                } catch {
+                    return ''
+                }
+            }
             $uKey = $base.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall', $false)
             if ($null -ne $uKey) {
                 try {
@@ -144,11 +163,11 @@ function Get-IndependentGroundTruth {
                             if ($sysComp -eq 1) { continue }
                             $uninstallCount++
                             $loc = [string]$sk.GetValue('InstallLocation', '')
-                            if (-not [string]::IsNullOrWhiteSpace($loc) -and (Test-Path -LiteralPath $loc)) {
-                                & $recordExe 'node' (Join-Path $loc 'node.exe')
-                                & $recordExe 'python' (Join-Path $loc 'python.exe')
-                                & $recordExe 'java' (Join-Path $loc 'bin\java.exe')
-                                & $recordExe 'go' (Join-Path $loc 'bin\go.exe')
+                            if (-not [string]::IsNullOrWhiteSpace($loc)) {
+                                & $recordExe 'node' (& $joinRegExe $loc 'node.exe')
+                                & $recordExe 'python' (& $joinRegExe $loc 'python.exe')
+                                & $recordExe 'java' (& $joinRegExe $loc 'bin\java.exe')
+                                & $recordExe 'go' (& $joinRegExe $loc 'bin\go.exe')
                             }
                         } finally { $sk.Close() }
                     }
@@ -160,7 +179,7 @@ function Get-IndependentGroundTruth {
             if ($null -ne $nodeKey) {
                 try {
                     $ip = [string]$nodeKey.GetValue('InstallPath', '')
-                    if ($ip) { & $recordExe 'node' (Join-Path $ip 'node.exe') }
+                    if ($ip) { & $recordExe 'node' (& $joinRegExe $ip 'node.exe') }
                 } finally { $nodeKey.Close() }
             }
 
@@ -176,10 +195,10 @@ function Get-IndependentGroundTruth {
                                 $ipKey = $orgKey.OpenSubKey("$ver\InstallPath", $false)
                                 if ($null -ne $ipKey) {
                                     try {
-                                        $exeP = [string]$ipKey.GetValue('ExecutablePath', '')
+                                        $exeP = & $cleanRegPath ([string]$ipKey.GetValue('ExecutablePath', ''))
                                         $defP = [string]$ipKey.GetValue('', '')
                                         if ($exeP) { & $recordExe 'python' $exeP }
-                                        elseif ($defP) { & $recordExe 'python' (Join-Path $defP 'python.exe') }
+                                        elseif ($defP) { & $recordExe 'python' (& $joinRegExe $defP 'python.exe') }
                                     } finally { $ipKey.Close() }
                                 }
                             }
@@ -198,12 +217,12 @@ function Get-IndependentGroundTruth {
                         if ($null -eq $subJk) { continue }
                         try {
                             $jh = [string]$subJk.GetValue('JavaHome', '')
-                            if ($jh) { & $recordExe 'java' (Join-Path $jh 'bin\java.exe') }
+                            if ($jh) { & $recordExe 'java' (& $joinRegExe $jh 'bin\java.exe') }
                             $msiKey = $subJk.OpenSubKey('hotspot\MSI', $false)
                             if ($null -ne $msiKey) {
                                 try {
                                     $mp = [string]$msiKey.GetValue('Path', '')
-                                    if ($mp) { & $recordExe 'java' (Join-Path $mp 'bin\java.exe') }
+                                    if ($mp) { & $recordExe 'java' (& $joinRegExe $mp 'bin\java.exe') }
                                 } finally { $msiKey.Close() }
                             }
                         } finally { $subJk.Close() }
@@ -216,7 +235,7 @@ function Get-IndependentGroundTruth {
             if ($null -ne $goKey) {
                 try {
                     $gl = [string]$goKey.GetValue('installLocation', '')
-                    if ($gl) { & $recordExe 'go' (Join-Path $gl 'bin\go.exe') }
+                    if ($gl) { & $recordExe 'go' (& $joinRegExe $gl 'bin\go.exe') }
                 } finally { $goKey.Close() }
             }
         } finally {
@@ -253,7 +272,7 @@ function Get-IndependentGroundTruth {
     $activeProbe = Invoke-FreshPowerShell -UseRegistryBaseline -Command @'
 $out = [ordered]@{}
 foreach ($c in @('node', 'python', 'java', 'go')) {
-    $hits = @(where.exe $c 2>$null)
+    $hits = @(cmd.exe /d /c "where.exe $c 2>nul" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $picked = $null
     foreach ($h in $hits) {
         if ($h -notmatch '(?i)\\WindowsApps\\') {

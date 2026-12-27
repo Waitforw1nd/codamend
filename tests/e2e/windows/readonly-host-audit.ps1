@@ -216,7 +216,7 @@ foreach ($k in $hkcuEntries.Keys) { if ($k -ieq 'JAVA_HOME') { $regJavaHome = $h
 if ([string]::IsNullOrWhiteSpace($regJavaHome)) {
     foreach ($k in $hklmEntries.Keys) { if ($k -ieq 'JAVA_HOME') { $regJavaHome = $hklmEntries[$k].Raw; break } }
 }
-$whereJava = @(where.exe java 2>$null)
+$whereJava = @(cmd.exe /d /c "where.exe java 2>nul" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 $firstJava = if ($whereJava.Count -gt 0) { $whereJava[0] } else { '' }
 $hostHasOracleJavapath = ($firstJava -match '(?i)\\Common Files\\Oracle\\Java\\java(8)?path')
 $hostHasJavaHomeSplit = $false
@@ -277,6 +277,27 @@ $addCandidate = {
     [void]$hostTruth[$Rt].Add((Normalize-AuditPath $root))
 }
 
+$cleanRegPath = {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    $s = $Raw.Trim().Trim('"').Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+    if ($s.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0) { return '' }
+    return $s
+}
+
+$joinRegExe = {
+    param([string]$RawDir, [string]$RelExe)
+    $d = & $cleanRegPath $RawDir
+    if ([string]::IsNullOrWhiteSpace($d)) { return '' }
+    try {
+        if (-not (Test-Path -LiteralPath $d -PathType Container -ErrorAction SilentlyContinue)) { return '' }
+        return (Join-Path $d $RelExe)
+    } catch {
+        return ''
+    }
+}
+
 foreach ($rv in @(
     @{ Hive = [Microsoft.Win32.RegistryHive]::LocalMachine; View = [Microsoft.Win32.RegistryView]::Registry64 },
     @{ Hive = [Microsoft.Win32.RegistryHive]::LocalMachine; View = [Microsoft.Win32.RegistryView]::Registry32 },
@@ -294,10 +315,10 @@ foreach ($rv in @(
                         if ($sk.GetValue('SystemComponent', 0) -eq 1) { continue }
                         $loc = [string]$sk.GetValue('InstallLocation', '')
                         if (-not [string]::IsNullOrWhiteSpace($loc)) {
-                            & $addCandidate 'node' (Join-Path $loc 'node.exe')
-                            & $addCandidate 'python' (Join-Path $loc 'python.exe')
-                            & $addCandidate 'java' (Join-Path $loc 'bin\java.exe')
-                            & $addCandidate 'go' (Join-Path $loc 'bin\go.exe')
+                            & $addCandidate 'node' (& $joinRegExe $loc 'node.exe')
+                            & $addCandidate 'python' (& $joinRegExe $loc 'python.exe')
+                            & $addCandidate 'java' (& $joinRegExe $loc 'bin\java.exe')
+                            & $addCandidate 'go' (& $joinRegExe $loc 'bin\go.exe')
                         }
                     } finally { $sk.Close() }
                 }
@@ -307,7 +328,7 @@ foreach ($rv in @(
         if ($null -ne $nk) {
             try {
                 $ip = [string]$nk.GetValue('InstallPath', '')
-                if ($ip) { & $addCandidate 'node' (Join-Path $ip 'node.exe') }
+                if ($ip) { & $addCandidate 'node' (& $joinRegExe $ip 'node.exe') }
             } finally { $nk.Close() }
         }
         $pk = $base.OpenSubKey('Software\Python', $false)
@@ -321,10 +342,10 @@ foreach ($rv in @(
                             $ik = $ok.OpenSubKey("$ver\InstallPath", $false)
                             if ($null -ne $ik) {
                                 try {
-                                    $ep = [string]$ik.GetValue('ExecutablePath', '')
+                                    $ep = & $cleanRegPath ([string]$ik.GetValue('ExecutablePath', ''))
                                     $dp = [string]$ik.GetValue('', '')
                                     if ($ep) { & $addCandidate 'python' $ep }
-                                    elseif ($dp) { & $addCandidate 'python' (Join-Path $dp 'python.exe') }
+                                    elseif ($dp) { & $addCandidate 'python' (& $joinRegExe $dp 'python.exe') }
                                 } finally { $ik.Close() }
                             }
                         }
@@ -341,12 +362,12 @@ foreach ($rv in @(
                     if ($null -eq $sjk) { continue }
                     try {
                         $jh = [string]$sjk.GetValue('JavaHome', '')
-                        if ($jh) { & $addCandidate 'java' (Join-Path $jh 'bin\java.exe') }
+                        if ($jh) { & $addCandidate 'java' (& $joinRegExe $jh 'bin\java.exe') }
                         $mk = $sjk.OpenSubKey('hotspot\MSI', $false)
                         if ($null -ne $mk) {
                             try {
                                 $mp = [string]$mk.GetValue('Path', '')
-                                if ($mp) { & $addCandidate 'java' (Join-Path $mp 'bin\java.exe') }
+                                if ($mp) { & $addCandidate 'java' (& $joinRegExe $mp 'bin\java.exe') }
                             } finally { $mk.Close() }
                         }
                     } finally { $sjk.Close() }
@@ -357,20 +378,20 @@ foreach ($rv in @(
         if ($null -ne $gk) {
             try {
                 $gl = [string]$gk.GetValue('installLocation', '')
-                if ($gl) { & $addCandidate 'go' (Join-Path $gl 'bin\go.exe') }
+                if ($gl) { & $addCandidate 'go' (& $joinRegExe $gl 'bin\go.exe') }
             } finally { $gk.Close() }
         }
     } finally { $base.Close() }
 }
 
 foreach ($rtCmd in @('node', 'python', 'java', 'go')) {
-    foreach ($hit in @(where.exe $rtCmd 2>$null)) {
+    foreach ($hit in @(cmd.exe /d /c "where.exe $rtCmd 2>nul")) {
         & $addCandidate $rtCmd $hit
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($regJavaHome)) {
     $expJh = [System.Environment]::ExpandEnvironmentVariables($regJavaHome.Trim('"'))
-    & $addCandidate 'java' (Join-Path $expJh 'bin\java.exe')
+    & $addCandidate 'java' (& $joinRegExe $expJh 'bin\java.exe')
 }
 
 Write-Host "  独立检索已知运行时数：Node=$($hostTruth.node.Count) Python=$($hostTruth.python.Count) Java=$($hostTruth.java.Count) Go=$($hostTruth.go.Count)"

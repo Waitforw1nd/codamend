@@ -1089,8 +1089,10 @@ fn resolve_windows_apps_alias(path: &Path) -> WinAppsResolution {
 #[cfg(windows)]
 fn is_excluded_win_shim(exe: &Path) -> bool {
     let norm = norm_win_key(exe);
-    // 1. Oracle Java 的 Common Files\Oracle\Java\javapath* 与 java8path*（含解开 Junction 后的 javapath_target_*）
-    if norm.contains("/common files/oracle/java/")
+    // 1. Oracle Java 的 Common Files\Oracle\Java\javapath* 与 java8path*（含解开 Junction 后的 javapath_target_*），
+    //    以及 CPython 标准库自带的虚拟环境启动器模板 Lib\venv\scripts\nt\python.exe（缺少 pyvenv.cfg 无法直接运行）
+    if norm.contains("/lib/venv/scripts/")
+        || norm.contains("/common files/oracle/java/")
         || exe.components().any(|c| {
             let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
             s.starts_with("javapath") || s.starts_with("java8path")
@@ -2987,6 +2989,11 @@ mod tests {
             let bun_temp = home.join("AppData/Local/Temp/bun-node-deadbeef");
             fs::create_dir_all(&bun_temp).unwrap();
             fs::write(bun_temp.join("node.exe"), &generic_pe).unwrap();
+
+            // CPython 标准库自带的虚拟环境启动器模板 Lib\venv\scripts\nt\python.exe 绝不能当作第二份 Python 登记
+            let stdlib_venv_stub = pyenv_ver.join("Lib/venv/scripts/nt");
+            fs::create_dir_all(&stdlib_venv_stub).unwrap();
+            fs::write(stdlib_venv_stub.join("python.exe"), &generic_pe).unwrap();
 
             let mut path_dirs = vec![
                 volta_prog,

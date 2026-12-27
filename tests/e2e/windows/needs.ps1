@@ -62,7 +62,7 @@ try {
     $activeProbe = Invoke-FreshPowerShell -UseRegistryBaseline -Command @'
 $m = [ordered]@{}
 foreach ($c in @('node', 'python', 'java', 'go')) {
-    $h = @(where.exe $c 2>$null | Where-Object { $_ -notmatch '(?i)\\WindowsApps\\' }) | Select-Object -First 1
+    $h = @(cmd.exe /d /c "where.exe $c 2>nul" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_ -notmatch '(?i)\\WindowsApps\\' }) | Select-Object -First 1
     $m[$c] = $h
 }
 $m | ConvertTo-Json -Compress

@@ -497,6 +497,7 @@ fn known_documents_dir() -> Option<PathBuf> {
         fn CoTaskMemFree(pv: *mut core::ffi::c_void);
     }
 
+    crate::sys::warm_winsock_before_shell();
     let mut raw: *mut u16 = core::ptr::null_mut();
     // SAFETY: `FOLDERID_DOCUMENTS` 与输出指针 `raw` 均有效；无论成功与否均用 `CoTaskMemFree` 释放返回缓冲区。
     unsafe {

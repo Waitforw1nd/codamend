@@ -2096,7 +2096,7 @@ pub fn in_app_data(path: &Path, apps: &[PathBuf]) -> bool {
         let norm = path.display().to_string().replace('\\', "/");
         if norm.as_bytes().get(1) == Some(&b':') {
             let sub = norm[2..].trim_start_matches('/');
-            if sub.len() >= 6 && sub[..6].eq_ignore_ascii_case("users/") {
+            if sub.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("users/")) {
                 let mut parts = sub[6..].split('/').filter(|s| !s.is_empty());
                 let _user = parts.next();
                 if let Some(second) = parts.next() {
@@ -2123,7 +2123,7 @@ fn win_in_app_dir(path: &Path, dir: &Path) -> bool {
     let d_norm = dir.display().to_string().replace('\\', "/");
     let p_trim = p_norm.trim_end_matches('/');
     let d_trim = d_norm.trim_end_matches('/');
-    if d_trim.is_empty() || p_trim.len() < d_trim.len() || !p_trim[..d_trim.len()].eq_ignore_ascii_case(d_trim) {
+    if d_trim.is_empty() || !p_trim.get(..d_trim.len()).is_some_and(|s| s.eq_ignore_ascii_case(d_trim)) {
         return false;
     }
     let tail = &p_trim[d_trim.len()..];
@@ -4069,7 +4069,7 @@ mod win_imp {
                 return None;
             }
             let after = norm[2..].trim_start_matches('/');
-            if after.len() < 6 || !after[..6].eq_ignore_ascii_case("users/") {
+            if !after.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("users/")) {
                 return None;
             }
             let user_seg = after[6..].split('/').next().unwrap_or_default();
@@ -5480,6 +5480,11 @@ mod tests {
         assert!(in_app_data(Path::new(r"C:\Users\Bob\AppData\Local\uv\tools\ruff"), &[]));
         assert!(in_app_data(Path::new(r"C:\Users\Bob\AppData\Roaming\Python\Python312"), &[]));
         assert!(in_app_data(Path::new(r"C:\Users\Bob\.claude\venv"), &[]));
+
+        // 4. 多字节中文字符恰好跨过 `users/`（6 字节）或 `dir` 字节长度边界时绝不 panic
+        let apps_27 = vec![PathBuf::from(r"C:\Users\Administrator\.roo")];
+        assert!(!in_app_data(Path::new(r"E:\a学习资料\proj\.venv"), &apps_27));
+        assert!(!in_app_data(Path::new(r"E:\1234567890123456789\学习\proj\.venv"), &apps_27));
 
         win_test_helpers::cleanup_test_tree(&test_home);
     }

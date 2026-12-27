@@ -974,6 +974,7 @@ mod win {
     }
 
     fn known_folder(id: &Guid) -> Option<PathBuf> {
+        crate::sys::warm_winsock_before_shell();
         let mut ptr: *mut u16 = null_mut();
         // SAFETY: `SHGetKnownFolderPath` 成功时分配以 NUL 结尾的 UTF-16 字符串，随后立即由 `CoTaskMemFree` 释放。
         let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, null_mut(), &mut ptr) };

@@ -878,35 +878,40 @@ GOPATH=/go";
         assert_eq!(take_back(Some("a\nb\n"), &first, "a\nb\nc\n"), "a\nb\nc\n");
     }
 
-    fn rc(text: &str) -> Rc {
-        let broken = !syntax_ok(ShellKind::Bash, text);
-        Rc { path: "/x/.bashrc".into(), shell: ShellKind::Bash, text: Some(text.into()), top: true, broken }
-    }
-    fn evidence() -> Evidence {
-        Evidence {
-            vars: [("HOME", "/nohome"), ("PATH", "/usr/bin")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
-            known: Table::new(),
-            errors: vec!["bash: nosuchtool: command not found".into()],
-        }
-    }
-    fn found(text: &str) -> Vec<(usize, Flaw)> {
-        analyze(&rc(text), &evidence(), &[]).issues.into_iter().map(|i| (i.line + 1, i.flaw)).collect()
-    }
-    /// 改写后语法仍然正确，撤销后与原文一字不差，重复执行结果不变。
-    fn check(text: &str, retire: &[String]) -> String {
-        let r = rc(text);
-        let a = analyze(&r, &evidence(), retire);
-        let after = edit(&r, &a.issues, "/c/env.sh");
-        assert!(syntax_ok(ShellKind::Bash, &after), "改坏了语法：\n{after}");
-        assert_eq!(strip(&after), text, "撤销后与原文不同");
-        let again = rc(&after);
-        let more = analyze(&again, &evidence(), retire);
-        assert!(more.issues.is_empty(), "第二次仍报告问题：{:?}", more.issues);
-        assert_eq!(edit(&again, &[], "/c/env.sh"), after, "重复执行结果应不变");
-        after
-    }
+    // 以下用例依赖 Unix 宿主机的 /usr/bin 目录与 bash -n 语法检查。
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
 
-    const MESSY: &str = r#"# ~/.bashrc
+        fn rc(text: &str) -> Rc {
+            let broken = !syntax_ok(ShellKind::Bash, text);
+            Rc { path: "/x/.bashrc".into(), shell: ShellKind::Bash, text: Some(text.into()), top: true, broken }
+        }
+        fn evidence() -> Evidence {
+            Evidence {
+                vars: [("HOME", "/nohome"), ("PATH", "/usr/bin")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+                known: Table::new(),
+                errors: vec!["bash: nosuchtool: command not found".into()],
+            }
+        }
+        fn found(text: &str) -> Vec<(usize, Flaw)> {
+            analyze(&rc(text), &evidence(), &[]).issues.into_iter().map(|i| (i.line + 1, i.flaw)).collect()
+        }
+        /// 改写后语法仍然正确，撤销后与原文一字不差，重复执行结果不变。
+        fn check(text: &str, retire: &[String]) -> String {
+            let r = rc(text);
+            let a = analyze(&r, &evidence(), retire);
+            let after = edit(&r, &a.issues, "/c/env.sh");
+            assert!(syntax_ok(ShellKind::Bash, &after), "改坏了语法：\n{after}");
+            assert_eq!(strip(&after), text, "撤销后与原文不同");
+            let again = rc(&after);
+            let more = analyze(&again, &evidence(), retire);
+            assert!(more.issues.is_empty(), "第二次仍报告问题：{:?}", more.issues);
+            assert_eq!(edit(&again, &[], "/c/env.sh"), after, "重复执行结果应不变");
+            after
+        }
+
+        const MESSY: &str = r#"# ~/.bashrc
 case $- in
     *i*) ;;
       *) return;;
@@ -928,151 +933,151 @@ export PATH=/usr/local/bin:$PATH
 alias ll='ls -l'
 "#;
 
-    #[test]
-    fn finds_dead_lines_and_leaves_guarded_or_quoted_text_alone() {
-        use Flaw::*;
-        assert_eq!(
-            found(MESSY),
-            [
-                (6, DeadPath),
-                (7, Duplicate),
-                (8, DeadVar),
-                (9, DeadPath),
-                (10, DeadSource),
-                (11, DeadEval),
-                (15, Poison)
-            ]
-        );
-        let after = check(MESSY, &[]);
-        assert!(after.starts_with(OPEN), "有交互守卫，开头也要接入");
-        assert!(after.trim_end().ends_with(CLOSE));
-    }
-
-    #[test]
-    fn clobbered_path_is_rewritten_not_dropped() {
-        let text = "export PATH=/usr/local/bin:~/bin\nls\n";
-        assert_eq!(found(text), [(1, Flaw::Clobber)]);
-        let after = check(text, &[]);
-        assert!(after.contains("\nexport PATH=\"/usr/local/bin:$HOME/bin:$PATH\" # codamend-add\n"), "{after}");
-        // 写全了系统目录的是有意重置。
-        assert!(found("export PATH=/usr/local/bin:/usr/bin:/bin\n").is_empty());
-    }
-
-    #[test]
-    fn variables_still_in_use_are_kept() {
-        // 停用 JAVA_HOME 会让 if 里的 $JAVA_HOME/bin 塌成 /bin。
-        let text = "export JAVA_HOME=/gone/jdk\nif true; then\n  PATH=$JAVA_HOME/bin:$PATH\nfi\n";
-        assert!(found(text).is_empty());
-    }
-
-    #[test]
-    fn duplicates_keep_the_line_that_decides_the_order() {
-        let pre = "export PATH=/usr/bin:$PATH\nexport PATH=/usr/sbin:$PATH\nexport PATH=\"/usr/bin:$PATH\"\n";
-        assert_eq!(found(pre), [(1, Flaw::Duplicate)]);
-        let post = "PATH=$PATH:/usr/bin\nPATH=$PATH:/usr/sbin\nPATH=$PATH:/usr/bin\n";
-        assert_eq!(found(post), [(3, Flaw::Duplicate)]);
-    }
-
-    #[test]
-    fn unknown_or_complex_statements_are_never_judged() {
-        for text in [
-            "export PATH=\"$UNKNOWN/bin:$PATH\"\n",
-            "export PATH=\"$(npm bin):$PATH\"\n",
-            "export PATH=/gone:$PATH; echo hi\n",
-            "[ -s /gone/nvm.sh ] && . /gone/nvm.sh\n",
-            "export PATH='/gone:$PATH'\n",
-            "export PATH=\"/gone${PATH:+:${PATH}}\"\n",
-            "export PATH=/media/usb/bin:$PATH\n",
-            "foo() {\n  export PATH=/gone:$PATH\n}\n",
-            "function foo {\n  . /gone/x\n}\n",
-            "export PATH=/gone:\\\n$PATH\n",
-            "x='\nexport PATH=/gone:$PATH\n'\n",
-            // 用户自己定义的函数，没有报错就不算失效。
-            "eval \"$(my_function init)\"\n",
-        ] {
-            assert!(found(text).is_empty(), "不该动：{text}");
-            check(text, &[]);
+        #[test]
+        fn finds_dead_lines_and_leaves_guarded_or_quoted_text_alone() {
+            use Flaw::*;
+            assert_eq!(
+                found(MESSY),
+                [
+                    (6, DeadPath),
+                    (7, Duplicate),
+                    (8, DeadVar),
+                    (9, DeadPath),
+                    (10, DeadSource),
+                    (11, DeadEval),
+                    (15, Poison)
+                ]
+            );
+            let after = check(MESSY, &[]);
+            assert!(after.starts_with(OPEN), "有交互守卫，开头也要接入");
+            assert!(after.trim_end().ends_with(CLOSE));
         }
-    }
 
-    #[test]
-    fn a_damaged_block_never_takes_user_lines_with_it() {
-        let text = "x=1\n[ -z \"$PS1\" ] && return\nalias ll='ls -l'\nexport TOKEN=abc\n";
-        let attach = |text: &str| edit(&rc(text), &[], "$HOME/.codamend/env.sh");
-        let whole = attach(text);
-        let lines: Vec<&str> = whole.split_inclusive('\n').collect();
-        let ours: Vec<usize> = (0..lines.len()).filter(|n| lines[*n].contains("codamend")).collect();
-        assert_eq!(ours.len(), 9, "{whole}");
-        // 接入块里随便哪一行被手工删掉了。
-        for gone in ours {
-            let rest: String = [&lines[..gone], &lines[gone + 1..]].concat().concat();
-            assert_eq!(strip(&rest), text, "删掉的是第 {} 行", gone + 1);
-            assert_eq!(attach(&rest), whole, "删掉的是第 {} 行", gone + 1);
-        }
-        // 别的工具也有自己的 env.sh。
-        let other = "if [ -f \"$HOME/.deno/env.sh\" ]; then . \"$HOME/.deno/env.sh\"; fi\n";
-        assert_eq!(strip(&attach(other)), other);
-    }
-
-    #[test]
-    fn broken_files_only_get_a_block_on_top() {
-        let text = "alias a=b\nif [ -d /x ]; then\n";
-        let r = rc(text);
-        assert!(r.broken);
-        let a = analyze(&r, &evidence(), &[]);
-        assert!(a.opaque && a.issues.is_empty());
-        let after = edit(&r, &a.issues, "/c/env.sh");
-        assert!(after.starts_with(OPEN) && after.matches(OPEN).count() == 1);
-        assert_eq!(strip(&after), text);
-    }
-
-    #[test]
-    fn early_exits_get_a_block_unless_nothing_ran_before_them() {
-        let cases: [(&str, &[&str]); 18] = [
-            // 发行版自带的守卫就是第一句，开头那一块已经够了。
-            ("# 说明\ncase $- in\n  *i*) ;;\n    *) return;;\nesac\nPATH=/usr:$PATH\n", &[]),
-            ("PATH=/usr:$PATH\n# 守卫\n[ -z \"$PS1\" ] && return\nx=1\n", &["[ -z"]),
-            ("PATH=/usr:$PATH\ncase $- in *i*) ;; *) return ;; esac\n", &["case"]),
-            ("x=1\nif [[ $- != *i* ]]; then\n  return\nfi\ny=1\n[ -n \"$Q\" ] || { exit; }\n", &["if [[", "[ -n"]),
-            // 两道守卫之间什么都没做。
-            ("x=1\n[ -z \"$PS1\" ] && return\n\n[ $TERM = dumb ] && return\n", &["[ -z"]),
-            // 没写完的语句，要从它的开头算。
-            ("x=1\ntrue &&\n\n  return\n", &["true"]),
-            ("x=1\ntrue || # 说明\n  return\n", &["true"]),
-            ("x=1\n[ -z \"$PS1\" ] \\\n  && return\n", &["[ -z"]),
-            // 函数里的不算，大括号另起一行的也一样。
-            ("x=1\nf() {\n  return 1\n}\ng()\n{\n  return\n}\nfunction h\n{\n  return\n}\nk () { exit; }\n", &[]),
-            // 引号和 heredoc 里的只是文字。
-            ("x=1\ncat <<E >/dev/null\nreturn\nE\ny='\nreturn\n'\nalias q='exit'\necho exit\n", &[]),
-            // 停用了的行等于没有。
-            ("export PATH=/gone:$PATH\n[ -z \"$PS1\" ] && return\n", &[]),
-            ("a=(1 2)\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
-            ("x=1\ncase $- in\n  *i* ) ;;\n  * ) return ;;\nesac\n", &["case"]),
-            // 看着像另起一句，其实上一句还没完。插不进去的那句之后，真正的守卫照样要补。
-            ("x=1\nup()\t# 说明\n{\n  [ -n \"$1\" ] || return\n}\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
-            ("x=1\nup ( )\n{\n  [ -n \"$1\" ] || return\n}\n", &[]),
-            ("x=1\n[ -z \"$PS1\" ] &&\t# 说明\n  return\n", &[]),
-            ("m=$(cat <<E\na) b\nreturn\nE\n)\n", &[]),
-            // 看的是上一句的退出码，中间不能插别的。
-            ("x=1\n[[ $- == *i* ]]\nif [ $? -ne 0 ]; then return; fi\n", &[]),
-        ];
-        for (text, want) in cases {
+        #[test]
+        fn clobbered_path_is_rewritten_not_dropped() {
+            let text = "export PATH=/usr/local/bin:~/bin\nls\n";
+            assert_eq!(found(text), [(1, Flaw::Clobber)]);
             let after = check(text, &[]);
-            let lines: Vec<&str> = after.lines().collect();
-            let spots: Vec<usize> =
-                (0..lines.len()).filter(|n| lines[*n].contains("case $- in *i*) ;; *) . ")).collect();
-            let next: Vec<&str> = spots.iter().map(|n| lines[n + 2]).collect();
-            assert_eq!(next.len(), want.len(), "{after}");
-            assert!(next.iter().zip(want).all(|(line, start)| line.starts_with(start)), "{after}");
+            assert!(after.contains("\nexport PATH=\"/usr/local/bin:$HOME/bin:$PATH\" # codamend-add\n"), "{after}");
+            // 写全了系统目录的是有意重置。
+            assert!(found("export PATH=/usr/local/bin:/usr/bin:/bin\n").is_empty());
         }
-        // 没有开头那一块的文件，守卫就算是第一句也要补上。
-        let profile = Rc { top: false, ..rc("[ -z \"$PS1\" ] && return\nx=1\n") };
-        assert_eq!(edit(&profile, &[], "/c/env.sh").matches(OPEN).count(), 2);
-    }
 
-    #[test]
-    fn retiring_managers_works_inside_conditionals() {
-        let text = r#"export NVM_DIR="$HOME/.nvm"
+        #[test]
+        fn variables_still_in_use_are_kept() {
+            // 停用 JAVA_HOME 会让 if 里的 $JAVA_HOME/bin 塌成 /bin。
+            let text = "export JAVA_HOME=/gone/jdk\nif true; then\n  PATH=$JAVA_HOME/bin:$PATH\nfi\n";
+            assert!(found(text).is_empty());
+        }
+
+        #[test]
+        fn duplicates_keep_the_line_that_decides_the_order() {
+            let pre = "export PATH=/usr/bin:$PATH\nexport PATH=/usr/sbin:$PATH\nexport PATH=\"/usr/bin:$PATH\"\n";
+            assert_eq!(found(pre), [(1, Flaw::Duplicate)]);
+            let post = "PATH=$PATH:/usr/bin\nPATH=$PATH:/usr/sbin\nPATH=$PATH:/usr/bin\n";
+            assert_eq!(found(post), [(3, Flaw::Duplicate)]);
+        }
+
+        #[test]
+        fn unknown_or_complex_statements_are_never_judged() {
+            for text in [
+                "export PATH=\"$UNKNOWN/bin:$PATH\"\n",
+                "export PATH=\"$(npm bin):$PATH\"\n",
+                "export PATH=/gone:$PATH; echo hi\n",
+                "[ -s /gone/nvm.sh ] && . /gone/nvm.sh\n",
+                "export PATH='/gone:$PATH'\n",
+                "export PATH=\"/gone${PATH:+:${PATH}}\"\n",
+                "export PATH=/media/usb/bin:$PATH\n",
+                "foo() {\n  export PATH=/gone:$PATH\n}\n",
+                "function foo {\n  . /gone/x\n}\n",
+                "export PATH=/gone:\\\n$PATH\n",
+                "x='\nexport PATH=/gone:$PATH\n'\n",
+                // 用户自己定义的函数，没有报错就不算失效。
+                "eval \"$(my_function init)\"\n",
+            ] {
+                assert!(found(text).is_empty(), "不该动：{text}");
+                check(text, &[]);
+            }
+        }
+
+        #[test]
+        fn a_damaged_block_never_takes_user_lines_with_it() {
+            let text = "x=1\n[ -z \"$PS1\" ] && return\nalias ll='ls -l'\nexport TOKEN=abc\n";
+            let attach = |text: &str| edit(&rc(text), &[], "$HOME/.codamend/env.sh");
+            let whole = attach(text);
+            let lines: Vec<&str> = whole.split_inclusive('\n').collect();
+            let ours: Vec<usize> = (0..lines.len()).filter(|n| lines[*n].contains("codamend")).collect();
+            assert_eq!(ours.len(), 9, "{whole}");
+            // 接入块里随便哪一行被手工删掉了。
+            for gone in ours {
+                let rest: String = [&lines[..gone], &lines[gone + 1..]].concat().concat();
+                assert_eq!(strip(&rest), text, "删掉的是第 {} 行", gone + 1);
+                assert_eq!(attach(&rest), whole, "删掉的是第 {} 行", gone + 1);
+            }
+            // 别的工具也有自己的 env.sh。
+            let other = "if [ -f \"$HOME/.deno/env.sh\" ]; then . \"$HOME/.deno/env.sh\"; fi\n";
+            assert_eq!(strip(&attach(other)), other);
+        }
+
+        #[test]
+        fn broken_files_only_get_a_block_on_top() {
+            let text = "alias a=b\nif [ -d /x ]; then\n";
+            let r = rc(text);
+            assert!(r.broken);
+            let a = analyze(&r, &evidence(), &[]);
+            assert!(a.opaque && a.issues.is_empty());
+            let after = edit(&r, &a.issues, "/c/env.sh");
+            assert!(after.starts_with(OPEN) && after.matches(OPEN).count() == 1);
+            assert_eq!(strip(&after), text);
+        }
+
+        #[test]
+        fn early_exits_get_a_block_unless_nothing_ran_before_them() {
+            let cases: [(&str, &[&str]); 18] = [
+                // 发行版自带的守卫就是第一句，开头那一块已经够了。
+                ("# 说明\ncase $- in\n  *i*) ;;\n    *) return;;\nesac\nPATH=/usr:$PATH\n", &[]),
+                ("PATH=/usr:$PATH\n# 守卫\n[ -z \"$PS1\" ] && return\nx=1\n", &["[ -z"]),
+                ("PATH=/usr:$PATH\ncase $- in *i*) ;; *) return ;; esac\n", &["case"]),
+                ("x=1\nif [[ $- != *i* ]]; then\n  return\nfi\ny=1\n[ -n \"$Q\" ] || { exit; }\n", &["if [[", "[ -n"]),
+                // 两道守卫之间什么都没做。
+                ("x=1\n[ -z \"$PS1\" ] && return\n\n[ $TERM = dumb ] && return\n", &["[ -z"]),
+                // 没写完的语句，要从它的开头算。
+                ("x=1\ntrue &&\n\n  return\n", &["true"]),
+                ("x=1\ntrue || # 说明\n  return\n", &["true"]),
+                ("x=1\n[ -z \"$PS1\" ] \\\n  && return\n", &["[ -z"]),
+                // 函数里的不算，大括号另起一行的也一样。
+                ("x=1\nf() {\n  return 1\n}\ng()\n{\n  return\n}\nfunction h\n{\n  return\n}\nk () { exit; }\n", &[]),
+                // 引号和 heredoc 里的只是文字。
+                ("x=1\ncat <<E >/dev/null\nreturn\nE\ny='\nreturn\n'\nalias q='exit'\necho exit\n", &[]),
+                // 停用了的行等于没有。
+                ("export PATH=/gone:$PATH\n[ -z \"$PS1\" ] && return\n", &[]),
+                ("a=(1 2)\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
+                ("x=1\ncase $- in\n  *i* ) ;;\n  * ) return ;;\nesac\n", &["case"]),
+                // 看着像另起一句，其实上一句还没完。插不进去的那句之后，真正的守卫照样要补。
+                ("x=1\nup()\t# 说明\n{\n  [ -n \"$1\" ] || return\n}\n[ -z \"$PS1\" ] && return\n", &["[ -z"]),
+                ("x=1\nup ( )\n{\n  [ -n \"$1\" ] || return\n}\n", &[]),
+                ("x=1\n[ -z \"$PS1\" ] &&\t# 说明\n  return\n", &[]),
+                ("m=$(cat <<E\na) b\nreturn\nE\n)\n", &[]),
+                // 看的是上一句的退出码，中间不能插别的。
+                ("x=1\n[[ $- == *i* ]]\nif [ $? -ne 0 ]; then return; fi\n", &[]),
+            ];
+            for (text, want) in cases {
+                let after = check(text, &[]);
+                let lines: Vec<&str> = after.lines().collect();
+                let spots: Vec<usize> =
+                    (0..lines.len()).filter(|n| lines[*n].contains("case $- in *i*) ;; *) . ")).collect();
+                let next: Vec<&str> = spots.iter().map(|n| lines[n + 2]).collect();
+                assert_eq!(next.len(), want.len(), "{after}");
+                assert!(next.iter().zip(want).all(|(line, start)| line.starts_with(start)), "{after}");
+            }
+            // 没有开头那一块的文件，守卫就算是第一句也要补上。
+            let profile = Rc { top: false, ..rc("[ -z \"$PS1\" ] && return\nx=1\n") };
+            assert_eq!(edit(&profile, &[], "/c/env.sh").matches(OPEN).count(), 2);
+        }
+
+        #[test]
+        fn retiring_managers_works_inside_conditionals() {
+            let text = r#"export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
 [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
 FNM_PATH="/usr"
@@ -1080,16 +1085,17 @@ if [ -d "$FNM_PATH" ]; then
   eval "`fnm env`"
 fi
 "#;
-        let after = check(text, &["all".into()]);
-        assert_eq!(after.matches("codamend-off").count(), 4, "{after}");
-        assert_eq!(loaders(text), ["nvm", "fnm"]);
-        assert!(loaders(&after).is_empty());
-    }
+            let after = check(text, &["all".into()]);
+            assert_eq!(after.matches("codamend-off").count(), 4, "{after}");
+            assert_eq!(loaders(text), ["nvm", "fnm"]);
+            assert!(loaders(&after).is_empty());
+        }
 
-    #[test]
-    fn file_without_trailing_newline_stays_valid() {
-        let after = edit(&rc("alias a=b"), &[], "/c/env.sh");
-        assert!(after.contains("\nalias a=b\n# >>>"));
-        assert_eq!(strip(&after).trim_end(), "alias a=b");
+        #[test]
+        fn file_without_trailing_newline_stays_valid() {
+            let after = edit(&rc("alias a=b"), &[], "/c/env.sh");
+            assert!(after.contains("\nalias a=b\n# >>>"));
+            assert_eq!(strip(&after).trim_end(), "alias a=b");
+        }
     }
 }
