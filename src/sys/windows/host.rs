@@ -289,8 +289,8 @@ unsafe extern "system" {
     fn FreeConsole() -> i32;
 
     fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> Handle;
-    fn Process32FirstW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
-    fn Process32NextW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32FirstW(snapshot: Handle, lppe: *mut c_void) -> i32;
+    fn Process32NextW(snapshot: Handle, lppe: *mut c_void) -> i32;
 
     fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, info_class: i32, info: *const c_void, info_len: u32) -> i32;
@@ -308,7 +308,7 @@ unsafe extern "system" {
         file_name: *const u16,
         desired_access: u32,
         share_mode: u32,
-        security_attributes: *mut c_void,
+        security_attributes: *const c_void,
         creation_disposition: u32,
         flags_and_attributes: u32,
         template_file: Handle,
@@ -348,7 +348,7 @@ unsafe extern "system" {
     fn IsValidSid(sid: Psid) -> i32;
     fn EqualSid(sid1: Psid, sid2: Psid) -> i32;
     fn GetLengthSid(sid: Psid) -> u32;
-    fn GetSidIdentifierAuthority(sid: Psid) -> *const SidIdentifierAuthority;
+    fn GetSidIdentifierAuthority(sid: Psid) -> *const c_void;
     fn GetSidSubAuthorityCount(sid: Psid) -> *const u8;
     fn GetSidSubAuthority(sid: Psid, sub_authority: u32) -> *const u32;
     fn GetNamedSecurityInfoW(
@@ -357,11 +357,11 @@ unsafe extern "system" {
         security_info: u32,
         ppsid_owner: *mut Psid,
         ppsid_group: *mut Psid,
-        pp_dacl: *mut *mut Acl,
-        pp_sacl: *mut *mut Acl,
+        pp_dacl: *mut *mut c_void,
+        pp_sacl: *mut *mut c_void,
         pp_security_descriptor: *mut Handle,
     ) -> u32;
-    fn GetAce(acl: *const Acl, ace_index: u32, ace: *mut *mut c_void) -> i32;
+    fn GetAce(acl: *const c_void, ace_index: u32, ace: *mut *mut c_void) -> i32;
     fn LookupAccountSidW(
         system_name: *const u16,
         sid: Psid,
@@ -653,7 +653,7 @@ fn sid_parts(sid: Psid) -> Option<([u8; 6], Vec<u32>)> {
         if sid.is_null() || IsValidSid(sid) == 0 {
             return None;
         }
-        let auth_ptr = GetSidIdentifierAuthority(sid);
+        let auth_ptr = GetSidIdentifierAuthority(sid).cast::<SidIdentifierAuthority>();
         let count_ptr = GetSidSubAuthorityCount(sid);
         if auth_ptr.is_null() || count_ptr.is_null() {
             return None;
@@ -763,7 +763,7 @@ struct SecurityInfo {
 fn query_security(path: &Path, flags: u32) -> Option<SecurityInfo> {
     let wide = to_wide_path(path)?;
     let mut owner: Psid = null_mut();
-    let mut dacl: *mut Acl = null_mut();
+    let mut dacl: *mut c_void = null_mut();
     let mut sd: Handle = null_mut();
     // SAFETY: `wide` 以 NUL 结尾，返回的 `sd` 由 `LocalGuard` 负责 `LocalFree`。
     let code = unsafe {
@@ -781,7 +781,7 @@ fn query_security(path: &Path, flags: u32) -> Option<SecurityInfo> {
     if code != ERROR_SUCCESS || sd.is_null() {
         return None;
     }
-    Some(SecurityInfo { _guard: LocalGuard(sd), owner, dacl })
+    Some(SecurityInfo { _guard: LocalGuard(sd), owner, dacl: dacl.cast::<Acl>() })
 }
 
 /// 当前用户的数值标识（Windows 固定将当前进程用户映射为 `1`）。
@@ -820,7 +820,7 @@ fn dacl_grants_write(dacl: *const Acl, sid: Psid) -> bool {
     for i in 0..count {
         let mut ace_ptr: *mut c_void = null_mut();
         // SAFETY: `0 <= i < ace_count`。
-        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        if unsafe { GetAce(dacl.cast(), i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
             return false;
         }
         // SAFETY: 所有 ACE 头部均为 `AceHeader`。
@@ -879,7 +879,7 @@ fn dacl_root_only(dacl: *const Acl) -> bool {
     for i in 0..count {
         let mut ace_ptr: *mut c_void = null_mut();
         // SAFETY: `0 <= i < ace_count`。
-        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        if unsafe { GetAce(dacl.cast(), i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
             return false;
         }
         // SAFETY: 所有 ACE 头部均为 `AceHeader`。
@@ -926,7 +926,7 @@ pub fn is_ours(dir: &Path) -> bool {
     for i in 0..count {
         let mut ace_ptr: *mut c_void = null_mut();
         // SAFETY: `0 <= i < ace_count`。
-        if unsafe { GetAce(info.dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        if unsafe { GetAce(info.dacl.cast(), i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
             return false;
         }
         // SAFETY: 所有 ACE 头部均为 `AceHeader`。
@@ -968,7 +968,7 @@ pub fn open_to_all(path: &Path) -> bool {
     for i in 0..count {
         let mut ace_ptr: *mut c_void = null_mut();
         // SAFETY: `0 <= i < ace_count`。
-        if unsafe { GetAce(info.dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        if unsafe { GetAce(info.dacl.cast(), i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
             break;
         }
         // SAFETY: 所有 ACE 头部均为 `AceHeader`。
@@ -1373,11 +1373,11 @@ fn snapshot_processes() -> Option<Vec<(u32, u32, OsString)>> {
     };
     let mut out = Vec::new();
     // SAFETY: `entry.dw_size` 已初始化为 `ProcessEntry32W` 精确大小。
-    let mut more = unsafe { Process32FirstW(snap.raw(), &raw mut entry) } != 0;
+    let mut more = unsafe { Process32FirstW(snap.raw(), (&raw mut entry).cast()) } != 0;
     while more {
         out.push((entry.th32_process_id, entry.th32_parent_process_id, from_wide_nul(&entry.sz_exe_file)));
         // SAFETY: 继续枚举快照中的下一条进程记录。
-        more = unsafe { Process32NextW(snap.raw(), &raw mut entry) } != 0;
+        more = unsafe { Process32NextW(snap.raw(), (&raw mut entry).cast()) } != 0;
     }
     Some(out)
 }
@@ -1717,7 +1717,7 @@ fn read_app_exec_link(path: &Path) -> Option<(String, String, PathBuf)> {
             wide.as_ptr(),
             0,
             FILE_SHARE_ALL,
-            null_mut(),
+            null(),
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             null_mut(),
@@ -1820,7 +1820,7 @@ fn binary_arch_depth(path: &Path, depth: u8) -> Option<String> {
             wide.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_ALL,
-            null_mut(),
+            null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
@@ -1948,9 +1948,9 @@ mod tests {
     fn admins_owned_objects_belong_to_the_user_only_when_the_dacl_says_so() {
         #[link(name = "advapi32")]
         unsafe extern "system" {
-            fn InitializeAcl(acl: *mut Acl, len: u32, revision: u32) -> i32;
-            fn AddAccessAllowedAce(acl: *mut Acl, revision: u32, mask: u32, sid: Psid) -> i32;
-            fn AddAccessDeniedAce(acl: *mut Acl, revision: u32, mask: u32, sid: Psid) -> i32;
+            fn InitializeAcl(acl: *mut c_void, len: u32, revision: u32) -> i32;
+            fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, mask: u32, sid: Psid) -> i32;
+            fn AddAccessDeniedAce(acl: *mut c_void, revision: u32, mask: u32, sid: Psid) -> i32;
         }
         #[repr(C, align(8))]
         struct RawSid<const N: usize> {
@@ -1968,7 +1968,7 @@ mod tests {
         // (允许否, 权限, SID)
         fn acl(entries: &[(bool, u32, Psid)]) -> Vec<u64> {
             let mut buf = vec![0u64; 128];
-            let acl = buf.as_mut_ptr().cast::<Acl>();
+            let acl = buf.as_mut_ptr().cast::<c_void>();
             unsafe {
                 assert_ne!(InitializeAcl(acl, 1024, 2), 0);
                 for &(allow, mask, sid) in entries {
