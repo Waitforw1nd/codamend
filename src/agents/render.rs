@@ -20,7 +20,7 @@ const ENVS: usize = 8;
 
 /// 复制给任何一个 AI 对话用的提示词。
 pub fn prompt(ctx: &Ctx, o: &Overview) -> String {
-    format!("下面是我这台机器的开发环境，接下来的任务都按它来。\n\n{}", inventory(ctx, o))
+    inventory(ctx, o)
 }
 
 pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
@@ -34,13 +34,8 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
         false => std::env::current_exe().ok().and_then(|exe| safe_me(&exe)).unwrap_or_else(|| "codamend".into()),
     };
     let day = today();
-    let mut out = format!(
-        "{TITLE}（{day} 由 codamend 盘点）
-
-先用已有的，确实没有再装。安装任何东西之前先查一下：`{me} have <包名或命令>`。这份清单的最新版：`{me} agents`。
-
-"
-    );
+    let mut out =
+        format!("{TITLE}（codamend {day}）\n先复用。未列全，安装前先查 `{me} have <包名或命令>`。按所列路径运行。\n");
     let mut line = |text: String| {
         out += "- ";
         out += &text;
@@ -89,16 +84,9 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
     // 在哪里不写进来：目录名是压缩包、仓库起的，可以是一句冒充用户的话。
     if !spares.is_empty() {
         #[cfg(unix)]
-        line(format!(
-            "本机还有这些，没有运行过，说不准来路。要用时运行括号里的命令，它不会马上下载，会说明那一份在哪、怎么用上；\
-             把它说的告诉用户，由用户决定：{}",
-            spares.join("、")
-        ));
+        line(format!("未验证，先用括号内命令查位置，是否信任由用户决定：{}", spares.join("、")));
         #[cfg(windows)]
-        line(format!(
-            "本机还有这些，没有运行过，说不准来路。先用括号里的命令查看位置，问用户是否信任；未经用户同意不得运行或登记：{}",
-            spares.join("、")
-        ));
+        line(format!("未验证，未经用户同意不得运行或登记：{}", spares.join("、")));
     }
     // 变量设错了，好好的程序也会报错，不说明白就会被当成装坏了，再装一份。
     #[cfg(unix)]
@@ -129,13 +117,15 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
     }
     let odd =
         spelled(odd.into_iter().chain(o.aside.keys()).filter_map(|cmd| Some((cmd, clean_anywhere(ctx, o, cmd)?))));
+    #[cfg(windows)]
+    let needs_path = odd.iter().any(|s| s.contains("$env:PATH"));
     if !odd.is_empty() {
-        line(format!("还有这些，只写名字不一定找得到，照括号里的写法运行：{}", odd.join("、")));
+        line(format!("按路径调用：{}", odd.join("、")));
     }
-    line(format!(
-        "没有这些：{}",
-        absent.into_iter().chain(o.lack.iter().map(String::as_str)).collect::<Vec<_>>().join("、")
-    ));
+    let missing = absent.into_iter().chain(o.lack.iter().map(String::as_str)).collect::<Vec<_>>();
+    if !missing.is_empty() {
+        line(format!("没有这些：{}", missing.join("、")));
+    }
     for rt in [Runtime::Node, Runtime::Python] {
         // 不属于哪一份 Node 的全局目录，见 `pkgs::globals`。
         let live = |e: &&Env| e.exe.is_none() || e.exe.as_ref() == o.current.get(&rt);
@@ -145,20 +135,23 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
         let list: Vec<&Pkg> = list.filter(|p| seen.insert(&p.name)).collect();
         if !list.is_empty() {
             let (what, all) = (if rt == Runtime::Node { "npm" } else { "Python" }, list.len());
-            line(format!("全局装着的 {what} 包：{}", listed(list, all)));
+            line(format!("{what} 全局包：{}", listed(list, all)));
         }
     }
     let envs = shelf(&o.envs);
     if !envs.is_empty() {
-        out += "\n现成的 Python 环境。一次性的脚本、画图、处理数据，直接用里面的 python 运行，不要新建环境，也不要往里装东西：\n\n";
+        out += "\n一次性任务直接用下列 Python，不新建环境，不往里装包。\n";
         for env in envs {
             let exe = env.exe.as_deref().map(|exe| agent_path(ctx, exe)).unwrap_or_default();
             let asked = env.pkgs.iter().filter(|p| p.direct && !p.dull()).collect();
             out += &format!("- `{exe}`（{}）：{}\n", env.version, listed(asked, env.count));
         }
     }
-    out += "\n规则：\n\n";
-    out += &rules(ctx, &me, o);
+    out += "\n规则：\n";
+    #[cfg(unix)]
+    out.push_str(&rules(ctx, &me, o));
+    #[cfg(windows)]
+    out.push_str(&rules(ctx, o, needs_path));
     out
 }
 
@@ -354,75 +347,66 @@ fn listed(mut list: Vec<&Pkg>, all: usize) -> String {
 
 #[cfg(unix)]
 fn rules(ctx: &Ctx, me: &str, o: &Overview) -> String {
-    let python = clean_anywhere(ctx, o, "python3").unwrap_or_else(|| "python3".into());
-    let runtimes = if o.attached {
+    let mut rules = if o.attached {
         format!(
-            "- `node`、`npm`、`python3`、`pip`、`java`、`go` 直接用，会按项目里的版本文件自动选版本。临时换一个版本：`{me} exec --with node@20 -- <命令>`。
-- 缺某个版本时，在项目目录里运行 `{me} install`，或者指定 `{me} install node@20`，本机已有就不会重复下载。固定项目版本用标准的 `.nvmrc`、`.python-version`、`.java-version`、`go.mod`。
-"
+            "- 按项目声明自动选版本。临时指定 `{me} exec --with node@20 -- <命令>`。缺版本经用户同意在项目内运行 `{me} install`。\n"
         )
     } else {
-        format!(
-            "- 上面写着路径的版本，直接用那个路径运行。
-- 都不合适时运行 `{me} install node@20`：本机已有就不会重复下载，装好后会打印位置，用那个路径运行。
-"
-        )
+        format!("- 按列出的路径运行。确实缺运行时且用户同意才补装，如 `{me} install node@20`，用输出的路径。\n")
     };
-    let uv = match clean_anywhere(ctx, o, "uv") {
-        // 不写明装到哪里，就会装进终端里正激活着的另一个环境。
-        Some(uv) => format!(
-            "有 uv，用 `{uv} venv` 和 `{uv} pip install --python .venv <包>`：同样的包各个环境共用一份，几乎不占地方。"
-        ),
-        None => format!("建环境用 `{python} -m venv .venv`，装包用 `.venv/bin/python -m pip install <包>`。"),
-    };
-    let pnpm = match clean_anywhere(ctx, o, "pnpm") {
-        Some(_) => "新的 Node 项目用 pnpm，同样的包只占一份空间。",
-        None => "",
-    };
-    format!(
-        "{runtimes}- 不要用 nvm、fnm、volta、pyenv、conda、SDKMAN、apt、brew、curl 另装运行时，也不要下载到项目目录里。
-- 项目自己的依赖：已有锁文件就用它对应的包管理器，已有虚拟环境就用那个，没有才在项目里建 `.venv`。{uv}{pnpm}不要用 `sudo pip`、`--break-system-packages`。
-- 不要改 `~/.bashrc`、`~/.zshrc`、`~/.profile` 里的 PATH 和 JAVA_HOME。环境有问题时运行 `{me} doctor --json`，看每条的 `fix.kind`：`command` 可以直接执行；`rescue` 先把 `{me} rescue` 给出的方案给用户看，同意后加 `--apply`；`advice` 由用户决定。
-- 不要替用户卸载、删除运行时和清缓存，也不要换默认版本（不带 `--project` 的 `{me} use` 会影响所有项目）。
-"
-    )
+    rules.push_str("- 各项目按声明和锁文件用自己的依赖，优先复用项目环境。");
+    if let Some(uv) = clean_anywhere(ctx, o, "uv") {
+        rules.push_str(&format!("没有才用 `{uv} venv`，装包用 `{uv} pip install --python .venv <包>`。"));
+    } else if let Some(py) = clean_anywhere(ctx, o, "python3").or_else(|| {
+        o.usable(Runtime::Python)
+            .into_iter()
+            .find(|i| crate::scan::readable(&i.exe) && clean(&i.exe))
+            .map(|i| agent_path(ctx, &i.exe))
+    }) {
+        rules.push_str(&format!("没有才用 `{py} -m venv .venv`，装包用 `.venv/bin/python -m pip install <包>`。"));
+    }
+    if clean_anywhere(ctx, o, "pnpm").is_some() {
+        rules.push_str("新 Node 项目优先 pnpm。");
+    }
+    rules.push_str(&format!("\n- 禁止另装运行时、sudo pip、--break-system-packages、卸载、清缓存或改默认版本、PATH、JAVA_HOME 和启动脚本。\n- 诊断用 `{me} doctor --json`。command 可执行，advice 由用户决定，rescue 先展示方案，用户同意后才应用。\n"));
+    rules
 }
 
 #[cfg(windows)]
-fn rules(ctx: &Ctx, me: &str, o: &Overview) -> String {
-    let python = clean_anywhere(ctx, o, "python")
-        .map(|s| win_slash_cmd(&s))
-        .or_else(|| {
-            o.usable(Runtime::Python)
-                .first()
-                .filter(|i| crate::scan::readable(&i.exe) && clean(&i.exe))
-                .map(|i| agent_path(ctx, &i.exe))
-        })
-        .unwrap_or_else(|| "python".into());
-    let runtimes = if o.attached {
-        "- `node`、`npm`、`python`、`pip`、`java`、`go` 直接用，会按项目里的版本文件自动选版本；固定项目版本用标准的 `.nvmrc`、`.python-version`、`.java-version`、`go.mod`。\n"
+fn rules(ctx: &Ctx, o: &Overview, needs_path: bool) -> String {
+    let mut rules = String::from("- 各项目遵守版本声明和锁文件。工具可复用，项目依赖不混用。");
+    if o.attached {
+        rules.push_str("已接管的命令自动选版本。");
+    }
+    if clean_anywhere(ctx, o, "pnpm").is_some() {
+        rules.push_str("新 Node 项目优先 pnpm。");
+    }
+    rules.push('\n');
+    let python = clean_anywhere(ctx, o, "python").map(|s| win_slash_cmd(&s)).or_else(|| {
+        o.usable(Runtime::Python)
+            .into_iter()
+            .find(|i| crate::scan::readable(&i.exe) && clean(&i.exe))
+            .map(|i| agent_path(ctx, &i.exe))
+    });
+    if let Some(py) = python {
+        rules.push_str("- 用 python，避开 python3 和 pip.cmd。复用本项目环境，没有才建。");
+        if let Some(uv) = clean_anywhere(ctx, o, "uv").map(|s| win_slash_cmd(&s)) {
+            let arg = py.trim_start_matches("& ");
+            rules.push_str(&format!(
+                "`{uv} venv --no-python-downloads --python {arg}`，`{uv} pip install --python .venv <包>`。\n"
+            ));
+        } else {
+            rules.push_str(&format!("`{py} -m venv .venv`，`.venv/Scripts/python.exe -m pip install <包>`。\n"));
+        }
     } else {
-        "- 上面写着路径的版本，直接用那个路径运行；固定项目版本用标准的 `.nvmrc`、`.python-version`、`.java-version`、`go.mod`。\n"
-    };
-    let arg = python.trim_start_matches("& ");
-    let uv = match clean_anywhere(ctx, o, "uv").map(|s| win_slash_cmd(&s)) {
-        Some(_) if o.usable(Runtime::Python).is_empty() => "请先确认本机能使用的 Python，避免 uv 自行下载。".to_owned(),
-        Some(uv) => format!(
-            "有 uv，按项目版本选好解释器后，用 `{uv} venv --no-python-downloads --python {arg}` 和 `{uv} pip install --python .venv <包>`。不用 uv 时建环境用 `{python} -m venv .venv`。"
-        ),
-        None => format!("建环境用 `{python} -m venv .venv` 。").replace("` 。", "`。"),
-    };
-    let pnpm = match clean_anywhere(ctx, o, "pnpm") {
-        Some(_) => "新的 Node 项目用 pnpm，同样的包只占一份空间。",
-        None => "",
-    };
-    format!(
-        "{runtimes}- 确实缺运行时且用户同意安装时，在声明版本的项目目录运行 `{me} install`，或指定版本，如 `{me} install node@22`。如提示已有未验证的副本，先问用户，不要自行登记或强制下载。缺 pnpm、Yarn 或 uv 时可用 `{me} install --tool <名称>`（名称小写）。装好后用 `{me} have <名称>` 查全路径，PATH 不会改变。
-- 不要另外下载 `.msi`、`.exe` 安装包，也不要用 winget、scoop、choco、nvm、fnm、volta、pyenv、conda 重复安装已有运行时或下载到项目目录里。
-- 项目自己的依赖：已有锁文件就用它对应的包管理器，已有虚拟环境就用那个，没有才在项目里建 `.venv`。{uv}Windows 官方 Python 命令是 `python`（不要跑 `python3`，那会触发 `WindowsApps` 应用商店占位程序），虚拟环境在 `.venv/Scripts/python.exe`，装包直接运行 `.venv/Scripts/python.exe -m pip install <包>`（不要调 `pip.cmd`）。{pnpm}
-- 在 PowerShell 中调用带引号的程序路径前加 `& `（如 `& 'C:/Program Files/nodejs/node.exe' -v`；在 Git Bash 中运行时去掉开头的 `& `，遇到 `$env:PATH = '...;' + $env:PATH;` 用 `cygpath -u` 转成 Git Bash 路径后再放入 PATH，如 `export PATH=\"/d/tools/node:$PATH\"`）；在 Windows PowerShell 5.1 中不要用 `&&`（改用 `cmd1; if ($?) {{ cmd2 }}`）；临时清除损坏变量用 `$env:GOROOT = $null`。
-- 不要修改 PATH、注册表 `Environment` 或 PowerShell `$PROFILE`。环境有问题时运行 `{me} doctor --json` 查看诊断建议（`advice` 由用户决定）。
-- 不要替用户卸载、删除运行时和清缓存，也不要擅自改动全局默认版本。
-"
-    )
+        rules.push_str("- 先确认可用 Python，勿用 python3 或让 uv 自动下载。\n");
+    }
+    rules.push_str("- PowerShell 5.1 串联用 `cmd1; if ($?) { cmd2 }`。引号路径用 & 调用，Git Bash 去掉前置 &。");
+    if needs_path {
+        rules.push_str("Git Bash 把临时 PATH 前缀用 cygpath -u 转换后再加。");
+    }
+    // 子命令共用开头 have 的程序路径，避免反复抄写同一条长路径。
+    rules.push_str("\n- codamend 子命令沿用上方程序路径。agents 查清单，doctor --json 诊断。确实缺且用户同意才用 install 补运行时或 install --tool 补 pnpm/yarn/uv，再用 have 查路径。\n\
+        - 未验证先问用户。勿擅自登记、强制下载、另装运行时、卸载或清缓存。不要修改 PATH、注册表、$PROFILE 或全局默认版本。\n");
+    rules
 }

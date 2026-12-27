@@ -482,8 +482,8 @@ fn windows_inventory_uses_forward_slashes_powershell_idioms_and_hides_unverified
     has("- Python：3.12.6（直接用 `python`）\n");
     has("未经用户同意不得运行或登记：Java 17.0.9（`");
     has(" have java@17.0.9`）\n");
-    has(" install node@22`");
-    has(" install --tool <名称>`");
+    has("确实缺且用户同意才用 install 补运行时");
+    has("install --tool 补 pnpm/yarn/uv");
     has("- `& '");
     has("My Work (2026)/数据分析/.venv/Scripts/python.exe'`（3.12.6）");
     has("/plain/big/.venv/Scripts/python.exe`（3.12.6）");
@@ -491,11 +491,12 @@ fn windows_inventory_uses_forward_slashes_powershell_idioms_and_hides_unverified
     has("终端里的 PYTHONHOME 设错了，运行 python 之前先 `$env:PYTHONHOME = $null`");
     has("不要修改 PATH");
     has("venv --no-python-downloads --python python");
-    has("不要另外下载 `.msi`、`.exe` 安装包");
-    has("& 'C:/Program Files/nodejs/node.exe' -v");
+    has("勿擅自登记、强制下载、另装运行时");
+    has("引号路径用 & 调用，Git Bash 去掉前置 &");
     has("cmd1; if ($?) { cmd2 }");
-    has(".venv/Scripts/python.exe -m pip install <包>");
-    has("不要调 `pip.cmd`");
+    has("uv pip install --python .venv <包>");
+    has("避开 python3 和 pip.cmd");
+    has("项目依赖不混用");
 
     for forbidden in [
         "unset ",
@@ -521,7 +522,11 @@ fn windows_inventory_uses_forward_slashes_powershell_idioms_and_hides_unverified
     o.attached = true;
     o.uneven.clear();
     let attached_text = inventory(&ctx, &o);
-    assert!(attached_text.contains("- `node`、`npm`、`python`、`pip`、`java`、`go` 直接用"), "{attached_text}");
+    assert!(attached_text.contains("已接管的命令自动选版本"), "{attached_text}");
+    o.have.retain(|name| name != "uv");
+    let pip_text = inventory(&ctx, &o);
+    assert!(pip_text.contains(".venv/Scripts/python.exe -m pip install <包>"));
+    assert!(!pip_text.contains("uv venv"));
 
     fs::remove_dir_all(sandbox).unwrap();
 }
@@ -569,7 +574,8 @@ fn windows_agents_filters_injected_paths_and_formats_dual_shell_quotes() {
         assert!(!text.contains(leaked), "注入路径片段 {leaked:?} 绝不能漏入 agents 清单：\n{text}");
     }
     assert!(text.contains("`codamend have <包名或命令>`"), "不洁的 me 路径应安全回退为 codamend：\n{text}");
-    assert!(text.contains("`python -m venv .venv`"), "不洁的 python 路径应安全回退为 python：\n{text}");
+    assert!(!text.contains(" -m venv .venv"), "没有确认过的 Python 时不建议运行：\n{text}");
+    assert!(text.contains("先确认可用 Python"));
 
     fs::remove_dir_all(sandbox).unwrap();
 }
@@ -582,6 +588,57 @@ fn refresh_skips_rendering_for_missing_torn_and_edited_blocks() {
     }
     let updated = block("新清单");
     assert_eq!(refresh_text(&original, || &updated), Some(updated.clone()));
+}
+
+#[test]
+fn compact_inventory_keeps_the_lookup_and_does_not_repeat_the_program_path() {
+    let home = sys::temp_dir("run");
+    let ctx = Ctx::at(&home);
+    let exe = ctx.layout.program();
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"").unwrap();
+    let o = Overview::default();
+    let text = inventory(&ctx, &o);
+    assert_eq!(text, prompt(&ctx, &o));
+    assert!(text.contains(" have <包名或命令>"));
+    assert!(text.contains("未列全"));
+    assert!(text.contains("锁文件"));
+    assert!(text.contains("卸载") && text.contains("清缓存"));
+    assert!(text.contains("doctor --json"));
+    assert!(!text.contains("cygpath -u"));
+    #[cfg(windows)]
+    {
+        let path = agent_path(&ctx, &exe);
+        assert_eq!(text.matches(&path).count(), 1);
+        // 粗略的长度门禁只防止固定文案膨胀。分词器实测另见对照实验。
+        assert!(text.len() - path.len() < 1150);
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn compact_inventory_does_not_trade_away_package_or_environment_coverage() {
+    let home = sys::temp_dir("run");
+    let ctx = Ctx::at(&home);
+    let mut o = Overview::default();
+    for n in 0..9 {
+        let names = (0..13).map(|j| format!("lib{n}-pkg{j} 1.{j}.0 {}", 1500 - n * 100 - j)).collect::<Vec<_>>();
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+        o.envs.push(win_venv(&home.join(format!("env{n}")), true, &names));
+    }
+    let body = inventory(&ctx, &o);
+    for n in 0..8 {
+        assert!(body.contains(&format!("env{n}/Scripts/python.exe")));
+        for j in 0..12 {
+            assert!(body.contains(&format!("lib{n}-pkg{j} 1.{j}.0")));
+        }
+        assert!(!body.contains(&format!("lib{n}-pkg12")));
+    }
+    assert!(!body.contains("env8/Scripts"));
+    assert_eq!(body.matches("另有 1 个").count(), 8);
+    assert!(body.contains("安装前先查") && body.contains(" have <包名或命令>"));
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
