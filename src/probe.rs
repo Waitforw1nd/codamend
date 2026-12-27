@@ -547,18 +547,18 @@ pub fn dump_env(file: &Path, last: bool) -> std::io::Result<()> {
             buf.extend_from_slice(v.to_string_lossy().as_bytes());
             buf.push(0);
         }
-        if let Some((exe, args)) = win::safe_parent() {
+        if let Some((exe, args)) = sys::parent() {
             buf.extend_from_slice(format!("{BY}={}\n{}\0", exe.display(), args.join("\n")).as_bytes());
         }
     }
     // 先写的算数：换上来的 shell 退出之后，原来的那个可能又接着读。
     let wrote = fs::File::create_new(file).and_then(|mut file| std::io::Write::write_all(&mut file, &buf));
+    #[cfg(unix)]
     if last {
-        #[cfg(unix)]
         sys::kill_parent();
-        #[cfg(windows)]
-        let _ = std::panic::catch_unwind(sys::kill_parent);
     }
+    #[cfg(windows)]
+    let _ = last;
     wrote
 }
 
@@ -746,13 +746,11 @@ pub fn collect(ctx: &Ctx) -> Probes {
 mod win {
     use std::{
         collections::BTreeMap,
-        ffi::OsStr,
-        fs, io,
-        os::windows::{ffi::OsStrExt, process::CommandExt},
-        panic::{AssertUnwindSafe, catch_unwind},
+        fs,
+        os::windows::process::CommandExt,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
-        ptr::{null, null_mut},
+        process::Command,
+        ptr::null_mut,
         time::{Duration, Instant},
     };
 
@@ -760,28 +758,16 @@ mod win {
     use crate::{
         git, rc,
         state::Ctx,
-        sys::{self, Captured},
+        sys,
         win::{
-            registry::{CMD_AUTORUN_SUBKEY, ENV_TEST_REG_ROOT, RegHive, RegRoot, RegType, RegValue},
+            registry::{self, CMD_AUTORUN_SUBKEY, ENV_TEST_REG_ROOT, RegHive, RegRoot, RegType, RegValue},
             vars::{DEFAULT_PATHEXT, LOADER_PATH_LIMIT, expand_percent, normalize_win_path},
         },
     };
 
     /// 单个 shell 探测超时：并发编译机器负载高时留足余量，又防止配置脚本阻塞等待输入。
-    const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
+    pub(super) const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const HKEY_CURRENT_USER: isize = -0x7FFF_FFFFisize; // 0x80000001
-    const HKEY_LOCAL_MACHINE: isize = -0x7FFF_FFFEisize; // 0x80000002
-    const KEY_READ: u32 = 0x20019;
-    const ERROR_SUCCESS: u32 = 0;
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
-    const ERROR_MORE_DATA: u32 = 234;
-    const ERROR_NO_MORE_ITEMS: u32 = 259;
-
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
     const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;
 
     #[repr(C)]
@@ -816,107 +802,20 @@ mod win {
         data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
     };
 
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectExtendedLimitInformation {
-        basic: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
         fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
-        fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> *mut core::ffi::c_void;
-        fn SetInformationJobObject(
-            job: *mut core::ffi::c_void,
-            class: u32,
-            info: *const core::ffi::c_void,
-            len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: *mut core::ffi::c_void, proc: *mut core::ffi::c_void) -> i32;
-        fn TerminateJobObject(job: *mut core::ffi::c_void, exit_code: u32) -> i32;
-        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-        fn MultiByteToWideChar(
-            code_page: u32,
-            flags: u32,
-            src: *const u8,
-            src_len: i32,
-            dst: *mut u16,
-            dst_len: i32,
-        ) -> i32;
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegOpenKeyExW(hive: isize, subkey: *const u16, options: u32, sam: u32, out: *mut isize) -> u32;
-        fn RegCloseKey(key: isize) -> u32;
-        fn RegQueryInfoKeyW(
-            key: isize,
-            class: *mut u16,
-            class_len: *mut u32,
-            reserved: *mut u32,
-            subkeys: *mut u32,
-            max_subkey_len: *mut u32,
-            max_class_len: *mut u32,
-            values: *mut u32,
-            max_value_name_len: *mut u32,
-            max_value_len: *mut u32,
-            sec_desc: *mut u32,
-            last_write: *mut u64,
-        ) -> u32;
-        fn RegEnumValueW(
-            key: isize,
-            index: u32,
-            value_name: *mut u16,
-            value_name_len: *mut u32,
-            reserved: *mut u32,
-            kind: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> u32;
-        fn RegQueryValueExW(
-            key: isize,
-            value_name: *const u16,
-            reserved: *mut u32,
-            kind: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> u32;
     }
 
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn SHGetKnownFolderPath(rfid: *const Guid, flags: u32, token: isize, out_path: *mut *mut u16) -> i32;
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut core::ffi::c_void,
+            out_path: *mut *mut u16,
+        ) -> i32;
     }
 
     #[link(name = "ole32")]
@@ -1077,7 +976,7 @@ mod win {
     fn known_folder(id: &Guid) -> Option<PathBuf> {
         let mut ptr: *mut u16 = null_mut();
         // SAFETY: `SHGetKnownFolderPath` 成功时分配以 NUL 结尾的 UTF-16 字符串，随后立即由 `CoTaskMemFree` 释放。
-        let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, 0, &mut ptr) };
+        let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, null_mut(), &mut ptr) };
         if hr != 0 || ptr.is_null() {
             if !ptr.is_null() {
                 unsafe { CoTaskMemFree(ptr.cast()) };
@@ -1094,334 +993,6 @@ mod win {
             s
         };
         (!text.is_empty()).then(|| PathBuf::from(text))
-    }
-
-    pub(super) fn safe_parent() -> Option<(PathBuf, Vec<String>)> {
-        catch_unwind(sys::parent).ok().flatten()
-    }
-
-    /// 优先走 `win::registry::read_env_raw`；在独立开发工作树尚未合入 `win/reg` 时平滑回退到本文件只读查询。
-    fn read_env_raw_safe(root: &RegRoot) -> io::Result<(BTreeMap<String, RegValue>, BTreeMap<String, RegValue>)> {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        static STATE: AtomicU8 = AtomicU8::new(0);
-        if STATE.load(Ordering::Relaxed) == 2 {
-            return fallback_read_env_raw(root);
-        }
-        match catch_unwind(AssertUnwindSafe(|| crate::win::registry::read_env_raw(root))) {
-            Ok(res) => {
-                STATE.store(1, Ordering::Relaxed);
-                res
-            }
-            Err(_) => {
-                STATE.store(2, Ordering::Relaxed);
-                fallback_read_env_raw(root)
-            }
-        }
-    }
-
-    fn read_value_safe(root: &RegRoot, hive: RegHive, subkey: &str, name: &str) -> io::Result<Option<RegValue>> {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        static STATE: AtomicU8 = AtomicU8::new(0);
-        if STATE.load(Ordering::Relaxed) == 2 {
-            return fallback_read_value(root, hive, subkey, name);
-        }
-        match catch_unwind(AssertUnwindSafe(|| crate::win::registry::read_value(root, hive, subkey, name))) {
-            Ok(res) => {
-                STATE.store(1, Ordering::Relaxed);
-                res
-            }
-            Err(_) => {
-                STATE.store(2, Ordering::Relaxed);
-                fallback_read_value(root, hive, subkey, name)
-            }
-        }
-    }
-
-    /// 优先走 `sys::capture_within`；在独立开发工作树尚未合入 `win/host` 时平滑回退到带 `CREATE_NO_WINDOW` 的作业对象捕获。
-    /// 直接复用原 `cmd` 以完整保留 `cmd.exe` 所需的 `raw_arg` 原始参数。
-    fn capture_within_safe(cmd: &mut Command, timeout: Duration) -> Result<Captured, String> {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        static STATE: AtomicU8 = AtomicU8::new(0);
-        if STATE.load(Ordering::Relaxed) == 2 {
-            return fallback_capture_within(cmd, timeout);
-        }
-        match catch_unwind(AssertUnwindSafe(|| sys::capture_within(&mut *cmd, timeout))) {
-            Ok(res) => {
-                STATE.store(1, Ordering::Relaxed);
-                res
-            }
-            Err(_) => {
-                STATE.store(2, Ordering::Relaxed);
-                fallback_capture_within(cmd, timeout)
-            }
-        }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain([0]).collect()
-    }
-
-    fn hive_handle(hive: RegHive) -> isize {
-        match hive {
-            RegHive::Hklm => HKEY_LOCAL_MACHINE,
-            RegHive::Hkcu => HKEY_CURRENT_USER,
-        }
-    }
-
-    fn decode_reg_value(kind_raw: u32, bytes: &[u8]) -> RegValue {
-        let kind = RegType::from_raw(kind_raw);
-        if matches!(kind, RegType::Sz | RegType::ExpandSz) {
-            let mut u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
-            while u16s.last() == Some(&0) {
-                u16s.pop();
-            }
-            let odd = !bytes.len().is_multiple_of(2);
-            match String::from_utf16(&u16s) {
-                Ok(text) if !odd => RegValue { kind, text, raw_bytes: None },
-                Ok(text) => RegValue { kind, text, raw_bytes: Some(bytes.to_vec()) },
-                Err(_) => RegValue { kind, text: String::from_utf16_lossy(&u16s), raw_bytes: Some(bytes.to_vec()) },
-            }
-        } else if kind_raw == 4 && bytes.len() == 4 {
-            let n = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            RegValue { kind, text: n.to_string(), raw_bytes: Some(bytes.to_vec()) }
-        } else {
-            RegValue { kind, text: String::new(), raw_bytes: Some(bytes.to_vec()) }
-        }
-    }
-
-    fn fallback_read_values(root: &RegRoot, hive: RegHive, subkey: &str) -> io::Result<BTreeMap<String, RegValue>> {
-        let (real_hive, real_sub) = root.resolve(hive, subkey)?;
-        let wide_sub = to_wide(&real_sub);
-        let mut hkey: isize = 0;
-        // SAFETY: 只读打开注册表项，句柄在下方作用域结束前由 `RegCloseKey` 关闭。
-        let rc = unsafe { RegOpenKeyExW(hive_handle(real_hive), wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc == ERROR_FILE_NOT_FOUND {
-            return Ok(BTreeMap::new());
-        }
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        struct KeyGuard(isize);
-        impl Drop for KeyGuard {
-            fn drop(&mut self) {
-                unsafe { _ = RegCloseKey(self.0) };
-            }
-        }
-        let _guard = KeyGuard(hkey);
-
-        let (mut max_name, mut max_data) = (0u32, 0u32);
-        // SAFETY: 只查询名称与数据的最大长度，其余指针允许为空。
-        let _ = unsafe {
-            RegQueryInfoKeyW(
-                hkey,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut max_name,
-                &mut max_data,
-                null_mut(),
-                null_mut(),
-            )
-        };
-        let mut out = BTreeMap::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_cap = max_name.max(256) + 2;
-            let mut data_cap = max_data.max(1024) + 4;
-            let (name, val) = loop {
-                let mut name_buf = vec![0u16; name_cap as usize];
-                let mut data_buf = vec![0u8; data_cap as usize];
-                let mut name_len = name_cap;
-                let mut data_len = data_cap;
-                let mut kind_raw = 0u32;
-                // SAFETY: 传入有效缓冲区指针与容量；`RegEnumValueW` 不展开 `REG_EXPAND_SZ`。
-                let err = unsafe {
-                    RegEnumValueW(
-                        hkey,
-                        index,
-                        name_buf.as_mut_ptr(),
-                        &mut name_len,
-                        null_mut(),
-                        &mut kind_raw,
-                        data_buf.as_mut_ptr(),
-                        &mut data_len,
-                    )
-                };
-                if err == ERROR_NO_MORE_ITEMS {
-                    return Ok(out);
-                }
-                if err == ERROR_MORE_DATA {
-                    name_cap = name_len.max(name_cap * 2) + 2;
-                    data_cap = data_len.max(data_cap * 2) + 4;
-                    continue;
-                }
-                if err != ERROR_SUCCESS {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                let val = decode_reg_value(kind_raw, &data_buf[..data_len as usize]);
-                break (name, val);
-            };
-            out.insert(name, val);
-            index += 1;
-        }
-    }
-
-    fn fallback_read_value(root: &RegRoot, hive: RegHive, subkey: &str, name: &str) -> io::Result<Option<RegValue>> {
-        let (real_hive, real_sub) = root.resolve(hive, subkey)?;
-        let wide_sub = to_wide(&real_sub);
-        let mut hkey: isize = 0;
-        // SAFETY: 只读打开注册表项。
-        let rc = unsafe { RegOpenKeyExW(hive_handle(real_hive), wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        struct KeyGuard(isize);
-        impl Drop for KeyGuard {
-            fn drop(&mut self) {
-                unsafe { _ = RegCloseKey(self.0) };
-            }
-        }
-        let _guard = KeyGuard(hkey);
-
-        let wide_name = to_wide(name);
-        let mut data_len = 0u32;
-        let mut kind_raw = 0u32;
-        // SAFETY: `RegQueryValueExW` 不展开 `REG_EXPAND_SZ`，保留原始类型。
-        let rc =
-            unsafe { RegQueryValueExW(hkey, wide_name.as_ptr(), null_mut(), &mut kind_raw, null_mut(), &mut data_len) };
-        if rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let mut cap = data_len.max(64);
-        loop {
-            let mut buf = vec![0u8; cap as usize];
-            let mut len = cap;
-            let err = unsafe {
-                RegQueryValueExW(hkey, wide_name.as_ptr(), null_mut(), &mut kind_raw, buf.as_mut_ptr(), &mut len)
-            };
-            if err == ERROR_FILE_NOT_FOUND {
-                return Ok(None);
-            }
-            if err == ERROR_MORE_DATA {
-                cap = len.max(cap * 2) + 4;
-                continue;
-            }
-            if err != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-            return Ok(Some(decode_reg_value(kind_raw, &buf[..len as usize])));
-        }
-    }
-
-    fn fallback_read_env_raw(root: &RegRoot) -> io::Result<(BTreeMap<String, RegValue>, BTreeMap<String, RegValue>)> {
-        let sys_map = fallback_read_values(root, RegHive::Hklm, crate::win::registry::SYSTEM_ENV_SUBKEY)?;
-        let usr_map = fallback_read_values(root, RegHive::Hkcu, crate::win::registry::USER_ENV_SUBKEY)?;
-        Ok((sys_map, usr_map))
-    }
-
-    /// 解码子进程输出：优先 UTF-8，遇到中文 Windows 代码页（如 GBK 936）错误输出时回退按系统 ACP 解码。
-    fn decode_console_bytes(bytes: &[u8]) -> String {
-        if bytes.is_empty() {
-            return String::new();
-        }
-        if let Ok(utf8) = std::str::from_utf8(bytes) {
-            return utf8.to_owned();
-        }
-        // SAFETY: `CP_ACP == 0`，先测所需 UTF-16 长度再转换。
-        unsafe {
-            let needed = MultiByteToWideChar(0, 0, bytes.as_ptr(), bytes.len() as i32, null_mut(), 0);
-            if needed > 0 {
-                let mut wide = vec![0u16; needed as usize];
-                let got = MultiByteToWideChar(0, 0, bytes.as_ptr(), bytes.len() as i32, wide.as_mut_ptr(), needed);
-                if got > 0 {
-                    return String::from_utf16_lossy(&wide[..got as usize]);
-                }
-            }
-        }
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-
-    fn fallback_capture_within(cmd: &mut Command, timeout: Duration) -> Result<Captured, String> {
-        use std::os::windows::io::AsRawHandle;
-
-        struct JobGuard(*mut core::ffi::c_void);
-        impl Drop for JobGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe {
-                        _ = TerminateJobObject(self.0, 1);
-                        _ = CloseHandle(self.0);
-                    }
-                }
-            }
-        }
-
-        let failed = |e: io::Error| format!("无法启动：{e}");
-        let dir = sys::temp_dir("run");
-        let result = (|| {
-            let (out_path, err_path) = (dir.join("out"), dir.join("err"));
-            let out_file = fs::File::create(&out_path).map_err(failed)?;
-            let err_file = fs::File::create(&err_path).map_err(failed)?;
-            cmd.stdin(Stdio::null()).stdout(out_file).stderr(err_file).creation_flags(CREATE_NO_WINDOW);
-
-            // SAFETY: 创建匿名作业对象并开启关闭即终止子进程树标志。
-            let job = unsafe { CreateJobObjectW(null(), null()) };
-            let job_guard = JobGuard(job);
-            if !job.is_null() {
-                let mut info = JobObjectExtendedLimitInformation::default();
-                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-                unsafe {
-                    _ = SetInformationJobObject(
-                        job,
-                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                        (&raw const info).cast(),
-                        core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                    );
-                }
-            }
-
-            let start = Instant::now();
-            let mut child = cmd.spawn().map_err(failed)?;
-            if !job.is_null() {
-                unsafe {
-                    _ = AssignProcessToJobObject(job, child.as_raw_handle().cast());
-                }
-            }
-            loop {
-                match child.try_wait().map_err(failed)? {
-                    Some(status) => {
-                        let elapsed = start.elapsed();
-                        // 正常退出后再显式关作业对象，避免终止仍在写缓冲的瞬间。
-                        if !job_guard.0.is_null() {
-                            unsafe { _ = CloseHandle(job_guard.0) };
-                        }
-                        core::mem::forget(job_guard);
-                        let stdout = fs::read(&out_path).map(|b| decode_console_bytes(&b)).unwrap_or_default();
-                        let stderr = fs::read(&err_path).map(|b| decode_console_bytes(&b)).unwrap_or_default();
-                        return Ok(Captured { ok: status.success(), stdout, stderr, elapsed });
-                    }
-                    None if sys::stopped() || start.elapsed() > timeout => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("等了 {} 秒没有响应", start.elapsed().as_secs()));
-                    }
-                    None => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
-        })();
-        let _ = fs::remove_dir_all(dir);
-        result
     }
 
     /// Windows PowerShell 5.1 固定位于系统目录，绝不从当前工作目录查找。
@@ -1468,7 +1039,7 @@ mod win {
         let env = match base {
             Some(b) => b,
             None => {
-                owned = synthesize_from_env_root(None).0;
+                owned = base_from_env(None);
                 &owned
             }
         };
@@ -1540,7 +1111,7 @@ mod win {
         let env = match base {
             Some(b) => b,
             None => {
-                owned = synthesize_from_env_root(None).0;
+                owned = base_from_env(None);
                 &owned
             }
         };
@@ -1565,7 +1136,7 @@ mod win {
     }
 
     pub(super) fn shells(ctx: &Ctx) -> Vec<(ShellKind, PathBuf)> {
-        let (base, _, _) = synthesize_from_env_root(Some(&ctx.home));
+        let base = base_from_env(Some(&ctx.home));
         let mut out = Vec::new();
         if let Some(ps5) = find_powershell_5() {
             out.push((ShellKind::PowerShell, ps5));
@@ -1595,8 +1166,9 @@ mod win {
         system_raw: &BTreeMap<String, RegValue>,
         user_raw: &BTreeMap<String, RegValue>,
         home_override: Option<&Path>,
-        redirected: bool,
+        root: &RegRoot,
     ) -> Vars {
+        let redirected = root.is_redirected();
         let win_dir = windows_dir();
         let sys_root = win_dir.display().to_string();
         let sys_drive = sys_root.get(..2).filter(|d| d.ends_with(':')).unwrap_or("C:").to_owned();
@@ -1691,15 +1263,18 @@ mod win {
             insert_ci(&mut user_table, "HOMEDRIVE", drive.to_owned());
             insert_ci(&mut user_table, "HOMEPATH", profile_str[2..].to_owned());
         }
-        if let Some(user_name) = profile_dir.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
-            insert_ci(&mut user_table, "USERNAME", user_name.to_owned());
-        }
-        for id_key in ["COMPUTERNAME", "USERDOMAIN"] {
+        // 登录账户名与家目录名未必一致（例如 `Administrator.DESKTOP-X`），直接读会话身份变量。
+        for id_key in ["USERNAME", "COMPUTERNAME", "USERDOMAIN"] {
             if let Ok(val) = std::env::var(id_key)
                 && !val.is_empty()
             {
                 insert_ci(&mut user_table, id_key, val);
             }
+        }
+        if get_ci(&user_table, "USERNAME").is_none()
+            && let Some(user_name) = profile_dir.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
+        {
+            insert_ci(&mut user_table, "USERNAME", user_name.to_owned());
         }
 
         let has_pathext = system_raw.keys().any(|k| k.eq_ignore_ascii_case("PATHEXT"))
@@ -1760,40 +1335,39 @@ mod win {
                 insert_ci(&mut user_table, tmp_key, fallback_tmp.clone());
             }
         }
-        for pass_key in ["CODAMEND_HOME", ENV_TEST_REG_ROOT] {
-            if let Ok(val) = std::env::var(pass_key)
-                && !val.is_empty()
-            {
-                insert_ci(&mut user_table, pass_key, val);
-            }
+        if let Ok(val) = std::env::var("CODAMEND_HOME")
+            && !val.is_empty()
+        {
+            insert_ci(&mut user_table, "CODAMEND_HOME", val);
+        }
+        if let RegRoot::Redirected(prefix) = root {
+            insert_ci(&mut user_table, ENV_TEST_REG_ROOT, format!(r"HKCU\{prefix}"));
         }
 
         user_table
     }
 
-    fn synthesize_from_env_root(home_override: Option<&Path>) -> (Vars, RegRoot, Duration) {
+    fn synthesize(root: &RegRoot, home_override: Option<&Path>) -> (Vars, Duration) {
         let began = Instant::now();
-        let (root, ok_root) = match RegRoot::from_env() {
-            Ok(r) => (r, true),
-            Err(_) => (RegRoot::Redirected(r"Software\codamend-test\invalid".into()), false),
-        };
-        if !ok_root {
-            let mut fallback = Vars::new();
-            insert_ci(&mut fallback, "PATH", sys::BASE_PATH.to_owned());
-            return (fallback, root, began.elapsed());
-        }
-        match read_env_raw_safe(&root) {
-            Ok((sys_raw, usr_raw)) => {
-                let env = synthesize_env(&sys_raw, &usr_raw, home_override, root.is_redirected());
-                (env, root, began.elapsed())
-            }
+        let env = match registry::read_env_raw(root) {
+            Ok((sys_raw, usr_raw)) => synthesize_env(&sys_raw, &usr_raw, home_override, root),
             Err(_) => {
-                let mut fallback =
-                    synthesize_env(&BTreeMap::new(), &BTreeMap::new(), home_override, root.is_redirected());
+                let mut fallback = synthesize_env(&BTreeMap::new(), &BTreeMap::new(), home_override, root);
                 insert_ci(&mut fallback, "PATH", sys::BASE_PATH.to_owned());
-                (fallback, root, began.elapsed())
+                fallback
             }
-        }
+        };
+        (env, began.elapsed())
+    }
+
+    fn fallback_env() -> Vars {
+        let mut env = Vars::new();
+        insert_ci(&mut env, "PATH", sys::BASE_PATH.to_owned());
+        env
+    }
+
+    fn base_from_env(home_override: Option<&Path>) -> Vars {
+        RegRoot::from_env().map_or_else(|_| fallback_env(), |root| synthesize(&root, home_override).0)
     }
 
     pub(super) fn split_path(env: &Vars) -> Vec<PathBuf> {
@@ -1925,7 +1499,7 @@ mod win {
         );
         cmd.arg("-Command").arg(script).env_clear().envs(base).current_dir(sys::start_dir(base));
 
-        let out = capture_within_safe(&mut cmd, SHELL_TIMEOUT).ok();
+        let out = sys::capture_within(&mut cmd, SHELL_TIMEOUT).ok();
         let env = fs::read(&env_file).ok().map(|b| normalize_vars(parse_env(&b)));
         let types = fs::read_to_string(&type_file).unwrap_or_default();
         let _ = fs::remove_dir_all(dir);
@@ -1952,7 +1526,7 @@ mod win {
             // 测试换根模式下跳过宿主机真实注册表的 AutoRun，改为执行隔离测试注册表根下的 AutoRun。
             let mut chain = String::new();
             for hive in [RegHive::Hklm, RegHive::Hkcu] {
-                if let Ok(Some(val)) = read_value_safe(root, hive, CMD_AUTORUN_SUBKEY, "AutoRun") {
+                if let Ok(Some(val)) = registry::read_value(root, hive, CMD_AUTORUN_SUBKEY, "AutoRun") {
                     let trimmed = val.text.trim();
                     if !trimmed.is_empty() {
                         let expanded = if val.kind.expands_vars() {
@@ -1975,7 +1549,7 @@ mod win {
         }
         cmd.env_clear().envs(base).current_dir(sys::start_dir(base));
 
-        let out = capture_within_safe(&mut cmd, SHELL_TIMEOUT).ok();
+        let out = sys::capture_within(&mut cmd, SHELL_TIMEOUT).ok();
         let env = fs::read(&env_file).ok().filter(|b| !b.is_empty()).map(|b| parse_utf16_set_output(&b));
         let _ = fs::remove_dir_all(dir);
         let (env, out) = (env?, out?);
@@ -2025,7 +1599,7 @@ mod win {
             .envs(&bash_base)
             .current_dir(sys::start_dir(&bash_base));
 
-        let out = capture_within_safe(&mut cmd, SHELL_TIMEOUT).ok();
+        let out = sys::capture_within(&mut cmd, SHELL_TIMEOUT).ok();
         let env = fs::read(&env_file).ok().filter(|b| !b.is_empty()).map(|b| parse_utf16_set_output(&b));
         let types = fs::read_to_string(&type_file).unwrap_or_default();
         let _ = fs::remove_dir_all(dir);
@@ -2164,7 +1738,27 @@ mod win {
     }
 
     pub(super) fn collect(ctx: &Ctx) -> Probes {
-        let (base, root, reg_elapsed) = synthesize_from_env_root(Some(&ctx.home));
+        match RegRoot::from_env() {
+            Ok(root) => collect_with(ctx, &root),
+            Err(_) => {
+                let env = fallback_env();
+                let baseline = Probe {
+                    scene: Scene::Agent,
+                    shell: ShellKind::PowerShell,
+                    via: None,
+                    path: split_path(&env),
+                    env,
+                    shadows: Vec::new(),
+                    errors: Vec::new(),
+                    elapsed: Duration::ZERO,
+                };
+                Probes { ok: vec![baseline], blind: Vec::new() }
+            }
+        }
+    }
+
+    pub(super) fn collect_with(ctx: &Ctx, root: &RegRoot) -> Probes {
+        let (base, reg_elapsed) = synthesize(root, Some(&ctx.home));
         let redirected = root.is_redirected();
         let baseline = Probe {
             scene: Scene::Agent,
@@ -2191,14 +1785,13 @@ mod win {
 
         let (ps5, pwsh, cmd, git_bash) = std::thread::scope(|scope| {
             let base_ref = &base;
-            let root_ref = &root;
             let j_ps5 = ps5_exe.as_deref().map(|exe| {
                 scope.spawn(move || probe_powershell(ShellKind::PowerShell, exe, base_ref, ctx, redirected))
             });
             let j_pwsh = pwsh_exe
                 .as_deref()
                 .map(|exe| scope.spawn(move || probe_powershell(ShellKind::Pwsh, exe, base_ref, ctx, redirected)));
-            let j_cmd = cmd_exe.as_deref().map(|exe| scope.spawn(move || probe_cmd(exe, base_ref, root_ref)));
+            let j_cmd = cmd_exe.as_deref().map(|exe| scope.spawn(move || probe_cmd(exe, base_ref, root)));
             let j_bash = git_bash_exe
                 .as_deref()
                 .zip(cmd_exe.as_deref())
@@ -2275,59 +1868,61 @@ mod tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::{
-        ffi::{OsStr, OsString},
+        ffi::OsStr,
         os::windows::ffi::OsStrExt,
+        process::Command,
         ptr::null_mut,
-        sync::{
-            Mutex,
-            atomic::{AtomicU32, Ordering},
-        },
+        sync::atomic::{AtomicU32, Ordering},
         time::Instant,
     };
 
     use super::*;
     use crate::win::{
-        registry::{CMD_AUTORUN_SUBKEY, ENV_TEST_REG_ROOT, RegHive, RegType, SYSTEM_ENV_SUBKEY, USER_ENV_SUBKEY},
+        registry::{
+            CMD_AUTORUN_SUBKEY, ENV_TEST_REG_ROOT, RegHive, RegRoot, RegType, RegValue, SYSTEM_ENV_SUBKEY,
+            TEST_PREFIX_GUARD, USER_ENV_SUBKEY,
+        },
         vars::normalize_win_path,
     };
 
-    /// 串行化修改进程环境变量（`CODAMEND_TEST_REG_ROOT` 与脏变量注入）的用例，防止并行线程互相干扰。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
     static REG_SEQ: AtomicU32 = AtomicU32::new(0);
 
     const HKEY_CURRENT_USER: isize = -0x7FFF_FFFFisize;
     const KEY_ALL_ACCESS: u32 = 0xF003F;
+    const SUBPROC_DIRTY_BASE: &str = "CODAMEND_PROBE_TEST_DIRTY_HOME";
+    const SUBPROC_REAL_HOST: &str = "CODAMEND_PROBE_TEST_REAL_HOST";
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegCreateKeyExW(
-            hive: isize,
-            subkey: *const u16,
+            hkey: isize,
+            sub_key: *const u16,
             reserved: u32,
-            class: *const u16,
-            options: u32,
-            sam: u32,
-            sec: *const u8,
-            out: *mut isize,
-            disp: *mut u32,
-        ) -> u32;
+            lp_class: *mut u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const u8,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
         fn RegSetValueExW(
-            key: isize,
-            name: *const u16,
+            hkey: isize,
+            lp_value_name: *const u16,
             reserved: u32,
-            kind: u32,
-            data: *const u8,
-            data_len: u32,
-        ) -> u32;
-        fn RegCloseKey(key: isize) -> u32;
-        fn RegDeleteTreeW(hive: isize, subkey: *const u16) -> u32;
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+        fn RegDeleteTreeW(hkey: isize, lp_sub_key: *const u16) -> i32;
+        fn RegDeleteKeyW(hkey: isize, lp_sub_key: *const u16) -> i32;
     }
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain([0]).collect()
     }
 
-    /// 仅在 `HKCU\Software\codamend-test\probe-...` 下建测试注册表子树，退出或 panic 时自动删净。
+    /// 仅在 `HKCU\Software\codamend-test\probe-...` 下建测试注册表子树，退出或 panic 时删净子树及空父键。
     struct TestRegSandbox {
         prefix: String,
     }
@@ -2341,6 +1936,10 @@ mod tests {
 
         fn root_arg(&self) -> String {
             format!(r"HKCU\{}", self.prefix)
+        }
+
+        fn root(&self) -> RegRoot {
+            RegRoot::redirected(self.root_arg()).expect("构造测试注册表根")
         }
 
         fn set(&self, hive: RegHive, subkey: &str, name: &str, kind: RegType, text: &str) {
@@ -2376,89 +1975,16 @@ mod tests {
         fn drop(&mut self) {
             assert!(self.prefix.to_ascii_lowercase().starts_with(r"software\codamend-test\"));
             let wide_sub = wide(&self.prefix);
-            unsafe { _ = RegDeleteTreeW(HKEY_CURRENT_USER, wide_sub.as_ptr()) };
-        }
-    }
-
-    struct EnvRestore {
-        saved: Vec<(String, Option<OsString>)>,
-    }
-
-    impl EnvRestore {
-        fn new() -> Self {
-            Self { saved: Vec::new() }
-        }
-
-        fn set(&mut self, key: &str, val: impl AsRef<OsStr>) {
-            if !self.saved.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                self.saved.push((key.to_owned(), std::env::var_os(key)));
-            }
-            // SAFETY: 已由 `ENV_LOCK` 互斥串行，无并发读写。
-            unsafe { std::env::set_var(key, val) };
-        }
-
-        fn remove(&mut self, key: &str) {
-            if !self.saved.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                self.saved.push((key.to_owned(), std::env::var_os(key)));
-            }
-            // SAFETY: 已由 `ENV_LOCK` 互斥串行，无并发读写。
-            unsafe { std::env::remove_var(key) };
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (k, old) in self.saved.drain(..).rev() {
-                // SAFETY: 已由 `ENV_LOCK` 互斥串行。
-                unsafe {
-                    match old {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
+            let wide_parent = wide(TEST_PREFIX_GUARD);
+            unsafe {
+                _ = RegDeleteTreeW(HKEY_CURRENT_USER, wide_sub.as_ptr());
+                // `RegDeleteKeyW` 仅在父键下已无任何子项时成功删除，不会误删并行测试的子项。
+                _ = RegDeleteKeyW(HKEY_CURRENT_USER, wide_parent.as_ptr());
             }
         }
     }
 
-    #[test]
-    fn synthesizes_clean_registry_baseline_ignoring_dirty_parent_env() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let reg = TestRegSandbox::new("clean-base");
-        let temp_home = sys::temp_dir("probe");
-        let ctx = Ctx::at(&temp_home);
-
-        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "JAVA_HOME", RegType::Sz, r"C:\SysJdk17");
-        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "SYS_SDK", RegType::Sz, r"C:\SysSdk");
-        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "PATHEXT", RegType::Sz, ".COM;.EXE;.BAT;.CMD");
-        // HKLM 中 %SystemRoot% 和 %SYS_SDK% 应展开，而 %USERPROFILE% 与 %ProgramFiles% 按 CreateEnvironmentBlock 规则保留原字面量。
-        reg.set(
-            RegHive::Hklm,
-            SYSTEM_ENV_SUBKEY,
-            "Path",
-            RegType::ExpandSz,
-            r"%SystemRoot%\system32;%SYS_SDK%\bin;%USERPROFILE%\hklm-unexpanded;%ProgramFiles%\hklm-pf",
-        );
-
-        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "JAVA_HOME", RegType::Sz, r"C:\UserJdk21");
-        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "PATHEXT", RegType::Sz, ".PY;.EXE");
-        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "MY_TOOLS", RegType::Sz, r"D:\MyTools");
-        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "Path", RegType::ExpandSz, r"%USERPROFILE%\.local\bin;%MY_TOOLS%\bin");
-
-        let mut env_guard = EnvRestore::new();
-        env_guard.set(ENV_TEST_REG_ROOT, reg.root_arg());
-        // 往当前父进程塞入伪造的 .venv、conda、fnm 与脏 JAVA_HOME/GOROOT/PYTHONHOME。
-        env_guard.set("PATH", r"C:\DirtyVenv\Scripts;C:\DirtyConda\Library\bin;C:\Windows\system32");
-        env_guard.set("VIRTUAL_ENV", r"C:\DirtyVenv");
-        env_guard.set("CONDA_PREFIX", r"C:\DirtyConda");
-        env_guard.set("CONDA_DEFAULT_ENV", "dirty-conda");
-        env_guard.set("FNM_MULTISHELL_PATH", r"C:\DirtyFnm");
-        env_guard.set("JAVA_HOME", r"C:\DirtyJdk8");
-        env_guard.set("GOROOT", r"C:\DirtyGo");
-        env_guard.set("PYTHONHOME", r"C:\DirtyPyHome");
-
-        let probes = collect(&ctx);
-        let _ = fs::remove_dir_all(&temp_home);
-
+    fn verify_clean_baseline_assertions(probes: &Probes, home: &Path) {
         assert!(!probes.ok.is_empty(), "探测结果不能为空");
         let baseline = probes
             .ok
@@ -2496,31 +2022,94 @@ mod tests {
         );
         assert!(base_path.contains(r"%ProgramFiles%\hklm-pf"), "HKLM 中的 %ProgramFiles% 不应被提前展开: {base_path}");
         assert!(
-            base_path.ends_with(&format!(r"{}\.local\bin;D:\MyTools\bin", ctx.home.display())),
+            base_path.ends_with(&format!(r"{}\.local\bin;D:\MyTools\bin", home.display())),
             "HKCU PATH 应拼接在系统 PATH 之后并展开用户变量: {base_path}"
         );
     }
 
     #[test]
+    fn synthesizes_clean_registry_baseline_ignoring_dirty_parent_env() {
+        // 子进程分支：由下方父测试注入满是 .venv/conda/脏 JAVA_HOME 的环境和 CODAMEND_TEST_REG_ROOT 启动，
+        // 既实测了对外入口 `probe::collect(&ctx)` 读取 `CODAMEND_TEST_REG_ROOT`，又绝不改父测试运行器的进程环境变量。
+        if let Some(child_home) = std::env::var_os(SUBPROC_DIRTY_BASE) {
+            assert_eq!(std::env::var("VIRTUAL_ENV").as_deref(), Ok(r"C:\DirtyVenv"));
+            assert_eq!(std::env::var("JAVA_HOME").as_deref(), Ok(r"C:\DirtyJdk8"));
+            let home = PathBuf::from(child_home);
+            let ctx = Ctx::at(&home);
+            let probes = collect(&ctx);
+            verify_clean_baseline_assertions(&probes, &ctx.home);
+            return;
+        }
+
+        let reg = TestRegSandbox::new("clean-base");
+        let temp_home = sys::temp_dir("probe");
+        let ctx = Ctx::at(&temp_home);
+
+        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "JAVA_HOME", RegType::Sz, r"C:\SysJdk17");
+        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "SYS_SDK", RegType::Sz, r"C:\SysSdk");
+        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "PATHEXT", RegType::Sz, ".COM;.EXE;.BAT;.CMD");
+        // HKLM 中 %SystemRoot% 和 %SYS_SDK% 应展开，而 %USERPROFILE% 与 %ProgramFiles% 按 CreateEnvironmentBlock 规则保留原字面量。
+        reg.set(
+            RegHive::Hklm,
+            SYSTEM_ENV_SUBKEY,
+            "Path",
+            RegType::ExpandSz,
+            r"%SystemRoot%\system32;%SYS_SDK%\bin;%USERPROFILE%\hklm-unexpanded;%ProgramFiles%\hklm-pf",
+        );
+
+        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "JAVA_HOME", RegType::Sz, r"C:\UserJdk21");
+        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "PATHEXT", RegType::Sz, ".PY;.EXE");
+        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "MY_TOOLS", RegType::Sz, r"D:\MyTools");
+        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "Path", RegType::ExpandSz, r"%USERPROFILE%\.local\bin;%MY_TOOLS%\bin");
+
+        // 1. 显式传入 `RegRoot` 直接验证，零修改当前进程环境变量。
+        let direct = win::collect_with(&ctx, &reg.root());
+        verify_clean_baseline_assertions(&direct, &ctx.home);
+
+        // 2. 启动带脏父进程环境与 `CODAMEND_TEST_REG_ROOT` 的独立子进程运行本用例，验证 `collect(&ctx)` 完全不受污染。
+        let out = Command::new(std::env::current_exe().expect("测试可执行文件"))
+            .args([
+                "--exact",
+                "probe::tests::synthesizes_clean_registry_baseline_ignoring_dirty_parent_env",
+                "--nocapture",
+            ])
+            .env(SUBPROC_DIRTY_BASE, &temp_home)
+            .env(ENV_TEST_REG_ROOT, reg.root_arg())
+            .env("PATH", r"C:\DirtyVenv\Scripts;C:\DirtyConda\Library\bin;C:\Windows\system32")
+            .env("VIRTUAL_ENV", r"C:\DirtyVenv")
+            .env("CONDA_PREFIX", r"C:\DirtyConda")
+            .env("CONDA_DEFAULT_ENV", "dirty-conda")
+            .env("FNM_MULTISHELL_PATH", r"C:\DirtyFnm")
+            .env("JAVA_HOME", r"C:\DirtyJdk8")
+            .env("GOROOT", r"C:\DirtyGo")
+            .env("PYTHONHOME", r"C:\DirtyPyHome")
+            .output()
+            .expect("启动脏环境验证子进程");
+
+        let _ = fs::remove_dir_all(&temp_home);
+        assert!(
+            out.status.success(),
+            "脏父进程环境隔离验证失败:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
     fn reg_sz_path_preserves_unexpanded_percent_literals() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let reg = TestRegSandbox::new("reg-sz");
         let temp_home = sys::temp_dir("probe");
         let ctx = Ctx::at(&temp_home);
 
-        reg.set(RegHive::Hklm, SYSTEM_ENV_SUBKEY, "Path", RegType::Sz, r"%SystemRoot%\system32");
-        reg.set(RegHive::Hkcu, USER_ENV_SUBKEY, "Path", RegType::Sz, r"%USERPROFILE%\bin");
-
-        let sys_raw = BTreeMap::from([("Path".into(), crate::win::registry::RegValue::sz(r"%SystemRoot%\system32"))]);
-        let usr_raw = BTreeMap::from([("Path".into(), crate::win::registry::RegValue::sz(r"%USERPROFILE%\bin"))]);
-        let env = win::synthesize_env(&sys_raw, &usr_raw, Some(&ctx.home), true);
+        let sys_raw = BTreeMap::from([("Path".into(), RegValue::sz(r"%SystemRoot%\system32"))]);
+        let usr_raw = BTreeMap::from([("Path".into(), RegValue::sz(r"%USERPROFILE%\bin"))]);
+        let env = win::synthesize_env(&sys_raw, &usr_raw, Some(&ctx.home), &reg.root());
         let _ = fs::remove_dir_all(&temp_home);
         assert_eq!(env.get("PATH").map(String::as_str), Some(r"%SystemRoot%\system32;%USERPROFILE%\bin"));
     }
 
     #[test]
     fn captures_cmd_autorun_git_bash_and_powershell_profile_differences() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let reg = TestRegSandbox::new("divergent");
         let temp_home = sys::temp_dir("probe");
         let ctx = Ctx::at(&temp_home);
@@ -2574,10 +2163,7 @@ mod tests {
             &format!("call \"{}\" & call \"C:\\codamend_missing_hook_xyz.bat\"", hook_bat.display()),
         );
 
-        let mut env_guard = EnvRestore::new();
-        env_guard.set(ENV_TEST_REG_ROOT, reg.root_arg());
-
-        let probes = collect(&ctx);
+        let probes = win::collect_with(&ctx, &reg.root());
 
         let baseline = probes
             .ok
@@ -2696,20 +2282,37 @@ mod tests {
 
     #[test]
     fn probes_real_host_readonly_quickly_without_inheriting_dirty_env() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut env_guard = EnvRestore::new();
-        env_guard.remove(ENV_TEST_REG_ROOT);
-        env_guard.set("VIRTUAL_ENV", r"C:\CodamendFakeDirtyVenv_99999");
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        env_guard.set("PATH", format!(r"C:\CodamendFakeDirtyVenv_99999\Scripts;{orig_path}"));
+        if std::env::var_os(SUBPROC_REAL_HOST).is_none() {
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            let out = Command::new(std::env::current_exe().expect("测试可执行文件"))
+                .args([
+                    "--exact",
+                    "probe::tests::probes_real_host_readonly_quickly_without_inheriting_dirty_env",
+                    "--nocapture",
+                ])
+                .env_remove(ENV_TEST_REG_ROOT)
+                .env(SUBPROC_REAL_HOST, "1")
+                .env("VIRTUAL_ENV", r"C:\CodamendFakeDirtyVenv_99999")
+                .env("PATH", format!(r"C:\CodamendFakeDirtyVenv_99999\Scripts;{orig_path}"))
+                .output()
+                .expect("启动真机只读探测子进程");
+            assert!(
+                out.status.success(),
+                "真机只读探测子进程失败:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
 
         let home = sys::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"));
         let ctx = Ctx::at(&home);
         let began = Instant::now();
-        let probes = collect(&ctx);
+        let probes = win::collect_with(&ctx, &RegRoot::Real);
         let elapsed = began.elapsed();
+        let budget = win::SHELL_TIMEOUT + Duration::from_secs(15);
 
-        assert!(elapsed < Duration::from_secs(12), "本机并行只读探测耗时应可控，实际: {elapsed:?}");
+        assert!(elapsed < budget, "本机并行只读探测耗时应可控（上限 {budget:?}），实际: {elapsed:?}");
         assert!(
             probes.ok.iter().any(|p| p.scene == Scene::Agent && p.shell == ShellKind::PowerShell),
             "应包含注册表基准入口"
