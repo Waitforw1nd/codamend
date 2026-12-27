@@ -1624,6 +1624,10 @@ fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
             .flatten();
         let is_store_stub_dir = info.is_some_and(|d| d.exists && d.is_windows_apps);
         let is_oracle_dir = info.is_some_and(|d| d.exists && d.is_oracle_javapath);
+        // 占位程序被前面的真 Python 挡住，正是该有的样子，不算异常。
+        let is_stub_cmd = |cmd: &str| is_store_stub_dir && matches!(cmd, "python" | "python3");
+        let stub_blocked = entry.shadowed.iter().any(|s| is_stub_cmd(&s.command));
+        let shadowed: Vec<_> = entry.shadowed.iter().filter(|s| !is_stub_cmd(&s.command)).collect();
         let commands: Vec<String> = info
             .filter(|d| d.exists)
             .map(|d| {
@@ -1686,11 +1690,14 @@ fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
             }
             EntryStatus::Unreachable => {
                 abnormal = true;
-                badges.push(badge("未连接的网络盘".into(), "warning", "warn"));
-                notes.push("驱动器或网络共享当前未连接，修复时保留不动".to_owned());
+                badges.push(badge("盘符或网络共享未连接".into(), "warning", "warn"));
+                notes.push("驱动器或网络共享当前不可用（未插入的移动盘或断开的网络盘），修复时保留不动".to_owned());
             }
             EntryStatus::Ok => {
-                if is_store_stub_dir {
+                if stub_blocked {
+                    badges.push(badge("含商店占位 python（已被前面的真 Python 挡住）".into(), "", "info"));
+                    notes.push("同目录还有 winget，切勿删除此条目".to_owned());
+                } else if is_store_stub_dir {
                     abnormal = true;
                     badges.push(badge("应用商店占位目录".into(), "warning", "warn"));
                     notes.push("含未安装的 python 占位程序（同目录还有 winget，切勿删除此条目）".to_owned());
@@ -1707,10 +1714,10 @@ fn env_vars_view(input: &crate::win::vars::EnvInput) -> Value {
             badges.push(badge("带包裹引号".into(), "warning", "warn"));
         }
 
-        if !entry.shadowed.is_empty() {
+        if !shadowed.is_empty() {
             abnormal = true;
             let mut grouped: Vec<(Scope, usize, String, bool, bool, Vec<String>)> = Vec::new();
-            for s in &entry.shadowed {
+            for s in &shadowed {
                 if let Some(found) = grouped.iter_mut().find(|(sc, idx, _, apps, ora, _)| {
                     *sc == s.by_scope
                         && *idx == s.by_index
@@ -2647,7 +2654,7 @@ mod tests {
             "与系统第 3 条重复",
             "REG_SZ 导致 %LOCALAPPDATA% 未展开",
             "相对路径",
-            "未连接的网络盘",
+            "盘符或网络共享未连接",
             "JAVA_HOME",
             "GOROOT",
             "PYTHONHOME",
@@ -2689,6 +2696,21 @@ mod tests {
         let s_8192 = ev_8192.to_string();
         assert!(s_8192.contains("python 被应用商店占位程序抢先"), "{s_8192}");
         assert!(s_8192.contains("触发 8192 cmd 归零"), "{s_8192}");
+
+        // 真 Python 排在 WindowsApps 前面是该有的样子：占位目录不算异常，也不说 python 被抢先。
+        let ev_ok = env_vars_view(&EnvInput {
+            system: BTreeMap::from([("Path".into(), RegValue::expand_sz(r"%SystemRoot%\system32"))]),
+            user: BTreeMap::from([(
+                "Path".into(),
+                RegValue::expand_sz(r"%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Microsoft\WindowsApps"),
+            )]),
+            builtin: builtin.clone(),
+            dirs: dirs2.clone(),
+            autoruns: Vec::new(),
+        });
+        let apps = &ev_ok["groups"][1]["entries"][1];
+        assert_eq!(apps["abnormal"], false, "{apps}");
+        assert!(apps.to_string().contains("已被前面的真 Python 挡住"), "{apps}");
 
         let ev_32600 = env_vars_view(&EnvInput {
             system: BTreeMap::from([("Path".into(), RegValue::expand_sz(pad_32700))]),
