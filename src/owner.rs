@@ -178,6 +178,7 @@ const WIN_MANAGERS: &[(&str, &str, &str)] = &[
     ),
     ("/python/pythoncore-", "Python 安装管理器", "py uninstall --yes {py_tag}"),
     ("/volta/tools/image/node/", "Volta", ""),
+    ("/hostedtoolcache/windows/", "CI 工具缓存", ""),
 ];
 
 /// Windows 环境变量可指定的管理器根目录：(名称, 变量名, 相对家目录默认位置)。
@@ -192,6 +193,8 @@ const WIN_HOMES: &[(&str, &str, &str)] = &[
     ("choco", "ChocolateyInstall", ""),
     ("conda", "CONDA", ""),
     ("conda", "CONDA_ROOT", ""),
+    ("ci-toolcache", "RUNNER_TOOL_CACHE", ""),
+    ("ci-toolcache", "AGENT_TOOLSDIRECTORY", ""),
 ];
 
 /// Windows 上各管理器惯用的根目录，相对用户目录 `%UserProfile%`。
@@ -462,6 +465,9 @@ pub fn designated(env: Env) -> Vec<PathBuf> {
         // `UV_PYTHON_INSTALL_DIR` 可能被设成不带 `uv\python` 层级的自定义目录（如 `D:\pythons`），本身也记入。
         if var == "UV_PYTHON_INSTALL_DIR" {
             push(sys::real_path(&dir));
+        }
+        if matches!(var, "RUNNER_TOOL_CACHE" | "AGENT_TOOLSDIRECTORY") && dir.join("windows").is_dir() {
+            push(sys::real_path(&dir.join("windows")));
         }
         if let Some(anc) = dir.ancestors().nth(up) {
             push(sys::real_path(&anc.join(rest)));
@@ -998,6 +1004,28 @@ pub fn listed(grounds: &[PathBuf]) -> Vec<PathBuf> {
                     }
                 }
             }
+            // CI `hostedtoolcache\windows`：`<Tool>\<Ver>\<Arch>` 三层结构
+            if ground
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                .ends_with("/hostedtoolcache/windows")
+            {
+                for tool in fs::read_dir(ground).into_iter().flatten().flatten() {
+                    if !tool.path().is_dir() || tool.file_name().to_str().is_none_or(|n| n.starts_with('.')) {
+                        continue;
+                    }
+                    for ver in fs::read_dir(tool.path()).into_iter().flatten().flatten() {
+                        if !ver.path().is_dir() || ver.file_name().to_str().is_none_or(|n| n.starts_with('.')) {
+                            continue;
+                        }
+                        for arch in fs::read_dir(ver.path()).into_iter().flatten().flatten() {
+                            push_entry_bins(arch.path());
+                        }
+                    }
+                }
+            }
             // `nvm-windows`（根下直接放 `v<ver>`）、`pymanager`（`pythoncore-<tag>`）、自定义 `UV_PYTHON_INSTALL_DIR`（`cpython-*`/`pypy-*`）
             for entry in fs::read_dir(ground).into_iter().flatten().flatten() {
                 let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else { continue };
@@ -1200,8 +1228,11 @@ pub fn stray(root: &Path, home: &Path) -> bool {
         return true;
     }
     let ground = ground(root).or_else(|| ground(&real_root));
+    let is_ci_cache = keeper(root).or_else(|| keeper(&real_root)).is_some_and(|k| k.name == "CI 工具缓存");
     let up = match &ground {
         None => Some(real_root.as_path()),
+        // CI 工具缓存本身绝非 git 仓库，从版本目录起逐级排查，既拦外层仓库也拦缓存内混入的子仓库。
+        Some(_) if is_ci_cache => Some(real_root.as_path()),
         // Homebrew 也可以克隆到家目录里，它装的东西就在自己的仓库里，但不会提交。
         Some(cellar) if cellar.ends_with("Cellar") && brews(cellar) => cellar.parent().and_then(Path::parent),
         // `pyenv-win` 克隆在 `.pyenv` 仓库内，实际管理器根目录在下一层 `.pyenv\pyenv-win`。
@@ -1246,51 +1277,119 @@ fn is_pyenv_win_clone(ground: &Path) -> bool {
 pub fn installed(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        let norm = dir.display().to_string().replace('\\', "/").to_ascii_lowercase();
-        let bytes = norm.as_bytes();
-        let after_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            &norm[2..]
-        } else {
-            return false;
-        };
-        if after_drive == "/inetpub"
-            || after_drive.starts_with("/inetpub/")
-            || after_drive.starts_with("/users/")
-            || after_drive.starts_with("/temp/")
-            || after_drive.starts_with("/tmp/")
-            || after_drive.starts_with("/windows/temp/")
-        {
-            return false;
-        }
-        let with_slash = format!("{}/", after_drive.trim_end_matches('/'));
-        let known_admin_prefix = [
-            "/program files/",
-            "/program files (x86)/",
-            "/programdata/chocolatey/",
-            "/programdata/scoop/",
-            "/programdata/miniconda3/",
-            "/programdata/miniforge3/",
-            "/programdata/anaconda3/",
-            "/hostedtoolcache/windows/",
-            "/miniconda/",
-        ]
-        .iter()
-        .any(|prefix| with_slash.starts_with(prefix))
-            || after_drive.strip_prefix("/python").is_some_and(|rest| {
-                let seg = rest.split('/').next().unwrap_or_default();
-                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())
-            });
-        if !known_admin_prefix {
-            return false;
-        }
-        // 目录真实存在时必须结合 DACL 校验（排除用户在非系统盘自建的可写 `D:\Program Files` 或服务账户可写的目录）。
-        win_dacl_guarded(dir, true)
+        installed_with_env(dir, &|k| sys::env(k).map(PathBuf::from))
     }
     #[cfg(unix)]
     {
         let place = SYSTEM.iter().any(|d| dir.starts_with(d)) && !dir.starts_with("/usr/local/src");
         (place || packaged(dir)) && !(sys::euid() == 0 && dir.ancestors().any(sys::is_of_service))
     }
+}
+
+#[cfg(windows)]
+fn installed_with_env(dir: &Path, env: Env) -> bool {
+    let norm = dir.display().to_string().replace('\\', "/").to_ascii_lowercase();
+    let bytes = norm.as_bytes();
+    let after_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &norm[2..]
+    } else {
+        return false;
+    };
+    if after_drive == "/inetpub" || after_drive.starts_with("/inetpub/") {
+        return false;
+    }
+    // `windows-latest` 等 CI 环境通过 `RUNNER_TOOL_CACHE` / `AGENT_TOOLSDIRECTORY` 指定预装工具缓存目录：
+    // 该目录建在 `C:\` 下会继承 `Authenticated Users:(M)`，以其真实存在且非 `git::tracks` 为准放行。
+    if is_in_ci_toolcache(dir, env) {
+        return true;
+    }
+    if after_drive.starts_with("/users/")
+        || after_drive.starts_with("/temp/")
+        || after_drive.starts_with("/tmp/")
+        || after_drive.starts_with("/windows/temp/")
+    {
+        return false;
+    }
+    let with_slash = format!("{}/", after_drive.trim_end_matches('/'));
+    let known_admin_prefix = [
+        "/program files/",
+        "/program files (x86)/",
+        "/programdata/chocolatey/",
+        "/programdata/scoop/",
+        "/programdata/miniconda3/",
+        "/programdata/miniforge3/",
+        "/programdata/anaconda3/",
+        "/hostedtoolcache/windows/",
+        "/miniconda/",
+    ]
+    .iter()
+    .any(|prefix| with_slash.starts_with(prefix))
+        || after_drive.strip_prefix("/python").is_some_and(|rest| {
+            let seg = rest.split('/').next().unwrap_or_default();
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())
+        });
+    if !known_admin_prefix || git::tracks(dir) {
+        return false;
+    }
+    // 目录真实存在时必须结合 DACL 校验（排除用户在非系统盘自建的可写 `D:\Program Files` 或未设 CI 变量的伪造 `hostedtoolcache`）。
+    win_dacl_guarded(dir, true)
+}
+
+#[cfg(windows)]
+fn resolve_existing_prefix(p: &Path) -> PathBuf {
+    if p.exists() {
+        return sys::real_path(p);
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { return p.to_owned() };
+        tail.push(name.to_owned());
+        let Some(parent) = cur.parent() else { return p.to_owned() };
+        cur = parent;
+    }
+    let mut out = sys::real_path(cur);
+    for seg in tail.into_iter().rev() {
+        out.push(seg);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn path_within_ci(child: &Path, base: &Path) -> bool {
+    let c_norm = child.display().to_string().replace('\\', "/");
+    let b_norm = base.display().to_string().replace('\\', "/");
+    let c_trim = c_norm.trim_end_matches('/');
+    let b_trim = b_norm.trim_end_matches('/');
+    !b_trim.is_empty()
+        && c_trim.len() >= b_trim.len()
+        && c_trim[..b_trim.len()].eq_ignore_ascii_case(b_trim)
+        && (c_trim.len() == b_trim.len() || c_trim.as_bytes()[b_trim.len()] == b'/')
+}
+
+#[cfg(windows)]
+fn is_in_ci_toolcache(dir: &Path, env: Env) -> bool {
+    let real_dir = resolve_existing_prefix(dir);
+    if git::tracks(dir) || git::tracks(&real_dir) {
+        return false;
+    }
+    for var in ["RUNNER_TOOL_CACHE", "AGENT_TOOLSDIRECTORY"] {
+        let Some(tc) = env(var).filter(|p| p.is_absolute() && p.is_dir()) else { continue };
+        let real_tc = sys::real_path(&tc);
+        if real_tc.parent().is_none() || is_win_common_dir(&real_tc) || win_imp::is_of_service(&real_tc) {
+            continue;
+        }
+        if path_within_ci(&real_dir, &real_tc) {
+            let has_vcs = real_dir
+                .ancestors()
+                .take_while(|anc| path_within_ci(anc, &real_tc))
+                .any(|anc| [".git", ".hg", ".svn"].iter().any(|m| anc.join(m).exists()));
+            if !has_vcs {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 校验 Windows 目录及其盘符根之下的各级祖先是否仅允许管理员 / SYSTEM / TrustedInstaller 写入。
@@ -1375,9 +1474,13 @@ impl Place<'_> {
                 && real.parent().is_none_or(|up| project(up, self.home).is_none())
                 && !tracked()
         };
-        // 仓库里建的 conda 环境只有它自己可信，不能连着里面别的目录；提交进 git 索引的伪造目录同样不算。
-        let known = || self.grounds.contains(&real) && (real == real_root || !is_conda(&real)) && !tracked();
-        self.on_path || known() || placed()
+        // 仓库里建的 conda 环境只有它自己可信，不能连着里面别的目录；提交进 git 索引或混入 CI 缓存的仓库目录同样不算。
+        let no_inner_repo =
+            !real.display().to_string().replace('\\', "/").to_ascii_lowercase().ends_with("/hostedtoolcache/windows")
+                || project(&real_root, self.home).is_none();
+        let known =
+            || self.grounds.contains(&real) && (real == real_root || !is_conda(&real)) && no_inner_repo && !tracked();
+        self.on_path || known() || (no_inner_repo && placed())
     }
 }
 
@@ -1518,6 +1621,11 @@ fn keeper(root: &Path) -> Option<Keeper> {
                 let ground = join_prefix(before, two_segs);
                 let shelf = join_prefix(before, path[at + 1..at + mark.len() - 1].trim_start_matches('/'));
                 return Some(Keeper { ground, shelf, dir: first(after), name, remove });
+            }
+            if *mark == "/hostedtoolcache/windows/" {
+                let two_segs = &path[at + 1..at + "/hostedtoolcache/windows".len()];
+                let ground = join_prefix(before, two_segs);
+                return Some(Keeper { shelf: ground.clone(), ground, dir: first(after), name, remove });
             }
             let (dirs, _) = mark.rsplit_once('/')?;
             let top_len = first(&mark[1..]).len();
@@ -2275,10 +2383,10 @@ mod win_reg_discovery {
 
     /// 只读聚合三处 `Uninstall`、厂商专属键（Node.js / PEP 514 / Java / Go）、`winget` `installed.db` 与 `Chocolatey` 账本。
     pub fn discover_installers(reg_root: &RegRoot, home: &Path, env: Env) -> Vec<InstallerEntry> {
-        let node_fallbacks = read_node_vendor_keys(reg_root);
-        let go_fallback = read_go_vendor_key(reg_root);
-        let java_fallbacks = read_java_vendor_keys(reg_root);
-        let pep514 = read_pep514_records(reg_root);
+        let node_fallbacks = read_node_vendor_keys(reg_root, home, env);
+        let go_fallback = read_go_vendor_key(reg_root, home, env);
+        let java_fallbacks = read_java_vendor_keys(reg_root, home, env);
+        let pep514 = read_pep514_records(reg_root, home, env);
 
         let local_appdata = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"));
         let winget_db = load_winget_product_codes(&local_appdata);
@@ -2303,17 +2411,17 @@ mod win_reg_discovery {
                     continue;
                 }
 
-                let display_name = str_val(&vals, "DisplayName").unwrap_or_default();
-                let display_version = str_val(&vals, "DisplayVersion");
-                let publisher = str_val(&vals, "Publisher");
+                let display_name = str_val(&vals, "DisplayName", home, env).unwrap_or_default();
+                let display_version = str_val(&vals, "DisplayVersion", home, env);
+                let publisher = str_val(&vals, "Publisher", home, env);
                 let is_msi = dword_is_one(&vals, "WindowsInstaller");
                 let managed_by_pymanager = dword_is_one(&vals, "ManagedByPyManager")
                     || key_name.to_ascii_lowercase().starts_with("pymanager-");
-                let winget_pkg_id = str_val(&vals, "WinGetPackageIdentifier");
-                let winget_inst_type = str_val(&vals, "WinGetInstallerType");
-                let bundle_provider = str_val(&vals, "BundleProviderKey");
+                let winget_pkg_id = str_val(&vals, "WinGetPackageIdentifier", home, env);
+                let winget_inst_type = str_val(&vals, "WinGetInstallerType", home, env);
+                let bundle_provider = str_val(&vals, "BundleProviderKey", home, env);
 
-                let mut install_loc = str_val(&vals, "InstallLocation").and_then(|s| clean_install_path(&s));
+                let mut install_loc = str_val(&vals, "InstallLocation", home, env).and_then(|s| clean_install_path(&s));
 
                 // 1. Node.js 官方 `.msi`：`InstallLocation` 恒为空，回退 `HKLM\Software\Node.js\InstallPath` 按 `Version == DisplayVersion` 关联。
                 if install_loc.is_none() && is_node_arp(&display_name) {
@@ -2350,8 +2458,8 @@ mod win_reg_discovery {
                 let Some(install_location) = install_loc else { continue };
                 let norm_loc = norm_key(&install_location);
 
-                let quiet_uninstall = str_val(&vals, "QuietUninstallString");
-                let raw_uninstall = str_val(&vals, "UninstallString");
+                let quiet_uninstall = str_val(&vals, "QuietUninstallString", home, env);
+                let raw_uninstall = str_val(&vals, "UninstallString", home, env);
                 // 防弹窗铁律：非 MSI 安装包只采用 `QuietUninstallString` 或已自带无交互参数的命令。
                 let uninstall_string = if is_msi || managed_by_pymanager {
                     quiet_uninstall.or(raw_uninstall)
@@ -2455,10 +2563,30 @@ mod win_reg_discovery {
         map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
     }
 
-    fn str_val(map: &BTreeMap<String, RegValue>, name: &str) -> Option<String> {
-        let v = get_val_ci(map, name)?;
+    fn expand_reg_val(v: &RegValue, home: &Path, env: Env) -> Option<String> {
         let trimmed = v.text.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !v.kind.expands_vars() {
+            return Some(trimmed.to_owned());
+        }
+        // `win::registry::read_values` 保留未展开的 `%VAR%` 原文；`REG_EXPAND_SZ` 需先按传入 `env` 与进程环境展开。
+        let lookup = |name: &str| -> Option<String> {
+            env(name)
+                .or_else(|| env(&name.to_ascii_uppercase()))
+                .map(|p| p.display().to_string())
+                .or_else(|| name.eq_ignore_ascii_case("USERPROFILE").then(|| home.display().to_string()))
+                .or_else(|| sys::env(name).and_then(|v| v.into_string().ok()))
+        };
+        let (expanded, _) = crate::win::vars::expand_percent(trimmed, &lookup);
+        let out = expanded.trim();
+        (!out.is_empty()).then(|| out.to_owned())
+    }
+
+    fn str_val(map: &BTreeMap<String, RegValue>, name: &str, home: &Path, env: Env) -> Option<String> {
+        let v = get_val_ci(map, name)?;
+        expand_reg_val(v, home, env)
     }
 
     fn dword_is_one(map: &BTreeMap<String, RegValue>, name: &str) -> bool {
@@ -2507,7 +2635,7 @@ mod win_reg_discovery {
         is_wow6432: bool,
     }
 
-    fn read_node_vendor_keys(reg_root: &RegRoot) -> Vec<NodeVendorRecord> {
+    fn read_node_vendor_keys(reg_root: &RegRoot, home: &Path, env: Env) -> Vec<NodeVendorRecord> {
         let mut out = Vec::new();
         for (sub, is_wow) in [
             (r"Software\Node.js", false),
@@ -2515,10 +2643,10 @@ mod win_reg_discovery {
             (r"Software\WOW6432Node\Software\Node.js", true),
         ] {
             let Ok(vals) = win_imp::reg_read_values(reg_root, RegHive::Hklm, sub) else { continue };
-            if let Some(loc) = str_val(&vals, "InstallPath").and_then(|s| clean_install_path(&s)) {
+            if let Some(loc) = str_val(&vals, "InstallPath", home, env).and_then(|s| clean_install_path(&s)) {
                 out.push(NodeVendorRecord {
                     install_path: loc,
-                    version: str_val(&vals, "Version"),
+                    version: str_val(&vals, "Version", home, env),
                     is_wow6432: is_wow,
                 });
             }
@@ -2546,11 +2674,12 @@ mod win_reg_discovery {
         records.iter().find(|r| r.is_wow6432 == is_wow6432 && r.version.is_none()).map(|r| r.install_path.clone())
     }
 
-    fn read_go_vendor_key(reg_root: &RegRoot) -> Option<PathBuf> {
+    fn read_go_vendor_key(reg_root: &RegRoot, home: &Path, env: Env) -> Option<PathBuf> {
         for hive in [RegHive::Hkcu, RegHive::Hklm] {
             if let Ok(Some(val)) =
                 win_imp::reg_read_value(reg_root, hive, r"Software\GoProgrammingLanguage", "installLocation")
-                && let Some(p) = clean_install_path(&val.text)
+                && let Some(expanded) = expand_reg_val(&val, home, env)
+                && let Some(p) = clean_install_path(&expanded)
             {
                 return Some(p);
             }
@@ -2564,7 +2693,7 @@ mod win_reg_discovery {
         install_path: PathBuf,
     }
 
-    fn read_java_vendor_keys(reg_root: &RegRoot) -> Vec<JavaVendorRecord> {
+    fn read_java_vendor_keys(reg_root: &RegRoot, home: &Path, env: Env) -> Vec<JavaVendorRecord> {
         let mut out = Vec::new();
         for hive in [RegHive::Hklm, RegHive::Hkcu] {
             for (vendor, base) in [
@@ -2577,7 +2706,8 @@ mod win_reg_discovery {
                 for ver in win_imp::reg_list_subkeys(reg_root, hive, base).unwrap_or_default() {
                     let msi_sub = format!(r"{base}\{ver}\hotspot\MSI");
                     if let Ok(Some(val)) = win_imp::reg_read_value(reg_root, hive, &msi_sub, "Path")
-                        && let Some(loc) = clean_install_path(&val.text)
+                        && let Some(expanded) = expand_reg_val(&val, home, env)
+                        && let Some(loc) = clean_install_path(&expanded)
                     {
                         out.push(JavaVendorRecord { vendor, version: ver, install_path: loc });
                     }
@@ -2596,12 +2726,14 @@ mod win_reg_discovery {
                     let loc = win_imp::reg_read_value(reg_root, hive, &ver_sub, "JavaHome")
                         .ok()
                         .flatten()
-                        .and_then(|v| clean_install_path(&v.text))
+                        .and_then(|v| expand_reg_val(&v, home, env))
+                        .and_then(|s| clean_install_path(&s))
                         .or_else(|| {
                             win_imp::reg_read_value(reg_root, hive, &format!(r"{ver_sub}\MSI"), "INSTALLDIR")
                                 .ok()
                                 .flatten()
-                                .and_then(|v| clean_install_path(&v.text))
+                                .and_then(|v| expand_reg_val(&v, home, env))
+                                .and_then(|s| clean_install_path(&s))
                         });
                     if let Some(loc) = loc {
                         out.push(JavaVendorRecord { vendor: "oracle", version: ver, install_path: loc });
@@ -2655,7 +2787,7 @@ mod win_reg_discovery {
         managed_by_pymanager: bool,
     }
 
-    fn read_pep514_records(reg_root: &RegRoot) -> Vec<Pep514Record> {
+    fn read_pep514_records(reg_root: &RegRoot, home: &Path, env: Env) -> Vec<Pep514Record> {
         let mut out = Vec::new();
         for &(hive, pep_base) in PYTHON_PEP514_SUBKEYS {
             let is_machine_wide = hive == RegHive::Hklm;
@@ -2666,11 +2798,11 @@ mod win_reg_discovery {
                     let tag_vals = win_imp::reg_read_values(reg_root, hive, &tag_sub).unwrap_or_default();
                     let ip_vals = win_imp::reg_read_values(reg_root, hive, &format!(r"{tag_sub}\InstallPath"))
                         .unwrap_or_default();
-                    let loc = str_val(&ip_vals, "")
-                        .or_else(|| str_val(&ip_vals, "(Default)"))
+                    let loc = str_val(&ip_vals, "", home, env)
+                        .or_else(|| str_val(&ip_vals, "(Default)", home, env))
                         .and_then(|s| clean_install_path(&s))
                         .or_else(|| {
-                            str_val(&ip_vals, "ExecutablePath")
+                            str_val(&ip_vals, "ExecutablePath", home, env)
                                 .and_then(|exe| Path::new(&exe).parent().map(Path::to_owned))
                                 .and_then(|d| clean_install_path(&d.display().to_string()))
                         });
@@ -2682,9 +2814,10 @@ mod win_reg_discovery {
                         company: company.clone(),
                         tag: tag.clone(),
                         install_location,
-                        version: str_val(&tag_vals, "Version").or_else(|| str_val(&tag_vals, "SysVersion")),
-                        exe_feature_version: str_val(&feat_vals, "exe"),
-                        display_name: str_val(&tag_vals, "DisplayName"),
+                        version: str_val(&tag_vals, "Version", home, env)
+                            .or_else(|| str_val(&tag_vals, "SysVersion", home, env)),
+                        exe_feature_version: str_val(&feat_vals, "exe", home, env),
+                        display_name: str_val(&tag_vals, "DisplayName", home, env),
                         managed_by_pymanager: dword_is_one(&tag_vals, "ManagedByPyManager"),
                     });
                 }
@@ -3274,7 +3407,7 @@ mod win_imp {
         fn FindResourceW(hModule: *mut c_void, lpName: *const u16, lpType: *const u16) -> *mut c_void;
         fn SizeofResource(hModule: *mut c_void, hResInfo: *mut c_void) -> u32;
         fn LoadResource(hModule: *mut c_void, hResInfo: *mut c_void) -> *mut c_void;
-        fn LockResource(hResData: *mut c_void) -> *const u8;
+        fn LockResource(hResData: *mut c_void) -> *mut c_void;
     }
 
     /// 以纯数据文件方式映射 PE（绝不执行任何入口点或 `DllMain`），读取指定 `RT_RCDATA` 资源的 UTF-8 文本。
@@ -3307,7 +3440,7 @@ mod win_imp {
                 if hdata.is_null() {
                     return None;
                 }
-                let ptr = LockResource(hdata);
+                let ptr = LockResource(hdata).cast::<u8>();
                 if ptr.is_null() {
                     return None;
                 }
@@ -3376,80 +3509,81 @@ mod win_imp {
 
         use crate::win::registry::{RegHive, RegRoot, RegType, RegValue};
 
-        type Hkey = usize;
-        const HKEY_CURRENT_USER: Hkey = 0x8000_0001;
-        const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002;
-        const KEY_READ: u32 = 0x20019;
-        const ERROR_SUCCESS: u32 = 0;
-        const ERROR_FILE_NOT_FOUND: u32 = 2;
-        const ERROR_PATH_NOT_FOUND: u32 = 3;
-        const ERROR_MORE_DATA: u32 = 234;
-        const ERROR_NO_MORE_ITEMS: u32 = 259;
+        type Hkey = isize;
+        const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+        const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002u32 as i32 as isize;
+        const KEY_READ: u32 = 0x0002_0019;
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_PATH_NOT_FOUND: i32 = 3;
+        const ERROR_MORE_DATA: i32 = 234;
+        const ERROR_NO_MORE_ITEMS: i32 = 259;
 
+        // FFI 签名与 `win/registry.rs`、`sys/windows/fs.rs`、`sys/windows/host.rs` 保持 100% 一致，杜绝合入后 `clashing_extern_declarations`。
         #[link(name = "advapi32")]
         unsafe extern "system" {
             fn RegOpenKeyExW(
-                hKey: Hkey,
-                lpSubKey: *const u16,
-                ulOptions: u32,
-                samDesired: u32,
-                phkResult: *mut Hkey,
-            ) -> u32;
-            fn RegCloseKey(hKey: Hkey) -> u32;
-            fn RegQueryValueExW(
-                hKey: Hkey,
-                lpValueName: *const u16,
-                lpReserved: *const u32,
-                lpType: *mut u32,
-                lpData: *mut u8,
-                lpcbData: *mut u32,
-            ) -> u32;
-            fn RegEnumKeyExW(
-                hKey: Hkey,
-                dwIndex: u32,
-                lpName: *mut u16,
-                lpcchName: *mut u32,
-                lpReserved: *const u32,
-                lpClass: *mut u16,
-                lpcchClass: *mut u32,
-                lpftLastWriteTime: *mut u64,
-            ) -> u32;
-            fn RegEnumValueW(
-                hKey: Hkey,
-                dwIndex: u32,
-                lpValueName: *mut u16,
-                lpcchValueName: *mut u32,
-                lpReserved: *const u32,
-                lpType: *mut u32,
-                lpData: *mut u8,
-                lpcbData: *mut u32,
-            ) -> u32;
-            fn GetNamedSecurityInfoW(
-                pObjectName: *const u16,
-                ObjectType: u32,
-                SecurityInfo: u32,
-                ppsidOwner: *mut *mut c_void,
-                ppsidGroup: *mut *mut c_void,
-                ppDacl: *mut *const Acl,
-                ppSacl: *mut *mut c_void,
-                ppSecurityDescriptor: *mut *mut c_void,
-            ) -> u32;
-            fn GetAce(pAcl: *const Acl, dwAceIndex: u32, pAce: *mut *const AceHeader) -> i32;
-            fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> i32;
-            fn CreateWellKnownSid(
-                WellKnownSidType: u32,
-                DomainSid: *mut c_void,
-                pSid: *mut c_void,
-                cbSid: *mut u32,
+                hkey: Hkey,
+                sub_key: *const u16,
+                options: u32,
+                sam_desired: u32,
+                phk_result: *mut Hkey,
             ) -> i32;
-            fn ConvertStringSidToSidW(StringSid: *const u16, Sid: *mut *mut c_void) -> i32;
-            fn OpenProcessToken(ProcessHandle: *mut c_void, DesiredAccess: u32, TokenHandle: *mut *mut c_void) -> i32;
+            fn RegCloseKey(hkey: Hkey) -> i32;
+            fn RegQueryValueExW(
+                hkey: Hkey,
+                value_name: *const u16,
+                reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegEnumKeyExW(
+                hkey: Hkey,
+                dw_index: u32,
+                lp_name: *mut u16,
+                lpcch_name: *mut u32,
+                lp_reserved: *mut u32,
+                lp_class: *mut u16,
+                lpcch_class: *mut u32,
+                lpft_last_write_time: *mut [u32; 2],
+            ) -> i32;
+            fn RegEnumValueW(
+                hkey: Hkey,
+                dw_index: u32,
+                lp_value_name: *mut u16,
+                lpcch_value_name: *mut u32,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn GetSecurityInfo(
+                handle: *mut c_void,
+                obj_type: u32,
+                info: u32,
+                owner: *mut *mut c_void,
+                group: *mut *mut c_void,
+                dacl: *mut *mut c_void,
+                sacl: *mut *mut c_void,
+                sd: *mut *mut c_void,
+            ) -> u32;
+            fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
+            fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+            fn CreateWellKnownSid(
+                well_known_sid_type: u32,
+                domain_sid: *mut c_void,
+                p_sid: *mut c_void,
+                cb_sid: *mut u32,
+            ) -> i32;
+            fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+            fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
             fn GetTokenInformation(
-                TokenHandle: *mut c_void,
-                TokenInformationClass: u32,
-                TokenInformation: *mut c_void,
-                TokenInformationLength: u32,
-                ReturnLength: *mut u32,
+                token: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret_len: *mut u32,
             ) -> i32;
         }
 
@@ -3529,17 +3663,18 @@ mod win_imp {
                     return Ok(None);
                 }
                 if rc != ERROR_SUCCESS {
-                    return Err(io::Error::from_raw_os_error(rc as i32));
+                    return Err(io::Error::from_raw_os_error(rc));
                 }
                 let _guard = KeyGuard(hkey);
                 let mut raw_type: u32 = 0;
                 let mut size: u32 = 0;
-                let rc = RegQueryValueExW(hkey, wname.as_ptr(), ptr::null(), &mut raw_type, ptr::null_mut(), &mut size);
+                let rc =
+                    RegQueryValueExW(hkey, wname.as_ptr(), ptr::null_mut(), &mut raw_type, ptr::null_mut(), &mut size);
                 if matches!(rc, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
                     return Ok(None);
                 }
                 if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
-                    return Err(io::Error::from_raw_os_error(rc as i32));
+                    return Err(io::Error::from_raw_os_error(rc));
                 }
                 let mut buf = vec![0u8; size as usize];
                 loop {
@@ -3547,7 +3682,7 @@ mod win_imp {
                     let rc = RegQueryValueExW(
                         hkey,
                         wname.as_ptr(),
-                        ptr::null(),
+                        ptr::null_mut(),
                         &mut raw_type,
                         if buf.is_empty() { ptr::null_mut() } else { buf.as_mut_ptr() },
                         &mut len,
@@ -3557,7 +3692,7 @@ mod win_imp {
                         continue;
                     }
                     if rc != ERROR_SUCCESS {
-                        return Err(io::Error::from_raw_os_error(rc as i32));
+                        return Err(io::Error::from_raw_os_error(rc));
                     }
                     buf.truncate(len as usize);
                     return Ok(Some(decode_reg_value(raw_type, buf)));
@@ -3575,7 +3710,7 @@ mod win_imp {
                     return Ok(BTreeMap::new());
                 }
                 if rc != ERROR_SUCCESS {
-                    return Err(io::Error::from_raw_os_error(rc as i32));
+                    return Err(io::Error::from_raw_os_error(rc));
                 }
                 let _guard = KeyGuard(hkey);
                 let mut map = BTreeMap::new();
@@ -3592,7 +3727,7 @@ mod win_imp {
                             idx,
                             name_buf.as_mut_ptr(),
                             &mut name_len,
-                            ptr::null(),
+                            ptr::null_mut(),
                             &mut raw_type,
                             data_buf.as_mut_ptr(),
                             &mut data_len,
@@ -3613,7 +3748,7 @@ mod win_imp {
                             continue;
                         }
                         if rc != ERROR_SUCCESS {
-                            return Err(io::Error::from_raw_os_error(rc as i32));
+                            return Err(io::Error::from_raw_os_error(rc));
                         }
                         let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
                         let mut bytes = data_buf;
@@ -3636,7 +3771,7 @@ mod win_imp {
                     return Ok(Vec::new());
                 }
                 if rc != ERROR_SUCCESS {
-                    return Err(io::Error::from_raw_os_error(rc as i32));
+                    return Err(io::Error::from_raw_os_error(rc));
                 }
                 let _guard = KeyGuard(hkey);
                 let mut out = Vec::new();
@@ -3649,7 +3784,7 @@ mod win_imp {
                         idx,
                         buf.as_mut_ptr(),
                         &mut len,
-                        ptr::null(),
+                        ptr::null_mut(),
                         ptr::null_mut(),
                         ptr::null_mut(),
                         ptr::null_mut(),
@@ -3662,7 +3797,7 @@ mod win_imp {
                         continue;
                     }
                     if rc != ERROR_SUCCESS {
-                        return Err(io::Error::from_raw_os_error(rc as i32));
+                        return Err(io::Error::from_raw_os_error(rc));
                     }
                     out.push(String::from_utf16_lossy(&buf[..len as usize]));
                     idx += 1;
@@ -3749,6 +3884,11 @@ mod win_imp {
         }
 
         pub fn only_root_writes(dir: &Path) -> bool {
+            const READ_CONTROL: u32 = 0x0002_0000;
+            const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const INVALID_HANDLE: isize = -1;
             const SE_FILE_OBJECT: u32 = 1;
             const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
             const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -3768,10 +3908,32 @@ mod win_imp {
 
             let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             unsafe {
-                let mut dacl: *const Acl = ptr::null();
-                let mut sd: *mut c_void = ptr::null_mut();
-                let rc = GetNamedSecurityInfoW(
+                let h = CreateFileW(
                     wide.as_ptr(),
+                    READ_CONTROL,
+                    FILE_SHARE_ALL,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    ptr::null_mut(),
+                );
+                if h.is_null() || h as isize == INVALID_HANDLE {
+                    return false;
+                }
+                struct HandleGuard(*mut c_void);
+                impl Drop for HandleGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            let _ = CloseHandle(self.0);
+                        }
+                    }
+                }
+                let _h_guard = HandleGuard(h);
+
+                let mut dacl: *mut c_void = ptr::null_mut();
+                let mut sd: *mut c_void = ptr::null_mut();
+                let rc = GetSecurityInfo(
+                    h,
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION,
                     ptr::null_mut(),
@@ -3780,7 +3942,7 @@ mod win_imp {
                     ptr::null_mut(),
                     &mut sd,
                 );
-                if rc != ERROR_SUCCESS {
+                if rc != 0 {
                     return false;
                 }
                 struct SdGuard(*mut c_void);
@@ -3820,13 +3982,13 @@ mod win_imp {
                 let _ = ConvertStringSidToSidW(ti_str.as_ptr(), &mut ti_sid);
                 let _ti_guard = SdGuard(ti_sid);
 
-                let count = (*dacl).ace_count as u32;
+                let count = (*dacl.cast::<Acl>()).ace_count as u32;
                 for i in 0..count {
-                    let mut ace_ptr: *const AceHeader = ptr::null();
-                    if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                    let mut ace_ptr: *mut c_void = ptr::null_mut();
+                    if GetAce(dacl.cast_const(), i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
                         return false;
                     }
-                    let hdr = &*ace_ptr;
+                    let hdr = &*(ace_ptr.cast::<AceHeader>());
                     // `INHERIT_ONLY_ACE`（如 `C:\Program Files` 上的 `CREATOR OWNER:(OI)(CI)(IO)(F)`）不作用于当前目录自身。
                     if hdr.ace_type != ACCESS_ALLOWED_ACE_TYPE || (hdr.ace_flags & INHERIT_ONLY_ACE) != 0 {
                         continue;
@@ -4070,36 +4232,38 @@ mod tests {
 
         use crate::win::registry::{RegHive, RegRoot};
 
-        type Hkey = usize;
-        const HKEY_CURRENT_USER: Hkey = 0x8000_0001;
-        const KEY_WRITE: u32 = 0x20006;
+        type Hkey = isize;
+        const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+        const KEY_WRITE: u32 = 0x0002_0006;
         const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
         const REG_DWORD: u32 = 4;
 
+        // 与 `win/registry.rs` 的 `win_tests` 保持 100% 相同 FFI 签名，杜绝合入后 `clashing_extern_declarations`。
         #[link(name = "advapi32")]
         unsafe extern "system" {
             fn RegCreateKeyExW(
-                hKey: Hkey,
-                lpSubKey: *const u16,
-                Reserved: u32,
-                lpClass: *const u16,
-                dwOptions: u32,
-                samDesired: u32,
-                lpSecurityAttributes: *const c_void,
-                phkResult: *mut Hkey,
-                lpdwDisposition: *mut u32,
-            ) -> u32;
+                hkey: Hkey,
+                sub_key: *const u16,
+                reserved: u32,
+                lp_class: *mut u16,
+                dw_options: u32,
+                sam_desired: u32,
+                lp_security_attributes: *const u8,
+                phk_result: *mut Hkey,
+                lpdw_disposition: *mut u32,
+            ) -> i32;
             fn RegSetValueExW(
-                hKey: Hkey,
-                lpValueName: *const u16,
-                Reserved: u32,
-                dwType: u32,
-                lpData: *const u8,
-                cbData: u32,
-            ) -> u32;
-            fn RegDeleteTreeW(hKey: Hkey, lpSubKey: *const u16) -> u32;
-            fn RegDeleteKeyW(hKey: Hkey, lpSubKey: *const u16) -> u32;
-            fn RegCloseKey(hKey: Hkey) -> u32;
+                hkey: Hkey,
+                lp_value_name: *const u16,
+                reserved: u32,
+                dw_type: u32,
+                lp_data: *const u8,
+                cb_data: u32,
+            ) -> i32;
+            fn RegDeleteTreeW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
+            fn RegDeleteKeyW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
+            fn RegCloseKey(hkey: Hkey) -> i32;
         }
 
         fn to_wide(s: &str) -> Vec<u16> {
@@ -4122,7 +4286,7 @@ mod tests {
                 Self { root, prefix }
             }
 
-            pub fn set_sz(&self, hive: RegHive, subkey: &str, name: &str, val: &str) {
+            fn set_str_typed(&self, hive: RegHive, subkey: &str, name: &str, val: &str, reg_type: u32) {
                 let (_, real_sub) = self.root.resolve(hive, subkey).unwrap();
                 let wsub = to_wide(&real_sub);
                 let wname = to_wide(name);
@@ -4134,7 +4298,7 @@ mod tests {
                             HKEY_CURRENT_USER,
                             wsub.as_ptr(),
                             0,
-                            ptr::null(),
+                            ptr::null_mut(),
                             0,
                             KEY_WRITE,
                             ptr::null(),
@@ -4144,9 +4308,20 @@ mod tests {
                         0
                     );
                     let bytes = std::slice::from_raw_parts(wval.as_ptr().cast::<u8>(), wval.len() * 2);
-                    assert_eq!(RegSetValueExW(hkey, wname.as_ptr(), 0, REG_SZ, bytes.as_ptr(), bytes.len() as u32), 0);
+                    assert_eq!(
+                        RegSetValueExW(hkey, wname.as_ptr(), 0, reg_type, bytes.as_ptr(), bytes.len() as u32),
+                        0
+                    );
                     RegCloseKey(hkey);
                 }
+            }
+
+            pub fn set_sz(&self, hive: RegHive, subkey: &str, name: &str, val: &str) {
+                self.set_str_typed(hive, subkey, name, val, REG_SZ);
+            }
+
+            pub fn set_expand_sz(&self, hive: RegHive, subkey: &str, name: &str, val: &str) {
+                self.set_str_typed(hive, subkey, name, val, REG_EXPAND_SZ);
             }
 
             pub fn set_dword(&self, hive: RegHive, subkey: &str, name: &str, val: u32) {
@@ -4161,7 +4336,7 @@ mod tests {
                             HKEY_CURRENT_USER,
                             wsub.as_ptr(),
                             0,
-                            ptr::null(),
+                            ptr::null_mut(),
                             0,
                             KEY_WRITE,
                             ptr::null(),
@@ -4251,6 +4426,35 @@ mod tests {
                 "mklink /J 应当在普通权限下成功: {link_win} -> {target_win}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+
+        /// 先摘除树内所有重解析点（Junction）再删除目录树，避免文件系统过滤驱动下并发删联接与目标报 `ERROR_DIR_NOT_EMPTY (145)`。
+        pub fn cleanup_test_tree(root: &Path) {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+            fn unlink_junctions(dir: &Path) {
+                let Ok(entries) = fs::read_dir(dir) else { return };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        let _ = fs::remove_dir(&p);
+                    } else if meta.is_dir() {
+                        unlink_junctions(&p);
+                    }
+                }
+            }
+
+            unlink_junctions(root);
+            for attempt in 0..4 {
+                match fs::remove_dir_all(root) {
+                    Ok(()) => return,
+                    Err(_) if !root.exists() => return,
+                    Err(_) if attempt < 3 => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(e) => panic!("清理测试目录失败 {}: {e}", root.display()),
+                }
+            }
         }
     }
 
@@ -4570,7 +4774,7 @@ mod tests {
     #[test]
     fn covers_all_11_windows_managers_relocated_junctions_multi_version_scoop_and_forged_repos() {
         use Runtime::*;
-        use win_test_helpers::make_test_junction;
+        use win_test_helpers::{cleanup_test_tree, make_test_junction};
 
         let base = sys::real_path(&sys::temp_dir("win-11-mgrs"));
         let home = base.join("user-home");
@@ -4837,7 +5041,7 @@ mod tests {
         assert!(!listed_bins.iter().any(|p| p.ends_with("venv-like")));
         assert!(listed_bins.contains(&moved_fnm.join("node-versions/v22.12.0/installation")));
 
-        fs::remove_dir_all(base).unwrap();
+        cleanup_test_tree(&base);
     }
 
     #[cfg(windows)]
@@ -4932,9 +5136,44 @@ mod tests {
         sandbox.set_sz(Hkcu, &format!(r"{uninst_64}\CustomGuiGo"), "InstallLocation", r"D:\CustomGo");
         sandbox.set_sz(Hkcu, &format!(r"{uninst_64}\CustomGuiGo"), "UninstallString", r#""D:\CustomGo\unins000.exe""#);
 
+        // 4. `REG_EXPAND_SZ` 展开：`InstallLocation` 与 `QuietUninstallString` 含 `%ProgramFiles%` / `%USERPROFILE%` 时必须先展开；
+        //    而误存为 `REG_SZ` 的未展开 `%USERPROFILE%\...` 保持字面语义不展开。
+        let expand_go_guid = "{55555555-6666-7777-8888-999999999999}";
+        sandbox.set_sz(Hklm, &format!(r"{uninst_64}\{expand_go_guid}"), "DisplayName", "Go Expanded MSI");
+        sandbox.set_expand_sz(
+            Hklm,
+            &format!(r"{uninst_64}\{expand_go_guid}"),
+            "InstallLocation",
+            r"%ProgramFiles%\ExpandedGo\",
+        );
+        sandbox.set_dword(Hklm, &format!(r"{uninst_64}\{expand_go_guid}"), "WindowsInstaller", 1);
+
+        sandbox.set_sz(Hkcu, &format!(r"{uninst_64}\ExpandUserPy"), "DisplayName", "User Expanded Python");
+        sandbox.set_expand_sz(
+            Hkcu,
+            &format!(r"{uninst_64}\ExpandUserPy"),
+            "InstallLocation",
+            r"%USERPROFILE%\ExpandedPy313\",
+        );
+        sandbox.set_expand_sz(
+            Hkcu,
+            &format!(r"{uninst_64}\ExpandUserPy"),
+            "QuietUninstallString",
+            r#""%USERPROFILE%\ExpandedPy313\uninst.exe" /quiet"#,
+        );
+
+        sandbox.set_sz(Hkcu, &format!(r"{uninst_64}\LiteralSzUnexpanded"), "DisplayName", "Literal REG_SZ");
+        sandbox.set_sz(
+            Hkcu,
+            &format!(r"{uninst_64}\LiteralSzUnexpanded"),
+            "InstallLocation",
+            r"%USERPROFILE%\ShouldNotExpand",
+        );
+
         let env_fn = |name: &str| match name {
             "LOCALAPPDATA" => Some(local_app.clone()),
             "ChocolateyInstall" => Some(choco_root.clone()),
+            "PROGRAMFILES" => Some(PathBuf::from(r"C:\Program Files")),
             _ => None,
         };
         let discovered = discover_installers(&sandbox.root, &home, &env_fn);
@@ -4946,6 +5185,11 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(unpacked_files, vec!["installed.db"]);
+
+        assert!(
+            !discovered.iter().any(|e| e.key_name == "LiteralSzUnexpanded"),
+            "REG_SZ 未展开的相对前缀不应被误当绝对路径收进 installers"
+        );
 
         let check = |rt: Runtime, ver: &str, dir: &str| {
             let p = Place {
@@ -4978,6 +5222,20 @@ mod tests {
         assert_eq!(gui_go.name, "官方安装包");
         assert_eq!(gui_go.remove, None, "无静默参数的 GUI 卸载程序必须置为 None 防弹窗阻塞");
 
+        let expanded_go = check(Go, "1.24.1", r"C:\Program Files\ExpandedGo");
+        assert_eq!(
+            (expanded_go.name.as_str(), expanded_go.remove.as_deref()),
+            ("官方安装包", Some(&*format!("msiexec.exe /x \"{expand_go_guid}\" /qn /norestart")))
+        );
+
+        let exp_py_dir = home.join("ExpandedPy313");
+        let expanded_py = check(Python, "3.13.2", &exp_py_dir.display().to_string());
+        let want_py_uninst = format!("\"{}\\uninst.exe\" /quiet", exp_py_dir.display());
+        assert_eq!(
+            (expanded_py.name.as_str(), expanded_py.remove.as_deref()),
+            ("官方安装包", Some(want_py_uninst.as_str()))
+        );
+
         // 4. CI `C:\hostedtoolcache\windows` 与全局 Scoop `--global`
         assert!(installed(Path::new(r"C:\Program Files\Java\jdk-17")));
         let global_scoop_dir = home.join("global-scoop");
@@ -5009,6 +5267,154 @@ mod tests {
         );
 
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recognizes_ci_hostedtoolcache_with_runner_env_while_blocking_forged_or_git_tracked_dirs() {
+        use Runtime::*;
+
+        let base = sys::real_path(&sys::temp_dir("win-ci-toolcache"));
+        let home = base.join("user-home");
+        // 模拟 `windows-latest` 下继承了盘根可写 ACE（`only_root_writes == false`）的 `hostedtoolcache\windows`。
+        let toolcache = base.join(r"hostedtoolcache\windows");
+        let py_root = toolcache.join(r"Python\3.11.9\x64");
+        let node_root = toolcache.join(r"node\20.18.0\x64");
+        let jdk_root = toolcache.join(r"Java_Temurin-Hotspot_jdk\21.0.5-11\x64");
+        let deep_pkg = node_root.join(r"node_modules\evil\node");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&py_root).unwrap();
+        fs::create_dir_all(&deep_pkg).unwrap();
+        fs::create_dir_all(jdk_root.join("bin")).unwrap();
+
+        // 1. 普通开发机（无 `RUNNER_TOOL_CACHE` / `AGENT_TOOLSDIRECTORY`，且未锁紧管理员 DACL）：伪造 `hostedtoolcache\windows` 必被拦截！
+        assert!(!win_imp::only_root_writes(&toolcache), "测试目录必须模拟未锁紧 DACL 的情形");
+        assert!(!installed_with_env(&py_root, &|_| None));
+        let plain_grounds = grounds(&home, &[], &designated(&|_| None));
+        assert!(!plain_grounds.contains(&toolcache));
+        let plain_owner = classify(
+            Python,
+            &Version::parse(Python, "3.11.9").unwrap(),
+            &py_root,
+            Place {
+                managed: &home.join(".codamend/installs"),
+                home: &home,
+                on_path: false,
+                grounds: &plain_grounds,
+                installers: &[],
+            },
+        );
+        assert_ne!(
+            plain_owner.kind,
+            OwnerKind::Manager,
+            "未设 CI 变量且未锁紧 DACL 的伪造 hostedtoolcache 绝不能过 genuine"
+        );
+
+        // 2. CI 环境（设置 `RUNNER_TOOL_CACHE` 或 `AGENT_TOOLSDIRECTORY`）：`<Tool>\<Ver>\<Arch>` 3 层精确归属 `"CI 工具缓存"`（无卸载命令）。
+        for var_name in ["RUNNER_TOOL_CACHE", "AGENT_TOOLSDIRECTORY"] {
+            let ci_env = |k: &str| (k == var_name).then(|| toolcache.clone());
+            let desig = designated(&ci_env);
+            assert!(desig.contains(&toolcache), "{var_name} 应当进入 designated");
+            assert!(installed_with_env(&py_root, &ci_env), "{var_name} 下的真实目录应当被 installed 认可");
+            assert!(installed_with_env(&jdk_root, &ci_env));
+
+            let ci_grounds = grounds(&home, &[], &desig);
+            let ci_listed = listed(&ci_grounds);
+            assert!(ci_listed.contains(&py_root));
+            assert!(ci_listed.contains(&jdk_root.join("bin")));
+
+            let place = Place {
+                managed: &home.join(".codamend/installs"),
+                home: &home,
+                on_path: false,
+                grounds: &ci_grounds,
+                installers: &[],
+            };
+            let o_py = classify(Python, &Version::parse(Python, "3.11.9").unwrap(), &py_root, place);
+            assert_eq!(
+                (o_py.kind, o_py.name.as_str(), o_py.remove.as_deref()),
+                (OwnerKind::Manager, "CI 工具缓存", None)
+            );
+            let inst = Install {
+                runtime: Python,
+                version: Version::parse(Python, "3.11.9").unwrap(),
+                exe: py_root.join("python.exe"),
+                root: py_root.clone(),
+                arch: None,
+                flavor: None,
+                owner: o_py,
+                health: crate::model::Health::Unverified,
+                size: None,
+                mtime: 0,
+            };
+            assert_eq!(uninstaller(&inst, &home), None);
+
+            // 超过 `<Tool>\<Ver>\<Arch>` 3 层（如 `node_modules` 内部）被 `Keeper::fits` 拦下
+            let o_deep = classify(Node, &Version::parse(Node, "20.18.0").unwrap(), &deep_pkg, place);
+            assert_ne!(o_deep.kind, OwnerKind::Manager);
+        }
+
+        // 3. 即使在 `RUNNER_TOOL_CACHE` 之内，凡被 `git::tracks` 跟踪或带 `.git` 仓库的目录一律拒绝！
+        let tracked_repo = toolcache.join("forged-repo");
+        let tracked_rt = tracked_repo.join(r"1.0.0\x64");
+        fs::create_dir_all(&tracked_rt).unwrap();
+        fs::write(tracked_rt.join("python.exe"), "fake").unwrap();
+        let git_ok = std::process::Command::new("git")
+            .current_dir(&tracked_repo)
+            .env("GIT_CONFIG_GLOBAL", "NUL")
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success())
+            && std::process::Command::new("git")
+                .current_dir(&tracked_repo)
+                .env("GIT_CONFIG_GLOBAL", "NUL")
+                .args(["add", "-f", "1.0.0/x64/python.exe"])
+                .status()
+                .is_ok_and(|s| s.success());
+        let ci_env = |k: &str| (k == "RUNNER_TOOL_CACHE").then(|| toolcache.clone());
+        if git_ok {
+            assert!(!installed_with_env(&tracked_rt, &ci_env), "git::tracks 跟踪的路径在 RUNNER_TOOL_CACHE 下也必被拒");
+            let ci_grounds = grounds(&home, &[], &designated(&ci_env));
+            let o_forged = classify(
+                Python,
+                &Version::parse(Python, "3.11.0").unwrap(),
+                &tracked_rt,
+                Place {
+                    managed: &home.join(".codamend/installs"),
+                    home: &home,
+                    on_path: false,
+                    grounds: &ci_grounds,
+                    installers: &[],
+                },
+            );
+            assert_ne!(o_forged.kind, OwnerKind::Manager);
+        }
+
+        // 4. 通过独立子进程验证真实进程环境变量 `RUNNER_TOOL_CACHE` 驱动公开 `owner::installed`（父进程 0 次 `set_var`）。
+        let exe = std::env::current_exe().unwrap();
+        let child = std::process::Command::new(exe)
+            .env("RUNNER_TOOL_CACHE", &toolcache)
+            .env("CODAMEND_OWNER_CI_PROBE_DIR", &py_root)
+            .args(["--exact", "owner::tests::ci_toolcache_env_child_probe", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "子进程 RUNNER_TOOL_CACHE 公开 installed 校验失败: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        win_test_helpers::cleanup_test_tree(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ci_toolcache_env_child_probe() {
+        let Ok(probe_dir) = std::env::var("CODAMEND_OWNER_CI_PROBE_DIR") else {
+            return;
+        };
+        let p = Path::new(&probe_dir);
+        assert!(installed(p), "子进程中设置了 RUNNER_TOOL_CACHE 时 owner::installed 应当返回 true");
     }
 
     #[cfg(unix)]
