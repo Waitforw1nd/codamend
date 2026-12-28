@@ -145,7 +145,7 @@ fn render(ctx: &Ctx, o: &Overview, envs: &[&Env]) -> String {
     out
 }
 
-fn notices(o: &Overview, me: &str, line: &mut dyn FnMut(String)) {
+pub(super) fn notices(o: &Overview, me: &str, line: &mut dyn FnMut(String)) {
     let spare = |rt: Runtime| {
         let i = needs::spare(&o.installs, rt, |v| {
             !o.installs.iter().any(|i| i.runtime == rt && i.version == *v && i.eligible())

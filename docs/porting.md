@@ -158,6 +158,8 @@ Windows 上各家 AI 工具调用的默认 Shell 分成两派：主力 IDE 与�
 
 ### AI 工具从哪里读规则
 
+本地 Codex 的可选启动配置由 `agents --codex-hook` 输出。Windows 只生成本地盘符绝对路径，有空格时按 PowerShell 命令位加 `&` 和引号。钩子只执行 `agents --session`，按工作目录选项目。用户在 Codex 中自行审阅，不自动创建或覆盖 `hooks.json`，也不修改终端配置。
+
 按本机实测与上游源码逐个核实，`agents.rs` 在 Windows 上分四类处理（WSL 是独立 Linux 家目录，那边用 Linux 版）：
 
 - **在 `%UserProfile%` 下、与 Linux 相对路径一致的：** `Claude Code`（`.claude\CLAUDE.md`，`CLAUDE_CONFIG_DIR`；注意 `.claude.json` 在家目录根不在 `.claude\` 内）、`Codex`（`.codex\AGENTS.md`，有非空 `AGENTS.override.md` 时只读它，`CODEX_HOME`）、`Gemini CLI` 与 `Antigravity`（共用 `.gemini\GEMINI.md`）、`Copilot CLI`（`.copilot\copilot-instructions.md`，`COPILOT_HOME`，**仅 CLI 读它，VS Code Copilot 插件不读**）、`Grok`（`.grok\AGENTS.md`，`GROK_HOME`，`Claude::Also`）、`Qwen Code`（`.qwen\QWEN.md`，`QWEN_HOME`）、`Kimi Code`（`.kimi-code\AGENTS.md`，`KIMI_CODE_HOME`）、`CodeBuddy`（`.codebuddy\CODEBUDDY.md`，`CODEBUDDY_CONFIG_DIR`，`signs` 排除只有 `logs`/`diagnostics` 的后台目录）、`Qoder`（国际版 `.qoder\AGENTS.md` `QODER_CONFIG_DIR`，**并新增国内版 `Qoder CN` `.qoder-cn\AGENTS.md` `QODERCN_CONFIG_DIR`**；`signs` 排除只有 `browser-connector` 的空壳）、`TRAE CLI`（`.trae\AGENTS.md`，凭 `traecli.toml` 与 Trae IDE 区分）、`Droid`（`.factory\AGENTS.md`）、`Kiro`（`.kiro\steering\codamend.md`，`KIRO_HOME`；`signs` 认 CLI 的 `.kiro\settings` 或 IDE 的 `%AppData%\Kiro\User\settings.json`，避开第三方 `KiroCrew` 的 `.kiro\crew`）、`Augment`（`.augment\rules\codamend.md`，兼查 `%AppData%\Code\User\globalStorage\augment.vscode-augment`）。

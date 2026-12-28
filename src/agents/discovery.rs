@@ -308,10 +308,7 @@ struct Targets {
 impl Targets {
     fn add(&mut self, label: &str, mut file: PathBuf, claude: Claude) {
         if label == "Codex" {
-            let winner = file.with_file_name("AGENTS.override.md");
-            if fs::metadata(&winner).is_ok_and(|m| m.len() > 0) {
-                file = winner;
-            }
+            file = codex_file(file);
         }
         let shares = claude == Claude::Also || claude == Claude::Instead && !file.exists();
         if shares && let Some(first) = self.files.first().filter(|f| f.name.starts_with("Claude Code")) {
@@ -327,6 +324,11 @@ impl Targets {
             self.files.push(Target { name: label.into(), file });
         }
     }
+}
+
+pub(super) fn codex_file(file: PathBuf) -> PathBuf {
+    let winner = file.with_file_name("AGENTS.override.md");
+    if fs::metadata(&winner).is_ok_and(|m| m.is_file() && m.len() > 0) { winner } else { file }
 }
 
 /// 本机用过哪些 AI 工具。`env` 要取自用户的终端：换了配置目录的变量写在启动脚本里。

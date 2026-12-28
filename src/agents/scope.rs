@@ -6,7 +6,7 @@ use crate::{
     overview::Overview,
     pkgs::{self, Env, Kind},
     project, scan,
-    state::{Ctx, Matching},
+    state::{Ctx, Inventory, Matching},
     sys,
     version::Version,
 };
@@ -57,7 +57,7 @@ fn marked(dir: &Path) -> bool {
     project::is_marked(dir) || Runtime::ALL.into_iter().any(|rt| uses(dir, rt))
 }
 
-fn roots(home: &Path, paths: &[PathBuf], known: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
+pub(super) fn roots(home: &Path, paths: &[PathBuf], known: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
     ensure!(paths.len() <= PROJECTS, "一次最多指定 {PROJECTS} 个项目");
     let mut roots = Vec::new();
     for path in paths {
@@ -110,6 +110,12 @@ pub fn project_prompt(ctx: &Ctx, paths: &[PathBuf]) -> Result<Option<String>> {
         text.push_str("未识别项目声明，请用 --project 指定项目目录或用 agents --global。\n");
         return Ok(Some(text));
     }
+    text += &details(ctx, &o, &last, &dirs, more);
+    Ok(Some(text))
+}
+
+pub(super) fn details(ctx: &Ctx, o: &Overview, last: &Inventory, dirs: &[PathBuf], more: bool) -> String {
+    let mut text = String::new();
     // 只拿仍在原位的版本。环境的归属、解释器和包在查询时重新核对，不能沿用缓存的 reusable。
     let mut seen = BTreeSet::new();
     let installs: Vec<_> = ctx
@@ -123,19 +129,19 @@ pub fn project_prompt(ctx: &Ctx, paths: &[PathBuf]) -> Result<Option<String>> {
     let mut envs = Vec::new();
     if dirs.iter().any(|d| uses(d, Runtime::Python) || project::in_dir(Runtime::Python, d).is_some()) {
         let near = dirs.iter().cloned().collect();
-        let venvs = scan::known_venvs(ctx, &last, &near);
+        let venvs = scan::known_venvs(ctx, last, &near);
         envs = pkgs::envs(&ctx.home, &venvs, &installs);
     }
     for (n, dir) in dirs.iter().enumerate() {
         let label =
             dir.file_name().and_then(|s| s.to_str()).filter(|s| pkgs::is_name(s) && clean(Path::new(s))).unwrap_or("");
         text += &format!("项目{} {label}\n", n + 1);
-        describe(ctx, &o, &installs, &envs, dir, &mut text);
+        describe(ctx, o, &installs, &envs, dir, &mut text);
     }
     if more {
         text.push_str("仅列前四个子项目，其余请单独指定。\n");
     }
-    Ok(Some(text))
+    text
 }
 
 pub(super) fn describe(ctx: &Ctx, o: &Overview, installs: &[Install], envs: &[Env], dir: &Path, text: &mut String) {

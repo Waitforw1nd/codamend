@@ -163,6 +163,11 @@ inventory > ~/inventory
 has "全局清单仍有刚建的环境" "work/data/.venv" "$(cat ~/inventory)"
 cp ~/.claude/CLAUDE.md ~/rules-before
 has "在项目里自动选中自己的环境" "work/data/.venv" "$(agent "cd ~/work/data && $CM agents")"
+same "已有 Codex 规则不再注入第二份" "" "$(agent "cd ~/work/data && $CM agents --session")"
+startup=$(agent "cd ~/work/data && CODEX_HOME=\$HOME/session-codex $CM agents --session")
+has "新对话在开场就知道自己的解释器" "work/data/.venv" "$startup"
+has "开场清单也能跨项目查" " have " "$startup"
+no "只预览不创建 Codex 目录" "present" "$([ -e ~/session-codex ] && echo present)"
 has "同时指定两个项目" "missing" "$(login "$CM agents --project ~/work/data --project ~/work/missing")"
 same "切换项目不改共享规则" "" "$(diff ~/rules-before ~/.claude/CLAUDE.md)"
 has "项目内仍可查全局" "work/data/.venv" "$(agent "cd ~/work/missing && $CM have six")"

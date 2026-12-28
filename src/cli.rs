@@ -63,6 +63,12 @@ enum Cmd {
     },
     /// 给 AI 编程代理的清单：本机有什么、去哪里用
     Agents {
+        /// 供会话启动时读取，只输出当前工作目录的上下文
+        #[arg(long, conflicts_with_all = ["project", "global", "write", "remove", "codex_hook"])]
+        session: bool,
+        /// 打印 Codex SessionStart 的 hooks.json 配置，不写文件
+        #[arg(long, conflicts_with_all = ["project", "global", "write", "remove"])]
+        codex_hook: bool,
         /// 按项目声明列出合适的环境，可重复指定目录。默认识别当前项目
         #[arg(long, value_name = "目录", conflicts_with_all = ["global", "write", "remove"])]
         project: Vec<PathBuf>,
@@ -343,6 +349,24 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     }
     #[cfg(windows)]
     ensure_windows_supported(cmd.as_ref())?;
+    // 新对话不依赖全盘扫描、临时文件和全局规则刷新。盘点损坏也不能挡住会话。
+    match &cmd {
+        Some(Cmd::Agents { codex_hook: true, .. }) => {
+            print_json(&agents::codex_hook(&std::env::current_exe()?)?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Cmd::Agents { session: true, .. }) => {
+            use std::io::Write;
+            if let Ok(ctx) = Ctx::load()
+                && ctx.refuse_sudo().is_ok()
+                && let Ok(text) = agents::session(&ctx)
+            {
+                let _ = std::io::stdout().write_all(text.as_bytes());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
     // 试跑程序、启动 shell 都要写临时文件。写不了时每个程序看上去都是坏的，不如直接说清楚。
     let light =
         matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Have { .. }));
@@ -361,7 +385,7 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     ) {
         ctx.refuse_sudo()?;
     }
-    if let Some(Cmd::Agents { project, global: false, write: None, remove: None }) = &cmd
+    if let Some(Cmd::Agents { project, global: false, write: None, remove: None, .. }) = &cmd
         && let Some(text) = agents::project_prompt(&ctx, project)?
     {
         print!("{text}");
@@ -1862,6 +1886,14 @@ mod tests {
         for mode in ["--write", "--remove"] {
             assert!(Cli::try_parse_from(["cm", "agents", "--global", mode]).is_err());
         }
+        for mode in ["--session", "--codex-hook"] {
+            assert!(Cli::try_parse_from(["cm", "agents", mode]).is_ok());
+            for other in ["--write", "--remove", "--global"] {
+                assert!(Cli::try_parse_from(["cm", "agents", mode, other]).is_err());
+            }
+            assert!(Cli::try_parse_from(["cm", "agents", mode, "--project", "."]).is_err());
+        }
+        assert!(Cli::try_parse_from(["cm", "agents", "--codex-hook", "--session"]).is_err());
     }
 
     #[test]

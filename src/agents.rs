@@ -24,6 +24,7 @@ use crate::{
 mod discovery;
 mod render;
 mod scope;
+mod session;
 
 pub use discovery::{Target, paste_only, targets};
 use render::TITLE;
@@ -31,6 +32,7 @@ use render::TITLE;
 pub(crate) use render::clean;
 pub use render::{inventory, prompt};
 pub use scope::project_prompt;
+pub use session::{codex_hook, session};
 
 const OPEN: &str = "<!-- codamend:start -->";
 /// 结束标记的开头，后面跟着上面那段内容的校验值，见 `seal`。

@@ -81,6 +81,17 @@ codamend agents --remove  # 拿掉
 
 第一次用建议先运行 `codamend scan`。项目查询读取上次盘点的线索和现在的项目文件，最多同时看 4 个项目。没有列出的工具或包，安装前先用 `codamend have` 全局查。
 
+**可选的 Codex 会话启动清单。** 想省掉 AI 第一次查询，可以让本地 Codex 在新会话开始时直接读取当前目录。
+
+```bash
+codamend agents --session     # 预览当前目录会注入的正文
+codamend agents --codex-hook  # 打印 hooks.json 配置，只输出，不写入
+```
+
+1. 先把 codamend 放在固定位置，再生成配置。把输出里的 `hooks.SessionStart` 条目合入 `$CODEX_HOME/hooks.json`，未设置时用用户目录下的 `.codex/hooks.json`。保留其他条目，同一条命令只配置一次。
+2. 在 Codex CLI 的 `/hooks` 中核对程序路径并信任这条命令。若 Codex 的全局规则还含有 codamend 清单，`--session` 会留空以免重复。要切换模式，先确认原清单没有手工改动，再用 `codamend agents --remove 文件路径` 仅移除那一处。其他 AI 工具可继续使用原规则。
+3. 从项目目录新开会话即可。切换项目后仍可用 `agents --project .`，跨项目照常查 `have`。停用时在 `/hooks` 中禁用该条目。程序移位后需重新生成并审阅配置。详见 [Codex 钩子说明](https://developers.openai.com/codex/hooks/)。
+
 Windows 版会同时查找 `%UserProfile%`、`%AppData%`、系统“文档”目录（兼容 OneDrive 重定向）以及 Qoder CN、Cline / Roo Code / Continue / Augment 等 VS Code 插件的规则位置；生成的清单路径统一用正斜杠 `/` 兼顾 Windows PowerShell 5.1 与 `Git Bash -lc`，写明 Windows 官方命令是 `python` 和 `.venv/Scripts/python.exe`（避免运行 `python3` 触发 `WindowsApps` 应用商店占位程序），并禁止 AI 运行 `setx` 截断 `PATH`。
 
 在一台弄乱的机器上试过：让全新的 AI 对话跑通一个 Node 项目的构建，再用 pandas 画一张图。没有清单的两次里，有一次又建了一个 154 MB 的环境；有清单的四次都直接用了现成的，一个包都没装。

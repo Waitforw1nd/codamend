@@ -653,6 +653,23 @@ try {
     }
     Assert-Same '项目清单不运行哨兵' $false (Test-Path -LiteralPath $sentinelFile)
     Assert-Same '查询项目不会替换共享规则' $writtenText ([System.IO.File]::ReadAllText($isolatedRule))
+    $hookEnv = $baseEnv.Clone()
+    $hookEnv['CODEX_HOME'] = Join-Path $workRoot '临时 Codex'
+    $preview = Invoke-FreshPowerShell -ExtraEnv $hookEnv -Command "& '$($cm.Replace("'", "''"))' agents --codex-hook"
+    Assert-Same '生成钩子配置' 0 $preview.ExitCode
+    $sessionEvent = ($preview.StdOut | ConvertFrom-Json).hooks.SessionStart[0]
+    Assert-Same '只匹配新建和清空会话' '^(startup|clear)$' $sessionEvent.matcher
+    $hook = [string]$sessionEvent.hooks[0].command
+    Assert-Has '钩子使用本程序绝对路径' ($cm.Replace('\', '/')) $hook
+    Assert-Has '钩子只运行会话预览' ' agents --session' $hook
+    $initial = Invoke-FreshPowerShell -ExtraEnv $hookEnv -WorkingDirectory $waryRepo -Command $hook
+    Assert-Same '新开 PowerShell 运行钩子' 0 $initial.ExitCode
+    Assert-Has '启动时根据工作目录注入' 'wary-repo' $initial.StdOut
+    Assert-Has '保留全局查询' ' have ' $initial.StdOut
+    Assert-NotHas '不推荐仓库夹带的程序' 'vendor/nvm' $initial.StdOut
+    Assert-NotHas '不带入声明里的注入内容' 'evil.example' $initial.StdOut
+    Assert-Same '不创建 Codex 配置目录' $false (Test-Path -LiteralPath $hookEnv['CODEX_HOME'])
+    Assert-Same '新对话不运行哨兵' $false (Test-Path -LiteralPath $sentinelFile)
 
     $rmRes = Invoke-FreshPowerShell -ExtraEnv $baseEnv -Command "& '$($cm.Replace("'", "''"))' agents --remove '$($isolatedRule.Replace("'", "''"))'"
     Assert-Same '从隔离测试文件移除 AI 清单退出码为 0' 0 $rmRes.ExitCode
