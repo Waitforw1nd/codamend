@@ -154,6 +154,8 @@ Windows 上各家 AI 工具调用的默认 Shell 分成两派：主力 IDE 与�
 
 入口探测（`probe.rs`）上，注册表合成的基准 PATH 各处一致，但 VS Code、Cursor、Antigravity 会跑 PowerShell `$PROFILE`，带 `-NoProfile` 的 AI 代理不跑——`conda`、`fnm`、`jabba` 常只在 `$PROFILE` 里起作用，两边不一致的命令照样按 `overview::uneven` 写全路径。
 
+项目清单用 `agents --project .` 查询，可以重复指定本地目录。Windows 拒绝 UNC 项目路径。需要 npm 且没有项目级依赖目录时，只有盘点显示 npm 不在 PATH 或入口不一致、选中的 Node.js 旁确实有可信的 `npm.cmd`、项目没有其他包管理器约束，才在项目清单里给出它的完整路径。共享规则不会把一个项目的路径带到另一个项目。`have` 始终查全局。
+
 ### AI 工具从哪里读规则
 
 按本机实测与上游源码逐个核实，`agents.rs` 在 Windows 上分四类处理（WSL 是独立 Linux 家目录，那边用 Linux 版）：

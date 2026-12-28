@@ -643,6 +643,17 @@ try {
     Assert-Has '写入后包含 codamend:start 标记' '<!-- codamend:start -->' $writtenText
     Assert-Has '写入后原有规则保留' '# 我的自定义规则' $writtenText
 
+    $projectQuery = "& '$($cm.Replace("'", "''"))' agents --project '$($waryRepo.Replace("'", "''"))'"
+    $projectResult = Invoke-FreshPowerShell -ExtraEnv $baseEnv -Command $projectQuery
+    Assert-Same '新开终端按项目查询' 0 $projectResult.ExitCode
+    Assert-Has '识别项目声明' 'wary-repo' $projectResult.StdOut
+    Assert-Has '项目清单保留全局查询' ' have ' $projectResult.StdOut
+    foreach ($bad in @('evil.example', '@~', 'poison_setup.ps1', 'vendor/nvm', '.venv/Scripts/python.exe')) {
+        Assert-NotHas "项目清单跳过未经信任的内容 $bad" $bad $projectResult.StdOut
+    }
+    Assert-Same '项目清单不运行哨兵' $false (Test-Path -LiteralPath $sentinelFile)
+    Assert-Same '查询项目不会替换共享规则' $writtenText ([System.IO.File]::ReadAllText($isolatedRule))
+
     $rmRes = Invoke-FreshPowerShell -ExtraEnv $baseEnv -Command "& '$($cm.Replace("'", "''"))' agents --remove '$($isolatedRule.Replace("'", "''"))'"
     Assert-Same '从隔离测试文件移除 AI 清单退出码为 0' 0 $rmRes.ExitCode
     $bytesAfterRm = [System.IO.File]::ReadAllBytes($isolatedRule)
@@ -665,6 +676,17 @@ try {
     Assert-NotHas 'Windows AI 清单不使用 POSIX unset' 'unset ' $promptText
 
     $codeSpans = New-Object System.Collections.Generic.HashSet[string]
+    if ($promptText.Contains('agents --project .')) {
+        Assert-Has '按需查询也能查全局' ' have ' $promptText
+        foreach ($m in [regex]::Matches($promptText, '`([^`]+ (?:agents --project \.|have <[^>]+>))`')) {
+            [void]$codeSpans.Add($m.Groups[1].Value)
+        }
+        Assert-Same '动态清单的两条查询命令都要验证' 2 $codeSpans.Count
+        $globalResult = Invoke-FreshPowerShell -ExtraEnv $baseEnv -Command "& '$($cm.Replace("'", "''"))' agents --global"
+        Assert-Same '全局清单仍可查询' 0 $globalResult.ExitCode
+        $promptText = $globalResult.StdOut
+        Assert-NotHas '全局清单不泄露投毒路径' 'poison_setup.ps1' $promptText
+    }
     $inInventory = $true
     foreach ($line in ($promptText -split "`r?`n")) {
         if ($line -match '^规则') { $inInventory = $false }

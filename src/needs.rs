@@ -1086,7 +1086,7 @@ fn poetry_mark(dir: &Path) -> String {
 
 /// 有的工具把各个项目的虚拟环境集中放在别处，要按它们自己的规矩对上。对不上就会说“还没有虚拟环境”，
 /// AI 又会去建一个。
-fn stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
+pub(crate) fn stored<'a>(home: &Path, envs: &'a [Env], dir: &Path) -> Vec<&'a Env> {
     #[cfg(unix)]
     {
         // Poetry 的环境叫 `名字-标记-py3.12`。
@@ -1104,14 +1104,14 @@ fn stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
         };
         // 解压来的包里也可以有一个自称是这个项目的环境。工具自己的目录都在家目录里，名字以点开头。
         let genuine = |e: &&Env| {
-            let first = e.root.strip_prefix(host.home).ok().and_then(|rest| rest.components().next());
+            let first = e.root.strip_prefix(home).ok().and_then(|rest| rest.components().next());
             e.here || first.is_some_and(|dir| dir.as_os_str().as_encoded_bytes().starts_with(b"."))
         };
-        host.envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
+        envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
     }
     #[cfg(windows)]
     {
-        win_stored(host, dir)
+        win_stored(home, envs, dir)
     }
 }
 
@@ -1158,7 +1158,7 @@ fn common(dir: &Path, e: &Env) -> bool {
 }
 
 /// 项目目录里别的虚拟环境：名字不常见的、direnv、conda、PyPy 建的。
-fn inside(e: &Env, dir: &Path) -> bool {
+pub(crate) fn inside(e: &Env, dir: &Path) -> bool {
     let Ok(place) = e.root.strip_prefix(dir) else { return false };
     // tox、nox 的是拿来跑测试的，缺不缺都不说明什么。
     let testing = place.iter().next().is_some_and(|name| name == ".tox" || name == ".nox");
@@ -1195,8 +1195,53 @@ fn conda_name(dir: &Path) -> Option<String> {
     Some(name.trim_matches(['"', '\'']).to_owned())
 }
 
-/// 一条 Python 依赖：(名字, 版本要求)。
+/// 一条依赖：(名字, 版本要求)。
 type Want = (String, String);
+
+/// 只为没有其他包管理器约束的项目补充 npm 的位置，不把工作区的子项目当成独立项目。
+#[cfg(windows)]
+pub(crate) fn allows_npm(home: &Path, dir: &Path) -> bool {
+    for up in dir.ancestors().take_while(|up| !home.starts_with(up)) {
+        if up.join("pnpm-workspace.yaml").exists()
+            || LOCKS.iter().any(|(file, tool)| *tool != "npm" && up.join(file).exists())
+            || package(up)
+                .and_then(|doc| doc["packageManager"].as_str().map(str::to_owned))
+                .is_some_and(|s| s.split('@').next() != Some("npm"))
+        {
+            return false;
+        }
+        if up.join(".git").exists() {
+            break;
+        }
+    }
+    true
+}
+
+/// 清单只用直接声明做筛选，不追踪 requirements 里引用的文件，也不把声明原文拼进提示词。
+pub(crate) fn agent_deps(rt: Runtime, dir: &Path) -> Vec<Want> {
+    let mut deps = Vec::new();
+    if rt == Runtime::Python {
+        deps.extend(declared(dir).unwrap_or_default());
+        if let Some(text) = sys::read_text(&dir.join("requirements.txt")) {
+            deps.extend(text.lines().filter_map(|s| requirement(s.trim())));
+        }
+    } else if rt == Runtime::Node
+        && let Some(doc) = package(dir)
+    {
+        for key in ["dependencies", "devDependencies"] {
+            deps.extend(
+                doc[key]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(name, spec)| Some((name.clone(), spec.as_str()?.to_owned()))),
+            );
+        }
+    }
+    deps.retain(|(name, _)| pkgs::is_name(name));
+    deps.truncate(256);
+    deps
+}
 
 fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
     let has = |name: &str| dir.join(name).exists();
@@ -1250,7 +1295,7 @@ fn python(host: &Host, root: &Path, dir: &Path, gaps: &mut Vec<Gap>) {
     let near: Vec<(PathBuf, PathBuf)> = near.filter_map(|spot| Some((canonical_existing(&spot)?, spot))).collect();
     let mut own: Vec<&Env> = near.iter().filter_map(|(place, _)| host.envs.iter().find(|e| e.root == *place)).collect();
     own.extend(host.envs.iter().filter(|e| inside(e, dir)));
-    own.extend(stored(host, dir));
+    own.extend(stored(host.home, host.envs, dir));
     let named = conda_name(dir).map(|name| Path::new("envs").join(name));
     own.extend(
         host.envs.iter().filter(|e| e.kind == Kind::Conda && named.as_ref().is_some_and(|n| e.root.ends_with(n))),
@@ -1646,7 +1691,7 @@ fn win_prepend_path_dedup(bin_dir: &Path, command: &str) -> String {
 /// Windows 上识别 Poetry（`%LocalAppData%\pypoetry\Cache\virtualenvs` / `%AppData%\pypoetry`）、
 /// Pipenv（`%UserProfile%\.virtualenvs`）、Hatch（`%LocalAppData%\hatch\env\virtual`）与 pyenv-win 集中虚拟环境。
 #[cfg(windows)]
-fn win_stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
+fn win_stored<'a>(home: &Path, envs: &'a [Env], dir: &Path) -> Vec<&'a Env> {
     let real_dir = if dir.is_absolute() && dir.exists() { sys::real_path(dir) } else { win_clean_path(dir) };
     let raw_str = real_dir.display().to_string().replace('/', "\\");
     let marks = [poetry_mark(&real_dir), urlsafe_mark(raw_str.as_bytes())];
@@ -1701,7 +1746,7 @@ fn win_stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
         }
         Some(name) == pinned && is_win_pooled(&e.root)
     };
-    let home_norm = format!("{}/", norm_slash(host.home).trim_end_matches('/'));
+    let home_norm = format!("{}/", norm_slash(home).trim_end_matches('/'));
     let real_user_home = sys::home_dir().map(|h| norm_slash(&h));
     let using_real_home = real_user_home.as_deref() == Some(home_norm.trim_end_matches('/'));
     let genuine = |e: &&Env| {
@@ -1740,7 +1785,7 @@ fn win_stored<'a>(host: &'a Host, dir: &Path) -> Vec<&'a Env> {
         }
         false
     };
-    host.envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
+    envs.iter().filter(|e| e.kind == Kind::Venv && !e.foreign).filter(genuine).filter(mine).collect()
 }
 
 /// `requirements.txt` 里的依赖，`-r` 引用的也算。`conda list -e` 导出的长得像，却不是给 pip 用的，不下结论。

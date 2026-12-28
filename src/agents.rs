@@ -23,12 +23,14 @@ use crate::{
 
 mod discovery;
 mod render;
+mod scope;
 
 pub use discovery::{Target, paste_only, targets};
 use render::TITLE;
 #[cfg(any(windows, test))]
 pub(crate) use render::clean;
 pub use render::{inventory, prompt};
+pub use scope::project_prompt;
 
 const OPEN: &str = "<!-- codamend:start -->";
 /// 结束标记的开头，后面跟着上面那段内容的校验值，见 `seal`。
@@ -139,7 +141,7 @@ fn merge(text: &str, block: &str) -> Option<String> {
 }
 
 fn block(ctx: &Ctx, o: &Overview) -> String {
-    let body = inventory(ctx, o);
+    let body = prompt(ctx, o);
     format!("{OPEN}\n{body}{}", seal(&body))
 }
 

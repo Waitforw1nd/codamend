@@ -15,6 +15,124 @@ fn block(body: &str) -> String {
 }
 
 #[test]
+fn dense_rules_route_to_projects_and_keep_the_global_fallback() {
+    let home = sys::temp_dir("agent-routing");
+    let ctx = Ctx::at(&home);
+    let mut o = Overview::default();
+    for n in 0..8 {
+        let root = home.join(format!("personal/workspace-{n}/.venv"));
+        let packages = (0..10).map(|k| format!("feature-{n}-{k} 1.2.3 100")).collect::<Vec<_>>();
+        o.envs.push(env(&root, true, &packages.iter().map(String::as_str).collect::<Vec<_>>()));
+    }
+    let full = inventory(&ctx, &o);
+    let short = prompt(&ctx, &o);
+    assert!(full.contains("feature-7-9"));
+    assert!(short.len() < full.len() / 2 && !short.contains("workspace-"));
+    for s in ["agents --project .", "have <", "agents --global", "未验证"] {
+        assert!(short.contains(s));
+    }
+    let body = super::block(&ctx, &o);
+    assert!(body.contains(&short) && written(&body));
+    assert_eq!(prompt(&ctx, &o), short);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn workspace_matches_own_node_versions_without_modifying_the_snapshot() {
+    let home = sys::temp_dir("agent-scope");
+    let ctx = Ctx::at(&home);
+    let root = home.join("work");
+    let mut last = crate::state::Inventory::default();
+    for i in 1..=5 {
+        let p = root.join(format!("app{i}"));
+        fs::create_dir_all(p.join("node_modules/lib")).unwrap();
+        fs::write(
+            p.join("package.json"),
+            format!(r#"{{"dependencies":{{"lib":"^{i}","@~/evil":"2","bad name":"1"}}}}"#),
+        )
+        .unwrap();
+        fs::write(p.join("node_modules/lib/package.json"), format!(r#"{{"version":"{i}.0.1"}}"#)).unwrap();
+        last.projects.push(p);
+    }
+    fs::create_dir_all(&ctx.layout.root).unwrap();
+    let path = ctx.layout.inventory();
+    crate::state::write_json(&path, &last).unwrap();
+    let before = fs::read(&path).unwrap();
+    let query = |dirs: &[PathBuf]| project_prompt(&ctx, dirs).unwrap().unwrap();
+    let all = query(std::slice::from_ref(&root));
+    assert!(all.contains("前四") && !all.contains("app5") && !all.contains("evil") && !all.contains("bad name"));
+    let pair = query(&[root.join("app5/node_modules"), root.join("app2"), root.join("app2")]);
+    assert!(pair.contains("5.0.1") && pair.matches("2.0.1").count() == 1 && !pair.contains("3.0.1"));
+    fs::write(root.join("app5/package.json"), r#"{"dependencies":{"lib":"^9"}}"#).unwrap();
+    assert!(!query(&[root.join("app5")]).contains("5.0.1"));
+    assert!(project_prompt(&ctx, &[root.join("absent")]).is_err());
+    assert_eq!(before, fs::read(path).unwrap());
+    assert!(!ctx.layout.overview().exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn project_shows_only_the_matching_npm_beside_a_verified_node() {
+    let home = sys::temp_dir("agent-npm");
+    let ctx = Ctx::at(&home);
+    let dir = home.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("package.json"), r#"{"dependencies":{"number":"1"},"engines":{"node":">=20"}}"#).unwrap();
+    let node = Install::sample(Runtime::Node, "22.11.0", &home.join("runtime"));
+    let old = Install::sample(Runtime::Node, "18.2.0", &home.join("other"));
+    let mut o = Overview::default();
+    o.current.insert(Runtime::Node, old.exe.clone());
+    let npm = node.exe.with_file_name("npm.cmd");
+    fs::write(&npm, b"").unwrap();
+    o.aside.insert("npm".into(), npm.clone());
+    let view = |o: &Overview| {
+        let mut text = String::new();
+        scope::describe(&ctx, o, &[old.clone(), node.clone()], &[], &dir, &mut text);
+        text
+    };
+    assert!(view(&o).contains("22.11.0") && view(&o).contains("npm.cmd"));
+    fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+    assert!(!view(&o).contains("npm.cmd"));
+    fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
+    fs::remove_file(npm).unwrap();
+    assert!(!view(&o).contains("npm.cmd"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn project_uses_only_compatible_trusted_environments() {
+    let home = sys::temp_dir("agent-matches");
+    let ctx = Ctx::at(&home);
+    let dir = home.join("service");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".python-version"), "3.12").unwrap();
+    fs::write(dir.join("requirements.txt"), "data_lib>=2\n-r ignored.txt\nextra==3.0.0\n").unwrap();
+    let mut envs = vec![
+        env(&dir.join(".venv"), true, &["data-lib 2.0.0 10", "private 1.0.0 1"]),
+        env(&home.join("untrusted"), false, &["extra 3.0.0 1"]),
+        env(&home.join("old"), true, &["extra 2.0.0 1"]),
+        env(&home.join("useful"), true, &["extra 3.0.0 1"]),
+        env(&home.join("other-version"), true, &["extra 3.0.0 1"]),
+        env(&home.join("evil`name"), true, &["extra 3.0.0 1"]),
+    ];
+    envs[4].version = "3.11.0".into();
+    let mut text = String::new();
+    scope::describe(&ctx, &Overview::default(), &[], &envs, &dir, &mut text);
+    assert!(
+        text.contains("本项目")
+            && text.contains("data-lib")
+            && text.contains("仅一次性任务")
+            && text.contains("useful"),
+        "{text}"
+    );
+    for s in ["untrusted", "old/", "other-version", "private", "evil", "ignored"] {
+        assert!(!text.contains(s));
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn merging_twice_changes_nothing_and_keeps_other_text() {
     let (old, new) = (block("旧内容"), block("内容"));
     let once = merge("# 我的规则\n", &new).unwrap();
@@ -161,7 +279,6 @@ fn finds_the_file_that_each_tool_in_use_really_reads() {
 }
 
 /// 环境 `root`，里面每个包写成 `名字 版本 大小`。
-#[cfg(unix)]
 fn env(root: &Path, reusable: bool, list: &[&str]) -> Env {
     let pkg = |text: &&str| {
         let mut parts = text.split(' ');

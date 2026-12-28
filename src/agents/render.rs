@@ -17,22 +17,56 @@ pub(super) const TITLE: &str = "## 这台机器的开发环境";
 /// 一个环境最多列这么多包，最多列这么多个环境：每个新对话都要读一遍，不能太长。
 const PACKAGES: usize = 12;
 const ENVS: usize = 8;
+// 字节数只是切换模式的门槛。小清单省下的字抵不过额外的一次查询。
+const LONG: usize = 1600;
+const MANY: usize = 4;
 
 /// 复制给任何一个 AI 对话用的提示词。
 pub fn prompt(ctx: &Ctx, o: &Overview) -> String {
-    inventory(ctx, o)
+    let envs = shelf(&o.envs);
+    let full = render(ctx, o, &envs);
+    // 常驻规则和网页复制的内容与启动目录无关，不能把上一个项目的选择带到下一个项目。
+    if full.len() >= LONG && (o.projects.len() >= MANY || envs.len() >= MANY) {
+        let me = program(ctx, o);
+        let mut text = format!(
+            "{TITLE}（codamend {}）\n规则：\n\
+            - 进入或切换项目先查 `{me} agents --project .`，可重复 --project 指定多个目录。\n\
+            - 优先复用。未列出或安装前先全局查 `{me} have <包名或命令>`，全表用 agents --global。\n\
+            - 项目遵守版本和锁文件，依赖隔离。其他环境只跑一次性任务，不往里装包。\n\
+            - 未验证先问用户。勿擅自登记、下载运行时、卸载、清缓存或修改默认版本、PATH、JAVA_HOME、启动脚本。\n",
+            today()
+        );
+        #[cfg(windows)]
+        text.push_str("- 勿改注册表。用 python，避开 pip.cmd。PowerShell 5.1 引号路径前加 &，Git Bash 去掉 &。\n");
+        #[cfg(unix)]
+        text.push_str("- 禁止 sudo pip、--break-system-packages。救援先展示方案，用户同意后才应用。\n");
+        notices(o, &me, &mut |s| text += &format!("- {s}\n"));
+        if text.len() < full.len() {
+            return text;
+        }
+    }
+    full
 }
 
-pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
+pub(super) fn program(ctx: &Ctx, o: &Overview) -> String {
     let program = ctx.layout.program();
     // AI 的命令不一定在用户的终端里运行，只有处处都认得的才能只写名字；所有拼入清单的路径必须先过 `clean`。
     let even = |cmd: &str| !o.uneven.contains_key(cmd);
     let safe_me = |exe: &Path| (crate::scan::readable(exe) && clean(exe)).then(|| agent_path(ctx, exe));
-    let me = match o.attached && even("codamend") {
+    match o.attached && even("codamend") {
         true => "codamend".to_owned(),
         false if program.exists() => safe_me(&program).unwrap_or_else(|| "codamend".into()),
         false => std::env::current_exe().ok().and_then(|exe| safe_me(&exe)).unwrap_or_else(|| "codamend".into()),
-    };
+    }
+}
+
+pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
+    render(ctx, o, &shelf(&o.envs))
+}
+
+fn render(ctx: &Ctx, o: &Overview, envs: &[&Env]) -> String {
+    let even = |cmd: &str| !o.uneven.contains_key(cmd);
+    let me = program(ctx, o);
     let day = today();
     let mut out =
         format!("{TITLE}（codamend {day}）\n先复用。未列全，安装前先查 `{me} have <包名或命令>`。按所列路径运行。\n");
@@ -66,6 +100,52 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
             line(format!("{}：{}", rt.label(), list.join("、")));
         }
     }
+    notices(o, &me, &mut line);
+    let absent: Vec<&str> = o.absent().filter(|rt| o.unproven(*rt).is_none()).map(Runtime::label).collect();
+    let (plain, odd): (Vec<&String>, Vec<&String>) = o.have.iter().partition(|cmd| even(cmd));
+    if !plain.is_empty() {
+        line(format!("有这些命令：{}", plain.into_iter().map(String::as_str).collect::<Vec<_>>().join("、")));
+    }
+    let odd =
+        spelled(odd.into_iter().chain(o.aside.keys()).filter_map(|cmd| Some((cmd, clean_anywhere(ctx, o, cmd)?))));
+    #[cfg(windows)]
+    let needs_path = odd.iter().any(|s| s.contains("$env:PATH"));
+    if !odd.is_empty() {
+        line(format!("按路径调用：{}", odd.join("、")));
+    }
+    let missing = absent.into_iter().chain(o.lack.iter().map(String::as_str)).collect::<Vec<_>>();
+    if !missing.is_empty() {
+        line(format!("没有这些：{}", missing.join("、")));
+    }
+    for rt in [Runtime::Node, Runtime::Python] {
+        // 不属于哪一份 Node 的全局目录，见 `pkgs::globals`。
+        let live = |e: &&Env| e.exe.is_none() || e.exe.as_ref() == o.current.get(&rt);
+        let mut seen = BTreeSet::new();
+        let list = o.envs.iter().filter(|e| e.kind == Kind::Global && e.runtime == rt).filter(live);
+        let list = list.flat_map(|e| &e.pkgs).filter(|p| p.direct && !p.dull());
+        let list: Vec<&Pkg> = list.filter(|p| seen.insert(&p.name)).collect();
+        if !list.is_empty() {
+            let (what, all) = (if rt == Runtime::Node { "npm" } else { "Python" }, list.len());
+            line(format!("{what} 全局包：{}", listed(list, all)));
+        }
+    }
+    if !envs.is_empty() {
+        out += "\n一次性任务直接用下列 Python，不新建环境，不往里装包。\n";
+        for env in envs {
+            let exe = env.exe.as_deref().map(|exe| agent_path(ctx, exe)).unwrap_or_default();
+            let asked = env.pkgs.iter().filter(|p| p.direct && !p.dull()).collect();
+            out += &format!("- `{exe}`（{}）：{}\n", env.version, listed(asked, env.count));
+        }
+    }
+    out += "\n规则：\n";
+    #[cfg(unix)]
+    out.push_str(&rules(ctx, &me, o));
+    #[cfg(windows)]
+    out.push_str(&rules(ctx, o, needs_path));
+    out
+}
+
+fn notices(o: &Overview, me: &str, line: &mut dyn FnMut(String)) {
     let spare = |rt: Runtime| {
         let i = needs::spare(&o.installs, rt, |v| {
             !o.installs.iter().any(|i| i.runtime == rt && i.version == *v && i.eligible())
@@ -110,49 +190,6 @@ pub fn inventory(ctx: &Ctx, o: &Overview) -> String {
             line(format!("终端里的 {var} 设错了，运行 {cmd} 之前先 `$env:{var} = $null`"));
         }
     }
-    let absent: Vec<&str> = o.absent().filter(|rt| o.unproven(*rt).is_none()).map(Runtime::label).collect();
-    let (plain, odd): (Vec<&String>, Vec<&String>) = o.have.iter().partition(|cmd| even(cmd));
-    if !plain.is_empty() {
-        line(format!("有这些命令：{}", plain.into_iter().map(String::as_str).collect::<Vec<_>>().join("、")));
-    }
-    let odd =
-        spelled(odd.into_iter().chain(o.aside.keys()).filter_map(|cmd| Some((cmd, clean_anywhere(ctx, o, cmd)?))));
-    #[cfg(windows)]
-    let needs_path = odd.iter().any(|s| s.contains("$env:PATH"));
-    if !odd.is_empty() {
-        line(format!("按路径调用：{}", odd.join("、")));
-    }
-    let missing = absent.into_iter().chain(o.lack.iter().map(String::as_str)).collect::<Vec<_>>();
-    if !missing.is_empty() {
-        line(format!("没有这些：{}", missing.join("、")));
-    }
-    for rt in [Runtime::Node, Runtime::Python] {
-        // 不属于哪一份 Node 的全局目录，见 `pkgs::globals`。
-        let live = |e: &&Env| e.exe.is_none() || e.exe.as_ref() == o.current.get(&rt);
-        let mut seen = BTreeSet::new();
-        let list = o.envs.iter().filter(|e| e.kind == Kind::Global && e.runtime == rt).filter(live);
-        let list = list.flat_map(|e| &e.pkgs).filter(|p| p.direct && !p.dull());
-        let list: Vec<&Pkg> = list.filter(|p| seen.insert(&p.name)).collect();
-        if !list.is_empty() {
-            let (what, all) = (if rt == Runtime::Node { "npm" } else { "Python" }, list.len());
-            line(format!("{what} 全局包：{}", listed(list, all)));
-        }
-    }
-    let envs = shelf(&o.envs);
-    if !envs.is_empty() {
-        out += "\n一次性任务直接用下列 Python，不新建环境，不往里装包。\n";
-        for env in envs {
-            let exe = env.exe.as_deref().map(|exe| agent_path(ctx, exe)).unwrap_or_default();
-            let asked = env.pkgs.iter().filter(|p| p.direct && !p.dull()).collect();
-            out += &format!("- `{exe}`（{}）：{}\n", env.version, listed(asked, env.count));
-        }
-    }
-    out += "\n规则：\n";
-    #[cfg(unix)]
-    out.push_str(&rules(ctx, &me, o));
-    #[cfg(windows)]
-    out.push_str(&rules(ctx, o, needs_path));
-    out
 }
 
 #[cfg(unix)]
@@ -298,18 +335,19 @@ fn shelf(envs: &[Env]) -> Vec<&Env> {
     let useful = |e: &Env| e.pkgs.iter().any(|p| p.direct && !p.dull());
     let usable = |e: &&Env| e.reusable && e.kind != Kind::Global && useful(e) && e.exe.as_deref().is_some_and(clean);
     let mut list: Vec<&Env> = envs.iter().filter(usable).collect();
-    list.sort_by_key(|e| std::cmp::Reverse(e.pkgs.iter().map(|p| p.size).sum::<u64>()));
+    list.sort_by_cached_key(|e| std::cmp::Reverse(e.pkgs.iter().map(|p| p.size).sum::<u64>()));
     let mut out: Vec<&Env> = Vec::new();
+    let mut shown: Vec<HashSet<String>> = Vec::new();
     for env in list {
-        let covered = out.iter().any(|other| {
-            let has: HashSet<String> = other.pkgs.iter().map(|p| normal(&p.name)).collect();
-            env.pkgs.iter().all(|p| p.dull() || has.contains(&normal(&p.name)))
-        });
+        let covered = shown.iter().any(|has| env.pkgs.iter().all(|p| p.dull() || has.contains(&normal(&p.name))));
         if !covered {
             out.push(env);
+            if out.len() == ENVS {
+                break;
+            }
+            shown.push(env.pkgs.iter().map(|p| normal(&p.name)).collect());
         }
     }
-    out.truncate(ENVS);
     out
 }
 

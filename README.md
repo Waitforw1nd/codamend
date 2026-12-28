@@ -67,12 +67,19 @@ Windows 版多了专门的**“环境变量”**一页：只读透视系统 `HKL
 网页上点“写进 AI 工具”，或者：
 
 ```bash
-codamend agents           # 看看清单，也可以自己复制给任何一个对话
+codamend agents           # 在项目里看本项目的清单
+codamend agents --project ./api --project ./web  # 同时看两个项目
+codamend agents --global  # 仍可查看原来的全局清单
+codamend have pandas tsc  # 在所有已知环境和项目中查找
 codamend agents --write   # 写进本机用过的每个 AI 工具
 codamend agents --remove  # 拿掉
 ```
 
-清单写在各个工具自己的全局规则文件里，夹在两行标记之间，你写的内容一个字不动。你要是在那一段里也加了自己的话，它就不再自动更新，免得盖掉；想换成最新的，再运行一次 `--write`。里面是：装了哪些版本、怎么调用，哪些命令有、哪些没有，全局装着的包，现成的 Python 环境里有什么包、用哪个路径运行，以及不要做的事，例如不要另装一套、不要 `sudo pip`、不要改启动脚本。
+清单写在各个工具自己的全局规则文件里，夹在两行标记之间，你写的内容一个字不动。你要是在那一段里也加了自己的话，它就不再自动更新。想换成最新的，再运行一次 `--write`。
+
+项目或环境多、清单长时，全局规则只保留查询入口和注意事项。AI 进入项目后用 `codamend agents --project .` 读取对应的运行时、现成的 Python 环境和项目里的 Node.js 依赖。切换项目再查一次就行，不用重写规则。跨项目可以借用其他环境跑一次性脚本，不往里装包。项目自己的依赖仍跟着本项目的声明和锁文件走。
+
+第一次用建议先运行 `codamend scan`。项目查询读取上次盘点的线索和现在的项目文件，最多同时看 4 个项目。没有列出的工具或包，安装前先用 `codamend have` 全局查。
 
 Windows 版会同时查找 `%UserProfile%`、`%AppData%`、系统“文档”目录（兼容 OneDrive 重定向）以及 Qoder CN、Cline / Roo Code / Continue / Augment 等 VS Code 插件的规则位置；生成的清单路径统一用正斜杠 `/` 兼顾 Windows PowerShell 5.1 与 `Git Bash -lc`，写明 Windows 官方命令是 `python` 和 `.venv/Scripts/python.exe`（避免运行 `python3` 触发 `WindowsApps` 应用商店占位程序），并禁止 AI 运行 `setx` 截断 `PATH`。
 

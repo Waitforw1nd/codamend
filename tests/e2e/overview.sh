@@ -153,23 +153,35 @@ section 一键告诉 AI
 same "认得出这两家" "Claude Code Codex" "$(page get '[t["name"] for t in o["tools"]]' | xargs)"
 page do tell > ~/out 2>&1; same "写进去" "0 1 1" "$? $(grep -c codamend:start ~/.claude/CLAUDE.md) $(grep -c codamend:start ~/.codex/AGENTS.md)"
 has "原有的内容还在" '# 我的规则' "$(head -1 ~/.claude/CLAUDE.md)"; until_ "网页上显示已经打开" 'all(t["on"] for t in o["tools"])'
-until_ "网页也看到了刚建的环境" '"work/data/.venv" in o["prompt"]'
+until_ "网页也看到了刚建的环境" 'any("work/data/.venv" in e["root"] for e in o["envs"])'
 same "网页上能复制的和写进去的一样" "" "$(diff <(page get 'o["prompt"]' | sed -n '/^- /p') <(sed -n '/codamend:start/,/codamend:end/{/^- /p}' ~/.claude/CLAUDE.md))"
+# 清单长时，常驻规则只写入口。两种模式都在新终端里验证。
+inventory() {
+  if grep -q 'agents --project' ~/.claude/CLAUDE.md; then login "$CM agents --global"; else cat ~/.claude/CLAUDE.md; fi
+}
+inventory > ~/inventory
+has "全局清单仍有刚建的环境" "work/data/.venv" "$(cat ~/inventory)"
+cp ~/.claude/CLAUDE.md ~/rules-before
+has "在项目里自动选中自己的环境" "work/data/.venv" "$(agent "cd ~/work/data && $CM agents")"
+has "同时指定两个项目" "missing" "$(login "$CM agents --project ~/work/data --project ~/work/missing")"
+same "切换项目不改共享规则" "" "$(diff ~/rules-before ~/.claude/CLAUDE.md)"
+has "项目内仍可查全局" "work/data/.venv" "$(agent "cd ~/work/missing && $CM have six")"
 # AI 会照抄里面的每个路径。变量设错了要先 unset 的，清单里也写着。
-sed '/^规则/,$d' ~/.claude/CLAUDE.md | grep -o '`[^`]*`' | tr -d '`' | sed 's/<[^>]*>/cowsay/' | sort -u > ~/spans; first=$(grep '^unset ' ~/spans | tr '\n' ';')
+sed '/^规则/,$d' ~/inventory | grep -o '`[^`]*`' | tr -d '`' | sed 's/<[^>]*>/cowsay/' | sort -u > ~/spans; first=$(grep '^unset ' ~/spans | tr '\n' ';')
 same "变量设错了，清单说清怎么绕开" "unset GOROOT;unset JAVA_HOME;" "$first"
 grep -v '^unset ' ~/spans > ~/calls; same "里面至少有几条" yes "$([ "$(wc -l < ~/calls)" -ge 8 ] && echo yes)"
 # AI 的命令常常在 bash -lc 里运行，不读终端的启动脚本，也要一样能用。
 # 没有运行过的那份给的是一条 install：它不下载，说清在哪、怎么用上。
 while read -r c; do want=0; case "$c" in PATH=*) c="${c/%/ npm} --version" ;; java|*/java) c="$c -version" ;; go|*/go) c="$c version" ;; *codamend\ install\ *) want=1 ;; *codamend\ *) ;; *) c="$c --version" ;; esac
   for s in login agent; do $s "$first $c" > ~/out 2>"$ERR"; same "清单里的照抄能用（$s）：$c" $want $?; done; [ $want = 0 ] || has "说清在哪、怎么用上" "codamend adopt ~/jdk/" "$(cat ~/out "$ERR")"; done < ~/calls
-for c in $(sed -n 's/^- 有这些命令：//p' ~/.claude/CLAUDE.md | sed 's/、/ /g'); do same "清单里说能直接用的，在 bash -lc 里也找得到：$c" 0 "$(agent "command -v $c" >/dev/null; echo $?)"; done
+for c in $(sed -n 's/^- 有这些命令：//p' ~/inventory | sed 's/、/ /g'); do same "清单里说能直接用的，在 bash -lc 里也找得到：$c" 0 "$(agent "command -v $c" >/dev/null; echo $?)"; done
 
 section 一键补上缺的
 page do install "$HOME/work/missing" > ~/out 2>&1; same "装上项目要的 Node 16" 0 $?
 until_ "不再说缺它" '"Node.js 16" not in [l["gap"]["what"] for l in o["lacks"]]'
 until_ "有什么里面多了它" 'any(i["version"].startswith("16.") for r in o["runtimes"] for i in r["installs"])'
-has "写给 AI 的清单自己跟着变" "16.20" "$(cat ~/.claude/CLAUDE.md)"; has "用户写的还在" '# 我的规则' "$(head -1 ~/.claude/CLAUDE.md)"
+has "写给 AI 的清单自己跟着变" "16.20" "$(inventory)"; has "用户写的还在" '# 我的规则' "$(head -1 ~/.claude/CLAUDE.md)"
+has "项目清单也能看到新版本" "16.20" "$(agent "$CM agents --project ~/work/missing")"
 mkdir -p ~/work/web; echo '{"dependencies":{"is-odd":"3"}}' > ~/work/web/package.json; touch ~/work/web/pnpm-lock.yaml
 page raw scan >/dev/null; until_ "重新扫描，看得到新项目缺 pnpm" '"pnpm" in [l["gap"]["what"] for l in o["lacks"]]'
 page do tool pnpm > ~/out 2>&1; same "装上 pnpm" 0 $?; same "新开终端就能用" yes "$(login 'pnpm -v >/dev/null && echo yes')"
@@ -205,8 +217,8 @@ same "终端里的版本都没有变" "$was" "$(versions)"; has "原来坏着的
 has "接入之后，清单里直接写 codamend" '`codamend have ' "$(cat ~/.claude/CLAUDE.md)"
 page do merge "$HOME/work/shop/.tools/node" > ~/out 2>&1; same "合并重复的副本" "0 symbolic link" "$? $(stat -c %F ~/work/shop/.tools/node)"
 page do undo "$(page get 'o["history"][0]["id"]')" > ~/out 2>&1; same "撤销这一次" "0 directory" "$? $(stat -c %F ~/work/shop/.tools/node)"
-login 'codamend use node@18' >/dev/null; has "在终端里换了默认版本，清单马上跟着变" "18.20.8（默认）" "$(cat ~/.claude/CLAUDE.md)"
-login 'codamend use node@22' >/dev/null; has "换回来也跟着变" "22.24.0（默认）" "$(cat ~/.claude/CLAUDE.md)"
+login 'codamend use node@18' >/dev/null; has "在终端里换了默认版本，清单马上跟着变" "18.20.8（默认）" "$(inventory)"
+login 'codamend use node@22' >/dev/null; has "换回来也跟着变" "22.24.0（默认）" "$(inventory)"
 page do untell "$HOME/.codex/AGENTS.md" > ~/out 2>&1; same "只从 Codex 那里拿掉，原来没有这个文件，现在也没有" "0 no 1" "$? $([ -e ~/.codex/AGENTS.md ] && echo yes || echo no) $(grep -c codamend:start ~/.claude/CLAUDE.md)"
 page do untell > ~/out 2>&1; same "全部拿掉，用户写的一字不差" '# 我的规则' "$(cat ~/.claude/CLAUDE.md)"
 

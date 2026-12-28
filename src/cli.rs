@@ -63,6 +63,12 @@ enum Cmd {
     },
     /// 给 AI 编程代理的清单：本机有什么、去哪里用
     Agents {
+        /// 按项目声明列出合适的环境，可重复指定目录。默认识别当前项目
+        #[arg(long, value_name = "目录", conflicts_with_all = ["global", "write", "remove"])]
+        project: Vec<PathBuf>,
+        /// 显示全局清单，沿用原来的列举上限
+        #[arg(long, conflicts_with_all = ["write", "remove"])]
+        global: bool,
         /// 写进全局规则文件并保持更新；不写文件名就写给本机用过的所有 AI 工具
         #[arg(long, value_name = "文件", num_args = 0..=1)]
         write: Option<Option<PathBuf>>,
@@ -340,12 +346,6 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     // 试跑程序、启动 shell 都要写临时文件。写不了时每个程序看上去都是坏的，不如直接说清楚。
     let light =
         matches!(cmd, Some(Cmd::Undo { .. } | Cmd::History | Cmd::Ls { .. } | Cmd::Env { .. } | Cmd::Have { .. }));
-    if !light && sys::scratch().is_none() {
-        #[cfg(unix)]
-        bail!("没有地方写临时文件：/tmp 和 /dev/shm 都写满了或不可写。先腾出一点空间再运行");
-        #[cfg(windows)]
-        bail!("没有地方写临时文件：%TEMP% 临时目录写满了或不可写。先腾出一点空间再运行");
-    }
     let mut ctx = Ctx::load()?;
     // 只看不改的也会启动终端、运行 PATH 里的程序，它们会往家目录里写东西。
     if matches!(
@@ -361,7 +361,19 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
     ) {
         ctx.refuse_sudo()?;
     }
+    if let Some(Cmd::Agents { project, global: false, write: None, remove: None }) = &cmd
+        && let Some(text) = agents::project_prompt(&ctx, project)?
+    {
+        print!("{text}");
+        return Ok(ExitCode::SUCCESS);
+    }
     if !light {
+        if sys::scratch().is_none() {
+            #[cfg(unix)]
+            bail!("没有地方写临时文件：/tmp 和 /dev/shm 都写满了或不可写。先腾出一点空间再运行");
+            #[cfg(windows)]
+            bail!("没有地方写临时文件：%TEMP% 临时目录写满了或不可写。先腾出一点空间再运行");
+        }
         sys::sweep();
         install::sweep(&ctx);
     }
@@ -384,7 +396,7 @@ fn dispatch(cmd: Option<Cmd>) -> Result<ExitCode> {
         None => home(&mut ctx)?,
         Some(Cmd::Open { pin, no_browser }) => web::open(&mut ctx, pin, no_browser)?,
         Some(Cmd::Have { names }) => return have(&ctx, &names),
-        Some(Cmd::Agents { write, remove }) => agents_cmd(&mut ctx, write, remove)?,
+        Some(Cmd::Agents { global, write, remove, .. }) => agents_cmd(&mut ctx, global, write, remove)?,
         Some(Cmd::Scan { paths, quick, json }) => scan_cmd(&ctx, paths, quick, json)?,
         Some(Cmd::Doctor { json }) => return doctor_cmd(&mut ctx, json),
         Some(Cmd::Rescue { apply, retire, defaults, json }) => rescue_cmd(&mut ctx, apply, json, retire, &defaults)?,
@@ -1582,7 +1594,12 @@ fn update_told(ctx: &mut Ctx) {
     }
 }
 
-fn agents_cmd(ctx: &mut Ctx, write: Option<Option<PathBuf>>, remove: Option<Option<PathBuf>>) -> Result<()> {
+fn agents_cmd(
+    ctx: &mut Ctx,
+    global: bool,
+    write: Option<Option<PathBuf>>,
+    remove: Option<Option<PathBuf>>,
+) -> Result<()> {
     let (_, o) = look(ctx)?;
     if let Some(file) = remove {
         let files = match file {
@@ -1603,7 +1620,7 @@ fn agents_cmd(ctx: &mut Ctx, write: Option<Option<PathBuf>>, remove: Option<Opti
     }
     let Some(file) = write else {
         held(ctx, &o);
-        print!("{}", agents::prompt(ctx, &o));
+        print!("{}", if global { agents::inventory(ctx, &o) } else { agents::prompt(ctx, &o) });
         // 有人在看的时候才提醒，输出可能正被复制走。
         if std::io::IsTerminal::is_terminal(&std::io::stdout())
             && agents::told(ctx, &o).is_empty()
@@ -1834,6 +1851,17 @@ mod tests {
     #[test]
     fn command_definitions_are_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn project_queries_are_read_only_and_repeatable() {
+        assert!(Cli::try_parse_from(["cm", "agents", "--project", "a", "--project", "b"]).is_ok());
+        for mode in ["--write", "--remove", "--global"] {
+            assert!(Cli::try_parse_from(["cm", "agents", "--project", ".", mode]).is_err());
+        }
+        for mode in ["--write", "--remove"] {
+            assert!(Cli::try_parse_from(["cm", "agents", "--global", mode]).is_err());
+        }
     }
 
     #[test]
